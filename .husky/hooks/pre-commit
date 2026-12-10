@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+STAGED_GO=$(git diff --cached --name-only --diff-filter=ACM -- '*.go')
+
+if [ -n "$STAGED_GO" ]; then
+  echo "husky > gofmt"
+  UNFORMATTED=$(gofmt -l $STAGED_GO)
+  if [ -n "$UNFORMATTED" ]; then
+    echo "The following files are not gofmt'd (run: gofmt -w <file>):"
+    echo "$UNFORMATTED"
+    exit 1
+  fi
+
+  echo "husky > go vet"
+  go vet ./...
+
+  echo "husky > go build"
+  go build ./...
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+  echo "husky > gitleaks"
+  gitleaks protect --staged --redact --no-banner
+fi

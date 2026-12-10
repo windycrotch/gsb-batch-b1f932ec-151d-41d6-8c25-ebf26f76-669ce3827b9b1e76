@@ -1,0 +1,17 @@
+#!/bin/sh
+
+# Enforce Conventional Commits: type(optional-scope)!: subject
+MSG=$(head -n1 "$1")
+PATTERN='^(feat|fix|chore|docs|style|refactor|perf|test|build|ci|revert)(\([a-z0-9._-]+\))?!?: .{1,72}$'
+
+case "$MSG" in
+  Merge*|Revert*) exit 0 ;;
+esac
+
+if ! echo "$MSG" | grep -Eq "$PATTERN"; then
+  echo "husky > invalid commit message:"
+  echo "  $MSG"
+  echo "Expected: <type>(<scope>)?: <subject>"
+  echo "Types: feat fix chore docs style refactor perf test build ci revert"
+  exit 1
+fi
