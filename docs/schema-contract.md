@@ -203,7 +203,7 @@ No FK to `property`: events survive listing deletion (`delisted` is the terminal
 |---|---|---|
 | `resource` | text | PK part: `Property`, `OpenHouse`, … |
 | `originating_system` | text | PK part |
-| `last_modification_ts` | timestamptz | watermark; advances only after a page's transaction commits |
+| `last_modification_ts` | timestamptz | watermark; advances monotonically, in the same transaction as the page's records |
 | `in_progress_url` | text | current `@odata.nextLink` for mid-backfill resume; NULL when idle |
 | `backfill_completed_at` | timestamptz | NULL until initial backfill finishes; incremental sync **refuses to run** while NULL |
 | `last_full_reconcile_at` | timestamptz | |

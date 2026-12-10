@@ -186,6 +186,40 @@ func (l *Limiter) CircuitOpen() bool {
 	return l.consecutive429 >= l.cfg.CircuitThreshold
 }
 
+// Status is a point-in-time view of whether the limiter would currently block
+// a request. It exists so a health endpoint can report budget exhaustion the
+// moment it happens — a blocking Wait is not an error and would otherwise look
+// healthy — and recover the instant a UTC window rolls over.
+type Status struct {
+	// CircuitOpen is true after consecutive 429s; requests are refused.
+	CircuitOpen bool
+	// BudgetExhausted is true when hourly/daily request or hourly byte usage is
+	// at its cap in the current window; the next Wait would sleep to the
+	// boundary instead of issuing a request.
+	BudgetExhausted bool
+}
+
+// Healthy reports whether requests can proceed without blocking.
+func (s Status) Healthy() bool { return !s.CircuitOpen && !s.BudgetExhausted }
+
+// Status reports the current blocking state. Windows are rolled first, so a
+// boundary crossing flips BudgetExhausted back to false immediately.
+func (l *Limiter) Status() Status {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.roll(l.clock.Now())
+	st := Status{CircuitOpen: l.consecutive429 >= l.cfg.CircuitThreshold}
+	switch {
+	case l.cfg.Daily > 0 && l.day.requests >= l.cfg.Daily:
+		st.BudgetExhausted = true
+	case l.cfg.Hourly > 0 && l.hour.requests >= l.cfg.Hourly:
+		st.BudgetExhausted = true
+	case l.cfg.BytesHourly > 0 && l.hour.bytes >= l.cfg.BytesHourly:
+		st.BudgetExhausted = true
+	}
+	return st
+}
+
 // Usage is a persistable snapshot of window state.
 type Usage struct {
 	HourStart    time.Time

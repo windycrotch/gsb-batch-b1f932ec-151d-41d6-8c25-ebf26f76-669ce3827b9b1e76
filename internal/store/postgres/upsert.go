@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/piotrsenkow/mlsgrid-sync/internal/mlsgrid"
 	"github.com/piotrsenkow/mlsgrid-sync/internal/store"
@@ -89,7 +90,29 @@ func feedStatus(rec mlsgrid.Record) *string {
 // property upserts, listing_event capture, and child replacement. Children
 // (rooms, unit types, media) are replaced only when the incoming expansion is
 // non-empty — an absent expansion means "not requested", never "delete".
+//
+// It deliberately does not touch the replication cursor; the engine commits
+// records and cursor together through ApplyPage.
 func (s *Store) UpsertProperties(ctx context.Context, recs []mlsgrid.Record) (store.UpsertStats, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return store.UpsertStats{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	stats, err := s.upsertPropertiesTx(ctx, tx, recs)
+	if err != nil {
+		return store.UpsertStats{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.UpsertStats{}, err
+	}
+	return stats, nil
+}
+
+// upsertPropertiesTx is the transactional core of UpsertProperties, shared by
+// ApplyPage so a whole replication page can commit records and cursor at once.
+func (s *Store) upsertPropertiesTx(ctx context.Context, tx pgx.Tx, recs []mlsgrid.Record) (store.UpsertStats, error) {
 	var stats store.UpsertStats
 
 	type item struct {
@@ -138,12 +161,6 @@ func (s *Store) UpsertProperties(ctx context.Context, recs []mlsgrid.Record) (st
 	if len(items) == 0 {
 		return stats, nil
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return store.UpsertStats{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 
 	prior, err := s.loadPrior(ctx, tx, keys)
 	if err != nil {
@@ -210,9 +227,6 @@ func (s *Store) UpsertProperties(ctx context.Context, recs []mlsgrid.Record) (st
 	if err := drainBatch(ctx, tx, b); err != nil {
 		return store.UpsertStats{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return store.UpsertStats{}, err
-	}
 	return stats, nil
 }
 
@@ -270,6 +284,23 @@ func (s *Store) DeleteProperties(ctx context.Context, listingKeys []string) (int
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	n, paths, err := s.deletePropertiesTx(ctx, tx, listingKeys)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	if len(paths) > 0 {
+		s.mediaRemover(ctx, paths)
+	}
+	return n, nil
+}
+
+// deletePropertiesTx is the transactional core of DeleteProperties. It returns
+// the media file paths that a committed deletion should remove from the sink;
+// the caller removes them only after the transaction commits.
+func (s *Store) deletePropertiesTx(ctx context.Context, tx pgx.Tx, listingKeys []string) (int64, []string, error) {
 	var paths []string
 	if s.mediaRemover != nil {
 		rows, err := tx.Query(ctx, fmt.Sprintf(
@@ -277,14 +308,14 @@ func (s *Store) DeleteProperties(ctx context.Context, listingKeys []string) (int
 			 WHERE listing_key = ANY($1) AND local_path IS NOT NULL`,
 			s.table("media")), listingKeys)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		var p string
 		if _, err := pgx.ForEachRow(rows, []any{&p}, func() error {
 			paths = append(paths, p)
 			return nil
 		}); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
 
@@ -297,19 +328,32 @@ func (s *Store) DeleteProperties(ctx context.Context, listingKeys []string) (int
 		 SELECT listing_key, 'delisted', standard_status FROM del`,
 		s.table("property"), s.table("listing_event")), listingKeys)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	if len(paths) > 0 {
-		s.mediaRemover(ctx, paths)
-	}
-	return tag.RowsAffected(), nil
+	return tag.RowsAffected(), paths, nil
 }
 
 // UpsertOpenHouses writes OpenHouse records in one transaction.
 func (s *Store) UpsertOpenHouses(ctx context.Context, recs []mlsgrid.Record) (store.UpsertStats, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return store.UpsertStats{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	stats, err := s.upsertOpenHousesTx(ctx, tx, recs)
+	if err != nil {
+		return store.UpsertStats{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.UpsertStats{}, err
+	}
+	return stats, nil
+}
+
+// upsertOpenHousesTx is the transactional core of UpsertOpenHouses, shared by
+// ApplyPage.
+func (s *Store) upsertOpenHousesTx(ctx context.Context, tx pgx.Tx, recs []mlsgrid.Record) (store.UpsertStats, error) {
 	var stats store.UpsertStats
 	type item struct {
 		key  string
@@ -330,12 +374,6 @@ func (s *Store) UpsertOpenHouses(ctx context.Context, recs []mlsgrid.Record) (st
 	if len(items) == 0 {
 		return stats, nil
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return store.UpsertStats{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 
 	existing := make(map[string]bool)
 	rows, err := tx.Query(ctx, fmt.Sprintf(
@@ -364,9 +402,6 @@ func (s *Store) UpsertOpenHouses(ctx context.Context, recs []mlsgrid.Record) (st
 	if err := drainBatch(ctx, tx, b); err != nil {
 		return store.UpsertStats{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return store.UpsertStats{}, err
-	}
 	return stats, nil
 }
 
@@ -375,7 +410,16 @@ func (s *Store) DeleteOpenHouses(ctx context.Context, openHouseKeys []string) (i
 	if len(openHouseKeys) == 0 {
 		return 0, nil
 	}
-	tag, err := s.pool.Exec(ctx, fmt.Sprintf(
+	return s.deleteOpenHouses(ctx, s.pool, openHouseKeys)
+}
+
+// querier is the subset shared by *pgxpool.Pool and pgx.Tx.
+type querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func (s *Store) deleteOpenHouses(ctx context.Context, q querier, openHouseKeys []string) (int64, error) {
+	tag, err := q.Exec(ctx, fmt.Sprintf(
 		"DELETE FROM %s WHERE open_house_key = ANY($1)", s.table("open_house")), openHouseKeys)
 	if err != nil {
 		return 0, err

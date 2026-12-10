@@ -169,33 +169,32 @@ func (s *Sync) runResource(ctx context.Context, resource string, bud *budget) (S
 		res.Pages++
 
 		viewable, revokedKeys := ops.split(page.Records)
-		stats, err := ops.upsert(ctx, s.store, viewable)
+		watermark = maxModificationTS(watermark, page.Records)
+
+		// One atomic commit per page: records + cursor + budget snapshot. The
+		// cursor can never lead the stored records, and a mid-page budget
+		// exhaustion either commits the whole page or leaves the cursor
+		// untouched — never a partial page.
+		var budget *ratelimit.Usage
+		if bud.limiter != nil {
+			u := bud.limiter.Snapshot()
+			budget = &u
+		}
+		stats, err := s.store.ApplyPage(ctx, store.PageApply{
+			Resource:          resource,
+			OriginatingSystem: s.cfg.OriginatingSystem,
+			Records:           viewable,
+			RevokedKeys:       revokedKeys,
+			Watermark:         watermark,
+			Budget:            budget,
+		})
 		if err != nil {
-			return res, fmt.Errorf("storing %s page %d: %w", resource, res.Pages, err)
+			return res, fmt.Errorf("committing %s page %d: %w", resource, res.Pages, err)
 		}
-		if len(revokedKeys) > 0 {
-			// Hard delete (+ delisted event for listings): removing revoked
-			// records is a license obligation, not housekeeping.
-			if _, err := ops.del(ctx, s.store, revokedKeys); err != nil {
-				return res, fmt.Errorf("deleting revoked %s records: %w", resource, err)
-			}
-			res.Deleted += len(revokedKeys)
-		}
-		res.Upserted += stats.Inserted + stats.Updated
+		res.Upserted += stats.Upserted
+		res.Deleted += stats.Deleted
 		res.Skipped += stats.Skipped
 		res.Events += stats.Events
-
-		watermark = maxModificationTS(watermark, page.Records)
-		if err := s.store.SetSyncState(ctx, store.SyncState{
-			Resource:            resource,
-			OriginatingSystem:   s.cfg.OriginatingSystem,
-			LastModificationTS:  watermark,
-			BackfillCompletedAt: st.BackfillCompletedAt,
-			LastFullReconcileAt: st.LastFullReconcileAt,
-		}); err != nil {
-			return res, fmt.Errorf("persisting %s cursor after page %d: %w", resource, res.Pages, err)
-		}
-		bud.persist(ctx)
 		url = page.NextLink
 	}
 	return res, nil
@@ -228,7 +227,7 @@ func (s *Sync) reconcileDue(ctx context.Context) bool {
 // of retries fixes a missing backfill.
 func (s *Sync) RunDaemon(ctx context.Context) error {
 	log := s.cfg.Log
-	health := &daemonHealth{}
+	health := &daemonHealth{limiter: s.cfg.Limiter}
 
 	if s.cfg.HealthAddr != "" {
 		srv, addr, err := startHealthServer(s.cfg.HealthAddr, health)
@@ -280,8 +279,13 @@ func (s *Sync) RunDaemon(ctx context.Context) error {
 	}
 }
 
-// daemonHealth tracks pass outcomes for the /healthz endpoint.
+// daemonHealth tracks pass outcomes for the /healthz endpoint. It also holds
+// the shared limiter, whose live status is consulted on every probe: a pass
+// that is merely *blocked* on an exhausted budget or an open circuit is not a
+// failed pass, so pass outcomes alone would report healthy while the sync is
+// effectively stalled.
 type daemonHealth struct {
+	limiter     *ratelimit.Limiter
 	mu          sync.Mutex
 	lastSuccess time.Time
 	lastError   string
@@ -305,24 +309,35 @@ func (h *daemonHealth) recordFailure(err error) {
 	h.failures++
 }
 
-// handler serves /healthz: 200 while the most recent pass succeeded (or none
-// has finished yet), 503 once the latest outcome is a failure.
+// handler serves /healthz: 503 when the latest pass failed, when the circuit
+// is open, or when the rate budget is exhausted in the current window; 200
+// otherwise. Limiter state is read live so a blocked pass or a window rollover
+// flips the answer on the next probe — well inside 5 seconds — without waiting
+// for the pass to finish.
 func (h *daemonHealth) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		var limStatus ratelimit.Status
+		if h.limiter != nil {
+			limStatus = h.limiter.Status()
+		}
 		h.mu.Lock()
 		type payload struct {
-			Healthy     bool   `json:"healthy"`
-			LastSuccess string `json:"last_success,omitempty"`
-			LastError   string `json:"last_error,omitempty"`
-			LastErrorAt string `json:"last_error_at,omitempty"`
-			Passes      int    `json:"passes"`
-			Failures    int    `json:"failures"`
+			Healthy         bool   `json:"healthy"`
+			LastSuccess     string `json:"last_success,omitempty"`
+			LastError       string `json:"last_error,omitempty"`
+			LastErrorAt     string `json:"last_error_at,omitempty"`
+			Passes          int    `json:"passes"`
+			Failures        int    `json:"failures"`
+			CircuitOpen     bool   `json:"circuit_open"`
+			BudgetExhausted bool   `json:"budget_exhausted"`
 		}
 		p := payload{
-			Healthy:  h.lastErrorAt.IsZero() || h.lastErrorAt.Before(h.lastSuccess),
-			Passes:   h.passes,
-			Failures: h.failures,
+			Healthy:         (h.lastErrorAt.IsZero() || h.lastErrorAt.Before(h.lastSuccess)) && limStatus.Healthy(),
+			Passes:          h.passes,
+			Failures:        h.failures,
+			CircuitOpen:     limStatus.CircuitOpen,
+			BudgetExhausted: limStatus.BudgetExhausted,
 		}
 		if !h.lastSuccess.IsZero() {
 			p.LastSuccess = h.lastSuccess.Format(time.RFC3339)

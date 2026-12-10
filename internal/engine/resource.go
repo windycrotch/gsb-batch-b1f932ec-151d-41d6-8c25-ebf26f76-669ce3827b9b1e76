@@ -15,8 +15,8 @@ import (
 type resourceOps struct {
 	// keyField is the resource's OData key (ListingKey, OpenHouseKey).
 	keyField string
-	upsert   func(context.Context, store.Store, []mlsgrid.Record) (store.UpsertStats, error)
-	del      func(context.Context, store.Store, []string) (int64, error)
+	// del hard-deletes keys (reconcile's purge of records the feed dropped).
+	del func(context.Context, store.Store, []string) (int64, error)
 	// expandable reports whether $expand applies (Property children).
 	expandable bool
 }
@@ -26,9 +26,6 @@ func opsFor(resource string) (resourceOps, error) {
 	case "Property":
 		return resourceOps{
 			keyField: "ListingKey",
-			upsert: func(ctx context.Context, st store.Store, recs []mlsgrid.Record) (store.UpsertStats, error) {
-				return st.UpsertProperties(ctx, recs)
-			},
 			del: func(ctx context.Context, st store.Store, keys []string) (int64, error) {
 				return st.DeleteProperties(ctx, keys)
 			},
@@ -37,9 +34,6 @@ func opsFor(resource string) (resourceOps, error) {
 	case "OpenHouse":
 		return resourceOps{
 			keyField: "OpenHouseKey",
-			upsert: func(ctx context.Context, st store.Store, recs []mlsgrid.Record) (store.UpsertStats, error) {
-				return st.UpsertOpenHouses(ctx, recs)
-			},
 			del: func(ctx context.Context, st store.Store, keys []string) (int64, error) {
 				return st.DeleteOpenHouses(ctx, keys)
 			},
@@ -65,9 +59,11 @@ func (o resourceOps) split(recs []mlsgrid.Record) (viewable []mlsgrid.Record, re
 }
 
 // budget wires optional rate-limiter persistence into an engine run: restore
-// the window counters at start (so restarts cannot launder usage), persist a
-// snapshot as work progresses. A nil limiter disables both. Persistence
-// failures are logged, never fatal — losing a snapshot must not kill a sync.
+// the window counters at start (so restarts cannot launder usage). Page-level
+// persistence now rides in the same transaction as the cursor (store.ApplyPage);
+// persist here is only for loops with no per-page commit — reconcile's key
+// sweep. A nil limiter disables both. A sweep snapshot failure is logged, never
+// fatal: it carries no cursor invariant.
 type budget struct {
 	limiter *ratelimit.Limiter
 	store   store.Store

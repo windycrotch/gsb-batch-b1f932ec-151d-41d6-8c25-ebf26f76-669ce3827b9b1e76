@@ -180,37 +180,38 @@ func (b *Backfill) Run(ctx context.Context) error {
 		pages++
 
 		viewable, revokedKeys := ops.split(page.Records)
-		stats, err := ops.upsert(ctx, b.store, viewable)
-		if err != nil {
-			return fmt.Errorf("storing page %d: %w", pages, err)
-		}
-		if len(revokedKeys) > 0 {
-			// The MlgCanView filter should exclude these, but a revocation
-			// mid-pagination can slip through; honor it either way.
-			if _, err := ops.del(ctx, b.store, revokedKeys); err != nil {
-				return fmt.Errorf("deleting revoked records on page %d: %w", pages, err)
-			}
-			deleted += len(revokedKeys)
-		}
-		upserted += stats.Inserted + stats.Updated
-		skipped += stats.Skipped
-		events += stats.Events
-
 		watermark = maxModificationTS(watermark, page.Records)
 		next := page.NextLink
-		state := store.SyncState{
-			Resource:            b.cfg.Resource,
-			OriginatingSystem:   b.cfg.OriginatingSystem,
-			LastModificationTS:  watermark,
-			LastFullReconcileAt: reconcileAt,
+
+		// One atomic commit per page: records + resume cursor + budget
+		// snapshot. A crash or a mid-page budget exhaustion leaves at most the
+		// current page uncommitted; the cursor never leads the data.
+		state := store.PageApply{
+			Resource:          b.cfg.Resource,
+			OriginatingSystem: b.cfg.OriginatingSystem,
+			Records:           viewable,
+			RevokedKeys:       revokedKeys,
+			Watermark:         watermark,
+			ReconcileAt:       reconcileAt,
+			// A backfill in progress is not complete; sync must refuse until it
+			// finishes.
+			ClearCompletion: true,
 		}
 		if next != "" {
 			state.InProgressURL = &next
 		}
-		if err := b.store.SetSyncState(ctx, state); err != nil {
-			return fmt.Errorf("persisting cursor after page %d: %w", pages, err)
+		if bud.limiter != nil {
+			u := bud.limiter.Snapshot()
+			state.Budget = &u
 		}
-		bud.persist(ctx)
+		stats, err := b.store.ApplyPage(ctx, state)
+		if err != nil {
+			return fmt.Errorf("committing page %d (progress is persisted; re-running resumes): %w", pages, err)
+		}
+		upserted += stats.Upserted
+		deleted += stats.Deleted
+		skipped += stats.Skipped
+		events += stats.Events
 
 		log.Info("page stored",
 			"page", pages,
@@ -227,16 +228,20 @@ func (b *Backfill) Run(ctx context.Context) error {
 		watermark = &started
 	}
 	done := b.now().UTC()
-	if err := b.store.SetSyncState(ctx, store.SyncState{
-		Resource:            b.cfg.Resource,
-		OriginatingSystem:   b.cfg.OriginatingSystem,
-		LastModificationTS:  watermark,
-		BackfillCompletedAt: &done,
-		LastFullReconcileAt: reconcileAt,
-	}); err != nil {
+	state := store.PageApply{
+		Resource:          b.cfg.Resource,
+		OriginatingSystem: b.cfg.OriginatingSystem,
+		Watermark:         watermark,
+		CompletedAt:       &done,
+		ReconcileAt:       reconcileAt,
+	}
+	if bud.limiter != nil {
+		u := bud.limiter.Snapshot()
+		state.Budget = &u
+	}
+	if _, err := b.store.ApplyPage(ctx, state); err != nil {
 		return fmt.Errorf("marking backfill complete: %w", err)
 	}
-	bud.persist(ctx)
 
 	log.Info("backfill complete",
 		"pages", pages,

@@ -172,28 +172,45 @@ func (r *Reconcile) runResource(ctx context.Context, resource string, bud *budge
 				return res, fmt.Errorf("re-fetching %d records: %w", len(chunk), err)
 			}
 			viewable, revoked := ops.split(page.Records)
-			stats, err := ops.upsert(ctx, r.store, viewable)
+			// Reconcile must not move the incremental cursor (Watermark is
+			// nil): it re-fetches a bounded key set, not the live tail. But the
+			// records and the budget snapshot still commit atomically, so a
+			// mid-page budget exhaustion cannot leave a partial page.
+			var budget *ratelimit.Usage
+			if bud.limiter != nil {
+				u := bud.limiter.Snapshot()
+				budget = &u
+			}
+			stats, err := r.store.ApplyPage(ctx, store.PageApply{
+				Resource:          resource,
+				OriginatingSystem: r.cfg.OriginatingSystem,
+				Records:           viewable,
+				RevokedKeys:       revoked,
+				Budget:            budget,
+			})
 			if err != nil {
 				return res, err
 			}
-			if len(revoked) > 0 {
-				if _, err := ops.del(ctx, r.store, revoked); err != nil {
-					return res, err
-				}
-			}
-			res.Refetched += stats.Inserted + stats.Updated
-			bud.persist(ctx)
+			res.Refetched += stats.Upserted
 			url = page.NextLink
 		}
 	}
 
-	// 6. Stamp completion, preserving the sync cursor.
+	// 6. Stamp completion, preserving the sync cursor. ApplyPage with a nil
+	//    watermark updates last_full_reconcile_at without moving the cursor.
 	done := r.now().UTC()
-	st.LastFullReconcileAt = &done
-	if err := r.store.SetSyncState(ctx, *st); err != nil {
+	state := store.PageApply{
+		Resource:          resource,
+		OriginatingSystem: r.cfg.OriginatingSystem,
+		ReconcileAt:       &done,
+	}
+	if bud.limiter != nil {
+		u := bud.limiter.Snapshot()
+		state.Budget = &u
+	}
+	if _, err := r.store.ApplyPage(ctx, state); err != nil {
 		return res, fmt.Errorf("stamping reconcile completion: %w", err)
 	}
-	bud.persist(ctx)
 	return res, nil
 }
 

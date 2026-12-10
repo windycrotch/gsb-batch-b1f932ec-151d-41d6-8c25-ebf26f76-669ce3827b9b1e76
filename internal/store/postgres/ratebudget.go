@@ -44,6 +44,16 @@ func (s *Store) RateBudget(ctx context.Context) (ratelimit.Usage, error) {
 
 // SetRateBudget upserts the current window counters and prunes stale windows.
 func (s *Store) SetRateBudget(ctx context.Context, u ratelimit.Usage) error {
+	return s.setRateBudget(ctx, s.pool, u)
+}
+
+// setRateBudgetTx persists the snapshot inside an existing transaction so it
+// converges with the cursor it was taken alongside (ApplyPage).
+func (s *Store) setRateBudgetTx(ctx context.Context, tx pgx.Tx, u ratelimit.Usage) error {
+	return s.setRateBudget(ctx, tx, u)
+}
+
+func (s *Store) setRateBudget(ctx context.Context, q batcher, u ratelimit.Usage) error {
 	b := &pgx.Batch{}
 	upsert := fmt.Sprintf(
 		`INSERT INTO %s (window_kind, window_start, requests, bytes_downloaded)
@@ -62,7 +72,7 @@ func (s *Store) SetRateBudget(ctx context.Context, u ratelimit.Usage) error {
 		"DELETE FROM %s WHERE window_start < now() - interval '48 hours'",
 		s.table("rate_budget")))
 
-	br := s.pool.SendBatch(ctx, b)
+	br := q.SendBatch(ctx, b)
 	for i := 0; i < b.Len(); i++ {
 		if _, err := br.Exec(); err != nil {
 			_ = br.Close()
@@ -70,4 +80,9 @@ func (s *Store) SetRateBudget(ctx context.Context, u ratelimit.Usage) error {
 		}
 	}
 	return br.Close()
+}
+
+// batcher is shared by *pgxpool.Pool and pgx.Tx.
+type batcher interface {
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
 }

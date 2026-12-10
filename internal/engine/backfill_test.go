@@ -28,6 +28,9 @@ type fakeStore struct {
 	budget       ratelimit.Usage
 	budgetReads  int
 	budgetWrites int
+	// failApply injects a store error for a page (nil = always succeed). Used
+	// to prove a failed commit leaves records and cursor untouched.
+	failApply func(store.PageApply) error
 }
 
 // withState seeds a fakeStore with cursor rows.
@@ -92,6 +95,72 @@ func (f *fakeStore) SetSyncState(ctx context.Context, s store.SyncState) error {
 	f.states[s.Resource] = &cp
 	f.stateHistory = append(f.stateHistory, s)
 	return nil
+}
+
+// ApplyPage models the store's atomic page commit: records, deletes, cursor
+// and budget land together, and the cursor advances monotonically. Errors from
+// the injected failure hooks leave every field untouched, mirroring a
+// rolled-back transaction.
+func (f *fakeStore) ApplyPage(ctx context.Context, p store.PageApply) (store.PageStats, error) {
+	var out store.PageStats
+	if f.failApply != nil {
+		if err := f.failApply(p); err != nil {
+			return out, err
+		}
+	}
+
+	if p.Resource == "Property" {
+		for _, rec := range p.Records {
+			if rec.ListingKey() == "" {
+				out.Skipped++
+				continue
+			}
+			f.upsertedKeys = append(f.upsertedKeys, rec.ListingKey())
+			out.Upserted++
+		}
+		f.deletedKeys = append(f.deletedKeys, p.RevokedKeys...)
+		out.Deleted += len(p.RevokedKeys)
+	} else if p.Resource == "OpenHouse" {
+		for _, rec := range p.Records {
+			f.ohUpserted = append(f.ohUpserted, rec.String("OpenHouseKey"))
+			out.Upserted++
+		}
+		f.ohDeleted = append(f.ohDeleted, p.RevokedKeys...)
+		out.Deleted += len(p.RevokedKeys)
+	}
+
+	if f.states == nil {
+		f.states = map[string]*store.SyncState{}
+	}
+	st, ok := f.states[p.Resource]
+	if !ok || st == nil {
+		st = &store.SyncState{Resource: p.Resource, OriginatingSystem: p.OriginatingSystem}
+		f.states[p.Resource] = st
+	}
+	// Monotonic watermark: never move the cursor backwards.
+	if p.Watermark != nil && (st.LastModificationTS == nil || p.Watermark.After(*st.LastModificationTS)) {
+		w := *p.Watermark
+		st.LastModificationTS = &w
+	}
+	st.InProgressURL = p.InProgressURL
+	if p.ClearCompletion {
+		st.BackfillCompletedAt = nil
+	}
+	if p.CompletedAt != nil {
+		c := *p.CompletedAt
+		st.BackfillCompletedAt = &c
+	}
+	if p.ReconcileAt != nil {
+		r := *p.ReconcileAt
+		st.LastFullReconcileAt = &r
+	}
+	f.stateHistory = append(f.stateHistory, *st)
+
+	if p.Budget != nil {
+		f.budget = *p.Budget
+		f.budgetWrites++
+	}
+	return out, nil
 }
 
 func (f *fakeStore) Count(ctx context.Context, resource string) (int64, error) {

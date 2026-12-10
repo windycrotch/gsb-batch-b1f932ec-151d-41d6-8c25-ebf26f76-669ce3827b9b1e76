@@ -48,7 +48,7 @@ sequenceDiagram
     loop until no @odata.nextLink
         E->>A: $filter=MlgCanView eq true (+$expand)
         A-->>E: page + nextLink
-        E->>P: upsert page + persist cursor & nextLink (one tx each)
+        E->>P: upsert page + cursor + budget snapshot (one tx)
     end
     E->>P: mark backfill complete
 
@@ -89,8 +89,17 @@ The replication cursor lives in a dedicated `sync_state` row per
   Deriving the cursor from `MAX(modification_timestamp)` over an empty table
   is how a production system once re-downloaded an entire feed and got its
   account suspended.
-- **Watermarks advance only after the page's transaction commits.** A crash
-  loses at most one page of work, and re-processing it is idempotent.
+- **Watermarks advance in the same commit as the page's records.** A single
+  transaction per page writes the records, the revoked-key deletes, the
+  cursor, and the rate-budget snapshot (`store.ApplyPage`). Either the whole
+  page is visible or none of it is: a crash loses at most one page of work,
+  and re-processing it is idempotent. A partially-written page — records
+  without their cursor, or a cursor leading un-stored data — is impossible.
+- **The cursor is monotonic at the database.** `last_modification_ts` advances
+  via `GREATEST(stored, incoming)`, so two concurrent sync processes (or a
+  reconcile pass holding state it read earlier) cannot rewind it; the writer
+  that committed furthest wins and the other re-fetches forward. Concurrent
+  runners therefore cannot overwrite each other's progress.
 - **The `$skip` wall.** Deep pagination dies around 500K records; a stale
   `nextLink` 400s. Both recover the same way: rebuild a timestamp-filtered
   URL from the watermark (the feed is ordered by `ModificationTimestamp`, so
@@ -107,11 +116,19 @@ mirrors all four client-side, with three properties that matter:
    the server accounts them. A process-relative window under-counts after
    every restart.
 2. **Window counters persist** to the `rate_budget` table and restore on
-   startup, so a crash-looping process cannot launder its usage.
+   startup, so a crash-looping process cannot launder its usage. Incremental
+   sync and backfill write the snapshot inside the same page transaction as
+   the cursor, so budget and cursor converge together; a page that fails to
+   commit leaves both unchanged.
 3. **A circuit breaker opens after repeated 429s** and the process halts
    loudly. Retrying through a suspension only extends it. The daemon exits
    on an open circuit rather than backing off forever, and the systemd unit
    caps restarts for the same reason.
+4. **The health endpoint reads limiter state live.** A pass blocked in `Wait`
+   on an exhausted window, or an open circuit, is not a *failed* pass — but
+   it means no sync is happening. `GET /healthz` consults the limiter on every
+   probe and reports 503 while the budget is spent or the circuit is open,
+   returning to 200 the moment the UTC window rolls or the breaker resets.
 
 Config that exceeds the published caps is refused at load time.
 

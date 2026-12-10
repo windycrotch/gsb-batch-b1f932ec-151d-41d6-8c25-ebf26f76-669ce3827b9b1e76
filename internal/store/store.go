@@ -21,10 +21,21 @@ type Store interface {
 	// ContractVersion returns schema_meta's contract_version row.
 	ContractVersion(ctx context.Context) (string, error)
 
+	// ApplyPage commits one replication page atomically: the record upserts,
+	// the revoked-key deletes, the cursor row, and (when non-nil) the
+	// rate-budget snapshot all share a single transaction. Either the whole
+	// page is visible, or none of it is — the persisted cursor can never lead
+	// the stored records. The cursor's last_modification_ts advances
+	// monotonically, so a writer holding a stale snapshot (a second sync
+	// process, a reconcile pass that read state earlier) cannot move it
+	// backwards.
+	ApplyPage(ctx context.Context, p PageApply) (PageStats, error)
+
 	// UpsertProperties writes one page of Property records (with expanded
 	// children) in a single transaction, capturing listing_event rows for
 	// detected changes. Records lacking a ListingKey or ModificationTimestamp
-	// are counted in Stats.Skipped rather than failing the page.
+	// are counted in Stats.Skipped rather than failing the page. It does not
+	// touch the cursor; replication loops use ApplyPage instead.
 	UpsertProperties(ctx context.Context, recs []mlsgrid.Record) (UpsertStats, error)
 
 	// DeleteProperties hard-deletes listings and their children (rooms,
@@ -97,6 +108,45 @@ type MediaItem struct {
 	ListingKey   string
 	MediaURL     string
 	FailureCount int
+}
+
+// PageApply is one atomic replication-page unit of work. The engine fills it
+// per page and the store commits everything in it under one transaction.
+type PageApply struct {
+	Resource          string
+	OriginatingSystem string
+	// Records are the viewable records to upsert (already partitioned from
+	// revoked keys by the engine).
+	Records []mlsgrid.Record
+	// RevokedKeys are records with MlgCanView=false: hard-deleted as a
+	// license obligation.
+	RevokedKeys []string
+	// Watermark is the new cursor value. It is applied monotonically: the
+	// stored value only moves forward, never back — a concurrent writer with
+	// a stale snapshot cannot rewind progress.
+	Watermark *time.Time
+	// InProgressURL is the backfill resume link (nil outside backfill, which
+	// clears it).
+	InProgressURL *string
+	// CompletedAt, when non-nil, stamps backfill_completed_at (backfill
+	// completion).
+	CompletedAt *time.Time
+	// ClearCompletion nulls backfill_completed_at: a backfill in progress is
+	// not complete, so incremental sync must refuse until it finishes.
+	ClearCompletion bool
+	// ReconcileAt, when non-nil, refreshes last_full_reconcile_at.
+	ReconcileAt *time.Time
+	// Budget, when non-nil, persists the rate-limiter window snapshot inside
+	// the same transaction — budget and cursor converge together.
+	Budget *ratelimit.Usage
+}
+
+// PageStats summarizes one ApplyPage commit.
+type PageStats struct {
+	Upserted int // Inserted + Updated
+	Deleted  int
+	Skipped  int
+	Events   int
 }
 
 // UpsertStats summarizes one page write.

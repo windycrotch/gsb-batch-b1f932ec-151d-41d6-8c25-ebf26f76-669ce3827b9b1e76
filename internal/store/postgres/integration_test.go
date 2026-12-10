@@ -805,3 +805,106 @@ func TestDeletePropertiesRemovesMediaFiles(t *testing.T) {
 		t.Fatalf("media rows remain after delete: %v", stats)
 	}
 }
+
+// TestApplyPageAtomic proves the single-commit invariant at the database
+// level. A successful page makes records, revoked deletes, cursor and budget
+// visible together. A failed page — here forced deterministically by putting
+// the same listing key twice in one upsert batch (Postgres rejects
+// "ON CONFLICT DO UPDATE ... a second time") — rolls everything back: the
+// cursor must not lead the data.
+func TestApplyPageAtomic(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t, "t_apply", Options{})
+	recs := loadFixtureRecords(t, "property_page1.json")
+
+	wm := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	hour := time.Now().UTC().Truncate(time.Hour)
+	day := time.Now().UTC().Truncate(24 * time.Hour)
+	budget := ratelimit.Usage{HourStart: hour, HourRequests: 7, HourBytes: 4096, DayStart: day, DayRequests: 9}
+
+	stats, err := s.ApplyPage(ctx, store.PageApply{
+		Resource: "Property", OriginatingSystem: "testmls",
+		Records: recs, Watermark: &wm, Budget: &budget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Upserted != 2 {
+		t.Errorf("upserted = %d, want 2", stats.Upserted)
+	}
+
+	// All four effects visible and consistent with each other.
+	st, err := s.SyncState(ctx, "Property", "testmls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LastModificationTS == nil || !st.LastModificationTS.Equal(wm) {
+		t.Errorf("cursor = %v, want %v", st.LastModificationTS, wm)
+	}
+	u, err := s.RateBudget(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.HourRequests != 7 || u.HourBytes != 4096 || u.DayRequests != 9 {
+		t.Errorf("budget = %+v, want the snapshot committed with the page", u)
+	}
+	if n, _ := s.Count(ctx, "Property"); n != 2 {
+		t.Errorf("stored rows = %d, want 2", n)
+	}
+
+	// A page that fails mid-commit must change nothing. Duplicating a key in
+	// one batch reliably errors after the upsert batch is sent but before the
+	// transaction commits.
+	before, _ := s.SyncState(ctx, "Property", "testmls")
+	dup := recs[0]
+	advanced := wm.Add(time.Hour)
+	_, err = s.ApplyPage(ctx, store.PageApply{
+		Resource: "Property", OriginatingSystem: "testmls",
+		Records:     []mlsgrid.Record{dup, dup},
+		RevokedKeys: []string{"TST0000000002"}, // would delete the second row
+		Watermark:   &advanced,
+		Budget:      &ratelimit.Usage{HourStart: hour, HourRequests: 999, DayStart: day, DayRequests: 999},
+	})
+	if err == nil {
+		t.Fatal("duplicate-key page must fail, not partially commit")
+	}
+
+	after, _ := s.SyncState(ctx, "Property", "testmls")
+	if !after.LastModificationTS.Equal(*before.LastModificationTS) {
+		t.Errorf("cursor advanced on a failed page: %v -> %v", before.LastModificationTS, after.LastModificationTS)
+	}
+	if n, _ := s.Count(ctx, "Property"); n != 2 {
+		t.Errorf("rows changed on a rolled-back page: %d, want 2 (revoked delete must not have run)", n)
+	}
+	u2, _ := s.RateBudget(ctx)
+	if u2.HourRequests != 7 {
+		t.Errorf("budget changed on a failed page: %d, want 7 (unchanged)", u2.HourRequests)
+	}
+}
+
+// TestApplyPageCursorMonotonic verifies two writers with stale snapshots cannot
+// rewind the cursor — the database GREATEST guard is the real concurrency fix.
+func TestApplyPageCursorMonotonic(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t, "t_mono", Options{})
+
+	later := time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC)
+	earlier := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
+	if _, err := s.ApplyPage(ctx, store.PageApply{
+		Resource: "Property", OriginatingSystem: "testmls", Watermark: &later,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyPage(ctx, store.PageApply{
+		Resource: "Property", OriginatingSystem: "testmls", Watermark: &earlier,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.SyncState(ctx, "Property", "testmls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.LastModificationTS.Equal(later) {
+		t.Errorf("cursor = %v, want %v (monotonic)", st.LastModificationTS, later)
+	}
+}

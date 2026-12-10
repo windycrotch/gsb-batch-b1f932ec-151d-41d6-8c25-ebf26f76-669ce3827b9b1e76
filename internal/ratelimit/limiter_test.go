@@ -195,3 +195,60 @@ func TestWaitContextCancellation(t *testing.T) {
 		t.Errorf("cancelled ctx = %v, want context.Canceled", err)
 	}
 }
+
+// Status must report byte-budget exhaustion the moment it happens and recover
+// the instant the UTC hour rolls — this is what lets the daemon health endpoint
+// flip unhealthy within seconds instead of waiting for a blocked pass to return.
+func TestStatusReflectsByteBudgetAndRecovers(t *testing.T) {
+	clock := testclock.At(t0)
+	l := New(Config{BytesHourly: 1000}, clock)
+
+	if st := l.Status(); !st.Healthy() {
+		t.Fatalf("fresh limiter must be healthy, got %+v", st)
+	}
+	l.RecordResponse(1500, 200) // blow the byte cap
+	st := l.Status()
+	if st.Healthy() || !st.BudgetExhausted || st.CircuitOpen {
+		t.Fatalf("byte cap blown: want BudgetExhausted and no circuit, got %+v", st)
+	}
+	// Recovering means crossing the hour boundary, not restarting the process.
+	clock.Advance(30 * time.Minute) // 12:30 -> 13:00
+	if st := l.Status(); !st.Healthy() {
+		t.Fatalf("after the UTC hour rolls the budget is fresh: %+v", st)
+	}
+}
+
+func TestStatusReflectsHourlyAndDailyCaps(t *testing.T) {
+	clock := testclock.At(t0)
+	ctx := context.Background()
+
+	hourly := New(Config{Hourly: 1}, clock)
+	if err := hourly.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := hourly.Status(); !st.BudgetExhausted {
+		t.Errorf("spent hourly cap: %+v", st)
+	}
+
+	daily := New(Config{Daily: 1, Hourly: 100}, clock)
+	if err := daily.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := daily.Status(); !st.BudgetExhausted {
+		t.Errorf("spent daily cap: %+v", st)
+	}
+}
+
+func TestStatusReflectsCircuit(t *testing.T) {
+	clock := testclock.At(t0)
+	l := New(Config{CircuitThreshold: 2}, clock)
+	l.RecordResponse(0, 429)
+	if st := l.Status(); !st.Healthy() {
+		t.Fatalf("one 429 is not open yet: %+v", st)
+	}
+	l.RecordResponse(0, 429)
+	st := l.Status()
+	if !st.CircuitOpen || st.Healthy() {
+		t.Fatalf("threshold reached: want CircuitOpen and unhealthy, got %+v", st)
+	}
+}

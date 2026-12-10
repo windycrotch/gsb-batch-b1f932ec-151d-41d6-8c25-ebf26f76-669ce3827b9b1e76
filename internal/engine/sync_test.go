@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/piotrsenkow/mlsgrid-sync/internal/mlsgrid"
 	"github.com/piotrsenkow/mlsgrid-sync/internal/ratelimit"
 	"github.com/piotrsenkow/mlsgrid-sync/internal/store"
+	"github.com/piotrsenkow/mlsgrid-sync/internal/testclock"
 )
 
 func testSyncConfig() SyncConfig {
@@ -257,24 +259,176 @@ func TestHealthEndpoint(t *testing.T) {
 	}
 	defer func() { _ = srv.Close() }()
 
-	get := func() int {
+	probe := func() (int, healthBody) {
 		resp, err := http.Get("http://" + addr + "/healthz")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = resp.Body.Close() }()
-		return resp.StatusCode
+		var b healthBody
+		_ = json.NewDecoder(resp.Body).Decode(&b)
+		return resp.StatusCode, b
 	}
 
-	if code := get(); code != http.StatusOK {
+	if code, _ := probe(); code != http.StatusOK {
 		t.Errorf("before first pass: %d, want 200", code)
 	}
 	health.recordFailure(errors.New("boom"))
-	if code := get(); code != http.StatusServiceUnavailable {
+	if code, _ := probe(); code != http.StatusServiceUnavailable {
 		t.Errorf("after failure: %d, want 503", code)
 	}
 	health.recordSuccess(time.Now().Add(time.Second))
-	if code := get(); code != http.StatusOK {
+	if code, _ := probe(); code != http.StatusOK {
 		t.Errorf("after recovery: %d, want 200", code)
+	}
+}
+
+type healthBody struct {
+	Healthy         bool `json:"healthy"`
+	CircuitOpen     bool `json:"circuit_open"`
+	BudgetExhausted bool `json:"budget_exhausted"`
+}
+
+// Health must go 503 when the rate budget is exhausted even though no pass has
+// failed — a pass blocked in Wait is indistinguishable from healthy otherwise.
+// Recovery comes from the window rolling, and the endpoint must reflect both
+// on the next probe (the handler reads the limiter live).
+func TestHealthEndpointTracksBudget(t *testing.T) {
+	clock := testclock.At(time.Date(2026, 6, 1, 12, 30, 0, 0, time.UTC))
+	lim := ratelimit.New(ratelimit.Config{BytesHourly: 100}, clock)
+	health := &daemonHealth{limiter: lim}
+	srv, addr, err := startHealthServer("127.0.0.1:0", health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	probe := func() (int, healthBody) {
+		resp, err := http.Get("http://" + addr + "/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var b healthBody
+		_ = json.NewDecoder(resp.Body).Decode(&b)
+		return resp.StatusCode, b
+	}
+
+	if code, b := probe(); code != http.StatusOK || !b.Healthy {
+		t.Fatalf("fresh: %d %+v", code, b)
+	}
+	// Exhaust the hourly byte budget without any pass failing.
+	lim.RecordResponse(200, 200)
+	code, b := probe()
+	if code != http.StatusServiceUnavailable || b.Healthy || !b.BudgetExhausted {
+		t.Fatalf("budget exhausted: want 503 healthy=false budget_exhausted=true, got %d %+v", code, b)
+	}
+	// The hour rolls: recovery within one probe, no restart.
+	clock.Advance(30 * time.Minute)
+	if code, b := probe(); code != http.StatusOK || !b.Healthy {
+		t.Fatalf("after window roll: %d %+v", code, b)
+	}
+}
+
+func TestHealthEndpointTracksCircuit(t *testing.T) {
+	lim := ratelimit.New(ratelimit.Config{CircuitThreshold: 1}, nil)
+	lim.RecordResponse(0, 429) // trip immediately
+	health := &daemonHealth{limiter: lim}
+	srv, addr, err := startHealthServer("127.0.0.1:0", health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	resp, err := http.Get("http://" + addr + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("open circuit must report 503, got %d", resp.StatusCode)
+	}
+}
+
+// TestSyncPageAtomicCursorBehindData proves the invariant that matters most:
+// when the per-page commit fails, neither the records nor the cursor advance.
+// A failed page must not leave a watermark that leads stored data.
+func TestSyncPageAtomicCursorBehindData(t *testing.T) {
+	cfg := testSyncConfig()
+	wm := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	next := cfg.BaseURL + "/Property?$skip=2"
+	first := syncURL(t, cfg, "Property", wm)
+	fetcher := &fakeFetcher{pages: map[string]*mlsgrid.PageResult{
+		first: {Records: []mlsgrid.Record{
+			rec(t, "TST1", "2026-06-01T13:00:00Z", true),
+		}, NextLink: next},
+	}}
+	st := withState(0, readyState(wm))
+	start := *st.states["Property"].LastModificationTS
+	st.failApply = func(store.PageApply) error { return errors.New("db down") }
+
+	_, err := NewSync(fetcher, st, cfg).RunOnce(context.Background())
+	if err == nil {
+		t.Fatal("a failed page commit must surface as an error")
+	}
+	if got := *st.states["Property"].LastModificationTS; !got.Equal(start) {
+		t.Errorf("cursor moved to %v on a failed commit — must stay at %v", got, start)
+	}
+	if len(st.upsertedKeys) != 0 {
+		t.Errorf("records stored despite a rolled-back page: %v", st.upsertedKeys)
+	}
+}
+
+// TestSyncCursorMonotonicAcrossConcurrentWriters proves a stale-snapshot
+// writer cannot rewind the cursor: the fake applies GREATEST like the store.
+func TestSyncCursorMonotonic(t *testing.T) {
+	st := withState(0, readyState(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)))
+	ctx := context.Background()
+
+	// Process A commits far ahead.
+	ahead := time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC)
+	if _, err := st.ApplyPage(ctx, store.PageApply{
+		Resource: "Property", OriginatingSystem: "testmls", Watermark: &ahead,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Process B, holding an old snapshot, commits a lower watermark.
+	stale := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
+	if _, err := st.ApplyPage(ctx, store.PageApply{
+		Resource: "Property", OriginatingSystem: "testmls", Watermark: &stale,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := st.SyncState(ctx, "Property", "testmls")
+	if !got.LastModificationTS.Equal(ahead) {
+		t.Errorf("cursor rewound to %v — concurrent writers must not overwrite newer progress", got.LastModificationTS)
+	}
+}
+
+// TestSyncRepeatedPagesBoundReprocessing checks the "re-processing window ≤ one
+// page" promise: re-running from the committed cursor re-fetches at most the
+// boundary page, never older data.
+func TestSyncResumesFromCommittedCursor(t *testing.T) {
+	cfg := testSyncConfig()
+	wm := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	url := syncURL(t, cfg, "Property", wm)
+	fetcher := &fakeFetcher{pages: map[string]*mlsgrid.PageResult{
+		url: {Records: []mlsgrid.Record{rec(t, "TST1", "2026-06-01T13:00:00Z", true)}},
+	}}
+	st := withState(0, readyState(wm))
+	if _, err := NewSync(fetcher, st, cfg).RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	committed := *st.states["Property"].LastModificationTS
+
+	// A restart must build its URL from the committed watermark, not the old one.
+	fetcher2 := &fakeFetcher{pages: map[string]*mlsgrid.PageResult{
+		syncURL(t, cfg, "Property", committed): {},
+	}}
+	if _, err := NewSync(fetcher2, st, cfg).RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fetcher2.fetched) == 0 || fetcher2.fetched[0] != syncURL(t, cfg, "Property", committed) {
+		t.Errorf("restart must query from the committed cursor %v, fetched %v", committed, fetcher2.fetched)
 	}
 }
