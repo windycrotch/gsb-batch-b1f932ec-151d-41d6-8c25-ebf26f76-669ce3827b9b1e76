@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,6 +128,15 @@ func (s *Server) Serve(ctx context.Context) error {
 	msgCh := make(chan readResult)
 	go func() {
 		defer close(msgCh)
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(s.errOut, "mcp: panic in message reader: %v\n%s\n", r, debug.Stack())
+				select {
+				case msgCh <- readResult{err: fmt.Errorf("mcp reader panic: %v", r)}:
+				case <-ctx.Done():
+				}
+			}
+		}()
 		for {
 			payload, framed, err := readRPCMessage(br)
 			select {
@@ -268,7 +278,18 @@ func (s *Server) handleInitialize(params json.RawMessage) (any, *RPCError) {
 	}, nil
 }
 
-func (s *Server) handleToolsCall(ctx context.Context, params json.RawMessage) (any, *RPCError) {
+func (s *Server) handleToolsCall(ctx context.Context, params json.RawMessage) (result any, rpcErr *RPCError) {
+	// A panic inside a query (e.g. during shutdown or a malformed graph state)
+	// must become a JSON-RPC internal error rather than crash the server process
+	// or leave later requests observing a dead connection.
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(s.errOut, "mcp: recovered panic in tools/call: %v\n%s\n", r, debug.Stack())
+			result = nil
+			rpcErr = &RPCError{Code: rpcErrInternal, Message: fmt.Sprintf("tool call panicked: %v", r)}
+		}
+	}()
+
 	var callReq struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`

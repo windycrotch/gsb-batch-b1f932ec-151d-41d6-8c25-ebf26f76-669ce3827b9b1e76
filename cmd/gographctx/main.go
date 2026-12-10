@@ -477,7 +477,7 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 			if fileArg != "" {
 				argMap["file"] = fileArg
 			}
-		case "get_callers", "get_callees", "get_impact":
+		case "get_callers", "get_callees", "get_impact", "find_references":
 			if symbolArg != "" {
 				argMap["symbol"] = symbolArg
 			}

@@ -366,24 +366,39 @@ func (h *Handler) handleCallNeighbor(v *graph.ReadView, rawArgs json.RawMessage,
 		}
 	}
 
+	hintSampleTotal := 0
+	if isCallers {
+		hintSampleTotal = len(hints.Samples)
+	}
+	renderEnvelope := func(itemN, hintCap int) (int, any, []graph.ResolutionTier) {
+		itemN = min(max(itemN, 0), len(capped))
+		env := map[string]any{
+			"found":  true,
+			"target": targetSummary,
+			key:      capped[:itemN],
+		}
+		if isCallers && hints.Count > 0 {
+			renderedHints := hints
+			if hintCap >= 0 && hintCap < len(renderedHints.Samples) {
+				renderedHints.Samples = slices.Clone(hints.Samples[:hintCap])
+			}
+			env["unresolved_hints"] = renderedHints
+		}
+		return itemN, env, tiers[:itemN]
+	}
+
 	return ToolPayload{
-		Summary:      summary,
-		Total:        total,
-		MaxItems:     len(capped),
-		PreTruncated: preTruncated,
-		ItemTiers:    tiers,
+		Summary:         summary,
+		Total:           total,
+		MaxItems:        len(capped),
+		PreTruncated:    preTruncated,
+		ItemTiers:       tiers,
+		HintSampleCount: hintSampleTotal,
 		BuildEnvelope: func(n int) (int, any) {
-			n = min(n, len(capped))
-			env := map[string]any{
-				"found":  true,
-				"target": targetSummary,
-				key:      capped[:n],
-			}
-			if isCallers && hints.Count > 0 {
-				env["unresolved_hints"] = hints
-			}
-			return n, env
+			r, d, _ := renderEnvelope(n, len(hints.Samples))
+			return r, d
 		},
+		BuildBudgetEnvelope: renderEnvelope,
 	}, nil
 }
 
@@ -454,6 +469,36 @@ func (h *Handler) handleGetImpact(v *graph.ReadView, rawArgs json.RawMessage) (T
 		affectedFiles[i] = h.formatter.StripRepoPath(af)
 	}
 
+	// Present impacted rows confidence-descending so token-budget prefix
+	// trimming retains the strongest edges first. Depth and source location
+	// remain deterministic tie-breaks; each row still carries its depth.
+	order := make([]int, len(items))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		if c := cmp.Compare(tiers[a], tiers[b]); c != 0 {
+			return c // smaller ResolutionTier number = stronger confidence
+		}
+		if c := cmp.Compare(items[a].Depth, items[b].Depth); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(items[a].Symbol.File, items[b].Symbol.File); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(items[a].Symbol.StartLine, items[b].Symbol.StartLine); c != 0 {
+			return c
+		}
+		return cmp.Compare(items[a].Symbol.QName, items[b].Symbol.QName)
+	})
+	sortedItems := make([]ImpactEntry, len(items))
+	sortedTiers := make([]graph.ResolutionTier, len(tiers))
+	for i, idx := range order {
+		sortedItems[i] = items[idx]
+		sortedTiers[i] = tiers[idx]
+	}
+	items, tiers = sortedItems, sortedTiers
+
 	capped := items
 	preTruncated := false
 	if len(capped) > limit {
@@ -472,81 +517,68 @@ func (h *Handler) handleGetImpact(v *graph.ReadView, rawArgs json.RawMessage) (T
 		}
 	}
 
+	renderEnvelope := func(itemN, hintCap int) (int, any, []graph.ResolutionTier) {
+		itemN = min(max(itemN, 0), len(capped))
+		env := map[string]any{
+			"found":          true,
+			"target":         targetSummary,
+			"max_depth":      impact.MaxDepth,
+			"direct_callers": impact.DirectCallers,
+			"total_impacted": impact.TotalImpacted,
+			"certain_count":  impact.CertainCount,
+			"likely_count":   impact.LikelyCount,
+			"affected_files": affectedFiles,
+			"impacted":       capped[:itemN],
+		}
+		if hints.Count > 0 {
+			renderedHints := hints
+			if hintCap >= 0 && hintCap < len(renderedHints.Samples) {
+				renderedHints.Samples = slices.Clone(hints.Samples[:hintCap])
+			}
+			env["unresolved_hints"] = renderedHints
+		}
+		return itemN, env, tiers[:itemN]
+	}
+
 	return ToolPayload{
-		Summary:      summary,
-		Total:        impact.TotalImpacted,
-		MaxItems:     len(capped),
-		PreTruncated: preTruncated,
-		ItemTiers:    tiers,
+		Summary:         summary,
+		Total:           impact.TotalImpacted,
+		MaxItems:        len(capped),
+		PreTruncated:    preTruncated,
+		ItemTiers:       tiers,
+		HintSampleCount: len(hints.Samples),
 		BuildEnvelope: func(n int) (int, any) {
-			n = min(n, len(capped))
-			env := map[string]any{
-				"found":          true,
-				"target":         targetSummary,
-				"max_depth":      impact.MaxDepth,
-				"direct_callers": impact.DirectCallers,
-				"total_impacted": impact.TotalImpacted,
-				"certain_count":  impact.CertainCount,
-				"likely_count":   impact.LikelyCount,
-				"affected_files": affectedFiles,
-				"impacted":       capped[:n],
-			}
-			if hints.Count > 0 {
-				env["unresolved_hints"] = hints
-			}
-			return n, env
+			r, d, _ := renderEnvelope(n, len(hints.Samples))
+			return r, d
 		},
+		BuildBudgetEnvelope: renderEnvelope,
 	}, nil
 }
 
-func (h *Handler) collectUnresolvedHints(v *graph.ReadView, target graph.Node) UnresolvedHints {
-	if v == nil || target.UID.IsZero() || target.Name == "" {
-		return UnresolvedHints{}
-	}
-	const maxSamples = 5
-	var samples []UnresolvedSiteSample
-	total := 0
-	for _, cs := range v.GetCallSites() {
-		if cs.Status == graph.CallStatusExternal {
-			continue
-		}
-		matched := cs.Status == graph.CallStatusAmbiguous && slices.Contains(cs.Candidates, target.UID)
-		if !matched && callSiteMatchesTargetName(cs.LookupKey, cs.CalleeExpr, target.Name) {
-			matched = true
-		}
-		if !matched {
-			continue
-		}
-		total++
-		if len(samples) < maxSamples {
-			samples = append(samples, UnresolvedSiteSample{
-				File:       h.formatter.StripRepoPath(cs.File),
-				Line:       cs.Line,
-				Column:     cs.Column,
-				CalleeExpr: cs.CalleeExpr,
-				Status:     cs.Status.String(),
-				Reason:     cs.Reason,
-			})
-		}
-	}
-	return UnresolvedHints{Count: total, Samples: samples}
-}
+// maxUnresolvedHintSamples mirrors graph.MaxUnresolvedHintSamples and is the
+// number of canonical samples embedded in every query response.
+const maxUnresolvedHintSamples = graph.MaxUnresolvedHintSamples
 
-func callSiteMatchesTargetName(lookupKey, calleeExpr, targetName string) bool {
-	if targetName == "" {
-		return false
+// collectUnresolvedHints returns the ONE canonical hint set for target. All
+// three call-oriented entries (get_callers, get_impact, find_references) call
+// this same function against the same ReadView, guaranteeing identical counts
+// and identical ordered sample sets. Matching excludes CallStatusExternal
+// (stdlib/builtins/third-party) and rejects sites whose qualified identity
+// resolves to a different known symbol.
+func (h *Handler) collectUnresolvedHints(v *graph.ReadView, target graph.Node) UnresolvedHints {
+	set := v.UnresolvedHintsFor(target, maxUnresolvedHintSamples)
+	hints := UnresolvedHints{Count: set.Count}
+	for _, s := range set.Samples {
+		hints.Samples = append(hints.Samples, UnresolvedSiteSample{
+			File:       h.formatter.StripRepoPath(s.File),
+			Line:       s.Line,
+			Column:     s.Column,
+			CalleeExpr: s.CalleeExpr,
+			Status:     s.Status.String(),
+			Reason:     s.Reason,
+		})
 	}
-	if idx := strings.LastIndex(lookupKey, "::"); idx >= 0 {
-		if lookupKey[idx+2:] == targetName {
-			return true
-		}
-	} else if lookupKey == targetName {
-		return true
-	}
-	if calleeExpr == targetName || strings.HasSuffix(calleeExpr, "."+targetName) || strings.HasSuffix(calleeExpr, "::"+targetName) {
-		return true
-	}
-	return false
+	return hints
 }
 
 func (h *Handler) handleFileOutline(v *graph.ReadView, rawArgs json.RawMessage) (ToolPayload, error) {
@@ -1250,35 +1282,46 @@ func (h *Handler) handleFindReferences(v *graph.ReadView, rawArgs json.RawMessag
 	}
 
 	targetSummary := h.toSymbolSummary(target)
-	var hints UnresolvedHints
-	if filter == "all" || filter == "calls" {
-		hints = h.collectUnresolvedHints(v, target)
-	}
+	// find_references always surfaces the same canonical unresolved hint set as
+	// get_callers/get_impact for the resolved target, regardless of kind_filter,
+	// so the three entries never disagree on the hint count or sample set.
+	hints := h.collectUnresolvedHints(v, target)
 	summary := fmt.Sprintf("%d reference(s) to %s (filter=%s)", total, target.QName, filter)
 	if hints.Count > 0 {
 		summary = fmt.Sprintf("%s (%d unresolved call site(s) might match)", summary, hints.Count)
 	}
 
+	renderEnvelope := func(itemN, hintCap int) (int, any, []graph.ResolutionTier) {
+		itemN = min(max(itemN, 0), len(items))
+		env := map[string]any{
+			"found":       true,
+			"target":      targetSummary,
+			"kind_filter": filter,
+			"by_kind":     byKindCount,
+			"references":  items[:itemN],
+		}
+		if hints.Count > 0 {
+			renderedHints := hints
+			if hintCap >= 0 && hintCap < len(renderedHints.Samples) {
+				renderedHints.Samples = slices.Clone(hints.Samples[:hintCap])
+			}
+			env["unresolved_hints"] = renderedHints
+		}
+		return itemN, env, tiers[:itemN]
+	}
+
 	return ToolPayload{
-		Summary:      summary,
-		Total:        total,
-		MaxItems:     len(items),
-		PreTruncated: preTruncated,
-		ItemTiers:    tiers,
+		Summary:         summary,
+		Total:           total,
+		MaxItems:        len(items),
+		PreTruncated:    preTruncated,
+		ItemTiers:       tiers,
+		HintSampleCount: len(hints.Samples),
 		BuildEnvelope: func(n int) (int, any) {
-			n = min(n, len(items))
-			env := map[string]any{
-				"found":       true,
-				"target":      targetSummary,
-				"kind_filter": filter,
-				"by_kind":     byKindCount,
-				"references":  items[:n],
-			}
-			if hints.Count > 0 {
-				env["unresolved_hints"] = hints
-			}
-			return n, env
+			r, d, _ := renderEnvelope(n, len(hints.Samples))
+			return r, d
 		},
+		BuildBudgetEnvelope: renderEnvelope,
 	}, nil
 }
 
