@@ -1,0 +1,148 @@
+package mcp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/timescale/tiger-cli/internal/api"
+	"github.com/timescale/tiger-cli/internal/common"
+	"github.com/timescale/tiger-cli/internal/util"
+)
+
+// ServiceResizeInput represents input for service_resize
+type ServiceResizeInput struct {
+	ServiceID string `json:"service_id"`
+	CPUMemory string `json:"cpu_memory,omitempty"`
+	IOPS      *int   `json:"iops,omitempty"`
+}
+
+// The handler requires at least one of cpu_memory and iops.
+func (ServiceResizeInput) Schema() *jsonschema.Schema {
+	schema := util.Must(jsonschema.For[ServiceResizeInput](nil))
+	setServiceIDSchemaProperties(schema)
+
+	setCPUMemorySchemaProperties(schema, false,
+		"CPU and memory allocation combination. If not specified, the service keeps its current CPU and memory.",
+		"The valid combinations depend on the service's platform (the platform field from service_get).")
+
+	setIOPSSchemaProperties(schema, "If not specified while changing CPU/memory on the fluid platform, the IOPS is set to the baseline for the new size.")
+
+	return schema
+}
+
+// ServiceResizeOutput represents output for service_resize
+type ServiceResizeOutput struct {
+	Resources *ResourceInfo `json:"resources,omitempty"`
+	Message   string        `json:"message"`
+}
+
+func (ServiceResizeOutput) Schema() *jsonschema.Schema {
+	schema := util.Must(jsonschema.For[ServiceResizeOutput](nil))
+	setResourceInfoSchemaProperties(schema.Properties["resources"])
+	schema.Properties["message"].Description = "Human-readable outcome of the operation"
+	return schema
+}
+
+func newServiceResizeTool() *mcp.Tool {
+	return &mcp.Tool{
+		Name:  toolServiceResize,
+		Title: "Resize Database Service",
+		Description: `Resize a database service by changing its CPU and memory allocation or its provisioned IOPS. At least one of cpu_memory or iops is required.
+
+This tool changes the compute resources allocated to your database service. It returns once
+the resize request is accepted, without waiting for the resize to complete, which may take
+several minutes. The service may be temporarily unavailable during the resize operation.
+
+WARNING: Creates billable resource changes. Increasing resources will increase costs.`,
+		InputSchema:  ServiceResizeInput{}.Schema(),
+		OutputSchema: ServiceResizeOutput{}.Schema(),
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(false), // Not destructive, just modifies resources
+			IdempotentHint:  true,       // Can resize to same size multiple times
+			OpenWorldHint:   new(false),
+			Title:           "Resize Database Service",
+		},
+	}
+}
+
+// handleServiceResize handles the service_resize MCP tool
+func (s *Server) handleServiceResize(ctx context.Context, req *mcp.CallToolRequest, input ServiceResizeInput) (*mcp.CallToolResult, ServiceResizeOutput, error) {
+	cfg, client, projectID, err := s.app.GetAll()
+	if err != nil {
+		return nil, ServiceResizeOutput{}, err
+	}
+
+	// The CPU/memory check needs the service, so refuse read_only=all before
+	// fetching it, then gate on the fetched service's own tag.
+	if cfg.ReadOnly.BlocksAll() {
+		return nil, ServiceResizeOutput{}, common.ErrReadOnly
+	}
+	current, err := common.GetService(ctx, client, projectID, input.ServiceID)
+	if err != nil {
+		return nil, ServiceResizeOutput{}, err
+	}
+	if err := common.CheckReadOnly(cfg, common.ServiceEnvironmentTag(*current)); err != nil {
+		return nil, ServiceResizeOutput{}, err
+	}
+
+	s.logger.Info("MCP: Resizing service",
+		slog.String("project_id", projectID),
+		slog.String("service_id", input.ServiceID),
+		slog.String("cpu_memory", input.CPUMemory),
+		slog.Any("iops", input.IOPS),
+	)
+
+	// An IOPS-only resize omits CPU and memory, which the API leaves unchanged.
+	if input.CPUMemory == "" && input.IOPS == nil {
+		return nil, ServiceResizeOutput{}, errors.New("at least one of cpu_memory or iops is required")
+	}
+	var cpuMillis, memoryGBs *string
+	if input.CPUMemory != "" {
+		// Parse CPU/Memory combination against the combinations of the
+		// service's platform.
+		cpuMillisStr, memoryGBsStr, err := common.CPUMemoryConfigsFor(util.Deref(current.Platform)).WithoutShared().Parse(input.CPUMemory)
+		if err != nil {
+			return nil, ServiceResizeOutput{}, fmt.Errorf("invalid CPU/Memory specification: %w", err)
+		}
+		cpuMillis, memoryGBs = &cpuMillisStr, &memoryGBsStr
+	}
+
+	// Prepare resize request
+	resizeReq := api.ResizeInput{
+		CPUMillis: cpuMillis,
+		MemoryGbs: memoryGBs,
+		Iops:      input.IOPS,
+	}
+
+	// Make API call to resize service
+	resp, err := client.ResizeServiceWithResponse(ctx, projectID, input.ServiceID, resizeReq)
+	if err != nil {
+		return nil, ServiceResizeOutput{}, fmt.Errorf("failed to resize service: %w", err)
+	}
+
+	// Handle API response
+	if resp.StatusCode() != http.StatusAccepted {
+		return nil, ServiceResizeOutput{}, common.ExitWithErrorFromStatusCode(resp.StatusCode(), resp.JSON4XX)
+	}
+
+	if resp.JSON202 == nil {
+		return nil, ServiceResizeOutput{}, fmt.Errorf("empty response from API")
+	}
+
+	service := *resp.JSON202
+
+	detail := s.convertToServiceDetail(cfg, service, false)
+	output := ServiceResizeOutput{
+		Resources: detail.Resources,
+		Message:   "Resize request accepted. The resize is in progress and may take several minutes to complete.",
+	}
+
+	return nil, output, nil
+}

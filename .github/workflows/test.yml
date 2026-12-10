@@ -1,0 +1,89 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: '0 8 * * *'
+  workflow_dispatch: # still allow manual triggering
+
+# A new push to a PR cancels its earlier runs. A run on main is never cancelled
+# once started, though a newer one still replaces any run still waiting.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ./go.mod
+          check-latest: true
+          cache: true
+
+      - name: ShellCheck
+        run: shellcheck scripts/install.sh
+
+      - name: Mod
+        run: go mod tidy --diff
+
+      - name: Generate
+        run: |
+          go generate ./...
+          git add --intent-to-add . # so newly generated files (e.g. docs for a new command) show up in the diff
+          git diff --exit-code || { echo "::error::generated files are out of date; run 'go generate ./...' and commit the result (never edit generated files by hand)"; exit 1; }
+
+      - name: Format
+        run: go tool gofumpt -d . || { echo "::error::files have not been formatted with gofumpt; run 'go tool gofumpt -l -w .' and commit the result"; exit 1; }
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Fix
+        run: go fix -diff ./...
+
+      - name: Staticcheck
+        run: go tool staticcheck ./...
+
+      - name: Govulncheck
+        run: go tool govulncheck ./...
+
+      - name: Test
+        env:
+          TIGER_PUBLIC_KEY_INTEGRATION: ${{ secrets.TIGER_PUBLIC_KEY_INTEGRATION }}
+          TIGER_SECRET_KEY_INTEGRATION: ${{ secrets.TIGER_SECRET_KEY_INTEGRATION }}
+          # Runs the integration tests. Pull requests from forks don't get the
+          # secrets above, so they skip the ones that need credentials.
+          TIGER_INTEGRATION: "1"
+        # Under -coverpkg, the percentages go test prints are of the whole
+        # module, not the package. Writing covdata lets the Coverage step
+        # report real per-package figures.
+        run: mkdir -p covdata && go test -race -timeout 15m -cover -coverpkg=./... ./... -args -test.gocoverdir="$PWD/covdata"
+
+      - name: Coverage
+        run: go tool covdata percent -i=covdata
+
+      - name: Generate coverage report
+        run: |
+          go tool covdata textfmt -i=covdata -o=coverage.out
+          go tool cover -html=coverage.out -o=coverage.html
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage.html
+          path: coverage.html

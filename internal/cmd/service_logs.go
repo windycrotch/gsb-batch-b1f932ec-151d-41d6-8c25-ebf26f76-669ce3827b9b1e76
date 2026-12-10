@@ -1,0 +1,100 @@
+package cmd
+
+import (
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/timescale/tiger-cli/internal/common"
+)
+
+// buildServiceLogsCmd creates the logs command for viewing service logs
+func buildServiceLogsCmd(app *common.App) *cobra.Command {
+	var tail int
+	var since time.Time
+	var until time.Time
+	var node int
+
+	cmd := &cobra.Command{
+		Use:     "logs [name-or-id]",
+		Aliases: []string{"log"},
+		Short:   "View logs for a service",
+		Long: `View logs for a database service.
+
+Fetches and displays logs from the specified service. By default, shows the last
+100 log entries. Supports filtering by time range.
+
+The service can be given by ID or name as an argument, or will use the default
+service from your configuration.`,
+		Example: `  # View last 100 logs for default service (default behavior)
+  tiger service logs
+
+  # View logs for specific service
+  tiger service logs svc-12345
+
+  # View logs within a time range
+  tiger service logs --since "2024-01-15T09:00:00Z" --until "2024-01-15T10:00:00Z"
+
+  # View logs for a specific node (for services with HA replicas)
+  tiger service logs --node 1
+
+  # View last 50 lines
+  tiger service logs --tail 50
+
+  # View last 1000 lines
+  tiger service logs --tail 1000`,
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: serviceRefCompletion(app),
+		SilenceUsage:      true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, client, projectID, err := app.GetAll()
+			if err != nil {
+				return err
+			}
+
+			// Determine the service ref
+			serviceRef, err := getServiceRef(cmd, cfg, args)
+			if err != nil {
+				return err
+			}
+
+			service, err := resolveService(cmd.Context(), client, projectID, serviceRef)
+			if err != nil {
+				return err
+			}
+
+			// Check if node flag was explicitly set (0 is a valid node)
+			// If not set, omit the parameter and let the backend fetch primaryOrdinal
+			var nodePtr *int
+			if cmd.Flags().Changed("node") {
+				nodePtr = &node
+			}
+
+			// Fetch logs with pagination support
+			logs, err := common.FetchServiceLogs(cmd.Context(), common.FetchServiceLogsArgs{
+				Client:    client,
+				ProjectID: projectID,
+				ServiceID: service.ServiceID,
+				Tail:      tail,
+				Since:     since,
+				Until:     until,
+				Node:      nodePtr,
+			})
+			if err != nil {
+				return err
+			}
+
+			return outputLogs(cmd, cfg, logs)
+		},
+	}
+
+	// Add flags
+	cmd.Flags().IntVar(&tail, "tail", 100, "Number of log lines to show")
+	cmd.Flags().TimeVar(&since, "since", time.Time{}, []string{time.RFC3339}, "Fetch logs after this timestamp (RFC3339 format, e.g., 2024-01-15T09:00:00Z)")
+	cmd.Flags().TimeVar(&until, "until", time.Time{}, []string{time.RFC3339}, "Fetch logs before this timestamp (RFC3339 format, e.g., 2024-01-15T10:00:00Z)")
+	cmd.Flags().IntVar(&node, "node", 0, "Specific service node to fetch logs from (for services with HA replicas, 0 is valid)")
+	cmd.Flags().VarP(new(outputFlag), "output", "o", "Output format (text, json, yaml)")
+	registerFlagCompletion(cmd, "output", outputCompletion())
+
+	return cmd
+}
