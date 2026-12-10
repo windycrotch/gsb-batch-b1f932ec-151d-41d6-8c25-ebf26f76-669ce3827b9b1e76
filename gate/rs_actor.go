@@ -8,7 +8,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 )
 
-//RoleActor 玩家角色进程
+// RoleActor 玩家角色进程
 type RoleActor struct {
 	stopCh chan struct{} // 关闭通道
 
@@ -25,9 +25,14 @@ type RoleActor struct {
 	online bool //在线状态
 	status bool //更新状态
 	timer  int  //计时
+
+	// 当前绑定 WS 连接的会话世代令牌（由 sessionBind 注入），
+	// 用于围栏旧连接的断线/接管事件，防止误踢新会话。
+	wsGen    uint64
+	wsConnID uint64
 }
 
-//NewRole 启动一个新玩家角色
+// NewRole 启动一个新玩家角色
 func NewRole() *RoleActor {
 	return &RoleActor{
 		stopCh: make(chan struct{}),
@@ -47,6 +52,12 @@ func (rs *RoleActor) Receive(ctx actor.Context) {
 		glog.Notice("Restarting, actor is about to restart")
 	case *actor.ReceiveTimeout:
 		glog.Infof("ReceiveTimeout: %v", ctx.Self().String())
+	case *sessionBind:
+		rs.handleSessionBind(msg)
+	case *roleDisconnected:
+		rs.handleRoleDisconnected(msg, ctx)
+	case *sessionSuperseded:
+		rs.handleSessionSuperseded(msg, ctx)
 	case proto.Message:
 		rs.Handler(msg, ctx)
 	default:
@@ -54,7 +65,7 @@ func (rs *RoleActor) Receive(ctx actor.Context) {
 	}
 }
 
-//初始化
+// 初始化
 func (rs *RoleActor) initRs() *actor.PID {
 	props := actor.FromProducer(func() actor.Actor { return rs }) //实例
 	return actor.Spawn(props)                                     //启动一个进程

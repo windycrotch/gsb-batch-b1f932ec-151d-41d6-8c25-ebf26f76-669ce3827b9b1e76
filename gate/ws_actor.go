@@ -7,7 +7,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 )
 
-//test
+// test
 type testWs struct{ Who string }
 
 // Receive is sent messages to be processed from the mailbox associated with the instance of the actor
@@ -28,6 +28,9 @@ func (ws *WSConn) Receive(ctx actor.Context) {
 	case *testWs:
 		glog.Infof("self %s\n", ctx.Self().String())
 		glog.Infof("msg.Who %v\n", msg.Who)
+	case *kickOldSession:
+		// 新登录接管导致的旧连接有序关闭（携带世代围栏）。
+		ws.handleKick(msg, ctx)
 	case proto.Message:
 		ws.Handler(msg, ctx)
 	default:
@@ -35,7 +38,7 @@ func (ws *WSConn) Receive(ctx actor.Context) {
 	}
 }
 
-//初始化
+// 初始化
 func (ws *WSConn) initWs() *actor.PID {
 	props := actor.FromProducer(func() actor.Actor { return ws }) //实例
 	return actor.Spawn(props)                                     //启动一个进程

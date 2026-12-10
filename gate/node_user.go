@@ -24,25 +24,20 @@ func (a *GateActor) handlerUser(msg interface{}, ctx actor.Context) {
 		arg := msg.(*pb.PayCurrency)
 		glog.Debugf("PayCurrency %#v", arg)
 		userid := arg.Userid
-		if v, ok := a.online[userid]; ok {
-			v.Tell(arg)
-		} else if v, ok := a.offline[userid]; ok {
+		if v := hubRolePid(userid); v != nil {
 			v.Tell(arg)
 		} else {
-			//离线
+			//离线且无缓存角色,转发中心角色服务
 			a.rolePid.Tell(arg)
 		}
 	case *pb.ChangeCurrency:
 		arg := msg.(*pb.ChangeCurrency)
 		userid := arg.Userid
-		if v, ok := a.online[userid]; ok {
-			glog.Infof("ChangeCurrency %#v", arg)
-			v.Tell(msg)
-		} else if v, ok := a.offline[userid]; ok {
+		if v := hubRolePid(userid); v != nil {
 			glog.Infof("ChangeCurrency %#v", arg)
 			v.Tell(msg)
 		} else {
-			glog.Infof("ChangeCurrency %#v", arg)
+			glog.Infof("ChangeCurrency %#v (central)", arg)
 			//离线
 			a.rolePid.Tell(msg)
 		}
@@ -57,10 +52,8 @@ func (a *GateActor) handlerUser(msg interface{}, ctx actor.Context) {
 		arg := msg.(*pb.WxpayGoods)
 		glog.Debugf("WxpayGoods: %v", arg)
 		userid := arg.Userid
-		if v, ok := a.online[userid]; ok {
+		if v := hubRolePid(userid); v != nil {
 			v.Tell(arg)
-		} else if v, ok := a.offline[userid]; ok {
-			v.Tell(msg)
 		} else {
 			glog.Errorf("WxpayGoods: %v", arg)
 		}
@@ -71,14 +64,12 @@ func (a *GateActor) handlerUser(msg interface{}, ctx actor.Context) {
 	}
 }
 
-//节点广播消息
+// 节点广播消息
 func (a *GateActor) broadcast(msg interface{}) {
-	for _, v := range a.online {
-		v.Tell(msg)
-	}
+	hubBroadcastOnline(msg)
 }
 
-//节点广播消息推送
+// 节点广播消息推送
 func (a *GateActor) pushNotice(arg *pb.SyncConfig) {
 	switch arg.Type {
 	case pb.CONFIG_NOTICE: //公告
@@ -106,9 +97,9 @@ func (a *GateActor) pushNotice(arg *pb.SyncConfig) {
 				} else {
 					s := utils.Split(v.Userid, ",")
 					for _, val := range s {
-						//玩家个人消息单独通知
-						if val, ok := a.online[val]; ok {
-							val.Tell(msg)
+						//玩家个人消息单独通知（仅在线连接）
+						if rp := hubOnlineRolePid(val); rp != nil {
+							rp.Tell(msg)
 						}
 					}
 				}

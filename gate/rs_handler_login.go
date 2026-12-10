@@ -14,7 +14,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 )
 
-//玩家数据请求处理
+// 玩家数据请求处理
 func (rs *RoleActor) handlerLogin(msg interface{}, ctx actor.Context) {
 	switch msg.(type) {
 	case *pb.CRegist:
@@ -81,7 +81,7 @@ func (rs *RoleActor) handlerLogin(msg interface{}, ctx actor.Context) {
 	}
 }
 
-//别处登录
+// 别处登录
 func (rs *RoleActor) loginElse() {
 	arg := new(pb.SLoginOut)
 	glog.Debugf("SLoginOut %s", rs.User.Userid)
@@ -107,7 +107,7 @@ func (rs *RoleActor) loginElse() {
 	rs.online = false
 }
 
-//离开游戏处理
+// 离开游戏处理
 func (rs *RoleActor) leaveDesk() {
 	if rs.gamePid == nil {
 		return
@@ -142,7 +142,7 @@ func (rs *RoleActor) leaveDesk() {
 	}
 }
 
-//登录成功处理
+// 登录成功处理
 func (rs *RoleActor) logined(arg *pb.LoginSuccess, ctx actor.Context) {
 	if !rs.loginedGetUser(arg.Userid, ctx) {
 		glog.Errorf("logined fail %s, %s", ctx.Self().String(), arg.Userid)
@@ -161,7 +161,7 @@ func (rs *RoleActor) logined(arg *pb.LoginSuccess, ctx actor.Context) {
 	rs.online = true
 }
 
-//登录后获取数据
+// 登录后获取数据
 func (rs *RoleActor) loginedGetUser(userid string, ctx actor.Context) bool {
 	//关闭旧进程
 	rs.loginElseGate(userid)
@@ -198,7 +198,7 @@ func (rs *RoleActor) loginedGetUser(userid string, ctx actor.Context) bool {
 	return false
 }
 
-//别处登录处理
+// 别处登录处理
 func (rs *RoleActor) loginElseGate(userid string) {
 	msg1 := new(pb.LoginElse)
 	msg1.Userid = userid
@@ -210,12 +210,12 @@ func (rs *RoleActor) loginElseGate(userid string) {
 	}
 }
 
-//登录失败 TODO 优化
+// 登录失败 TODO 优化
 func (rs *RoleActor) loginFailed(ctx actor.Context) {
 	ctx.Self().Tell(new(pb.OfflineStop))
 }
 
-//默认头像
+// 默认头像
 func (rs *RoleActor) setHeadImag(isRegist bool, ctx actor.Context) {
 	if !isRegist {
 		//return
@@ -240,7 +240,7 @@ func (rs *RoleActor) setHeadImag(isRegist bool, ctx actor.Context) {
 	rs.User.Photo = head + "/" + HeadImagList[i].Photo
 }
 
-//登录成功日志处理
+// 登录成功日志处理
 func (rs *RoleActor) loginedLog(arg *pb.LoginSuccess) {
 	rs.User.LoginIP = arg.Ip
 	//连续登录
@@ -282,7 +282,7 @@ func (rs *RoleActor) loginedLog(arg *pb.LoginSuccess) {
 	}
 }
 
-//test
+// test
 func (rs *RoleActor) loginedLog2() {
 	var diamond, coin int64
 	if rs.User.GetDiamond() < 10000 {
@@ -299,7 +299,7 @@ func (rs *RoleActor) loginedLog2() {
 	rs.addCurrency(diamond, coin, 0, 0, int32(pb.LOG_TYPE11))
 }
 
-//Send 发送消息
+// Send 发送消息
 func (rs *RoleActor) Send(msg interface{}) {
 	//glog.Debugf("Send %#v", msg)
 	if rs.stopCh == nil {
@@ -325,7 +325,7 @@ func (rs *RoleActor) Send(msg interface{}) {
 	}
 }
 
-//StopRs 关闭
+// StopRs 关闭
 func (rs *RoleActor) StopRs() {
 	select {
 	case <-rs.stopCh:
@@ -338,7 +338,7 @@ func (rs *RoleActor) StopRs() {
 	rs.pid.Stop()
 }
 
-//CloseWs 关闭连接
+// CloseWs 关闭连接
 func (rs *RoleActor) CloseWs() {
 	if rs.wsPid == nil {
 		return

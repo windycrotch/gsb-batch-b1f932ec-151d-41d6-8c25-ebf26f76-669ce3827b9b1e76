@@ -3,6 +3,7 @@ package main
 import (
 	"time"
 
+	"gohappy/gate/session"
 	"gohappy/glog"
 	"gohappy/pb"
 
@@ -10,7 +11,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 )
 
-//Handler 消息处理
+// Handler 消息处理
 func (a *GateActor) Handler(msg interface{}, ctx actor.Context) {
 	switch msg.(type) {
 	case *pb.Connected:
@@ -42,7 +43,7 @@ func (a *GateActor) Handler(msg interface{}, ctx actor.Context) {
 	}
 }
 
-//启动服务
+// 启动服务
 func (a *GateActor) start(ctx actor.Context) {
 	glog.Infof("gate start: %v", ctx.Self().String())
 	//dbms
@@ -67,9 +68,10 @@ func (a *GateActor) start(ctx actor.Context) {
 	go a.ticker(ctx)
 }
 
-//时钟
+// 时钟：每秒检查一次离线缓存到期，保证过期条目及时收割、
+// 在线表/离线表/缓存计时三者一致。
 func (a *GateActor) ticker(ctx actor.Context) {
-	tick := time.Tick(30 * time.Second)
+	tick := time.Tick(gateReapInterval)
 	msg := new(pb.Tick)
 	for {
 		select {
@@ -88,14 +90,13 @@ func (a *GateActor) ticker(ctx actor.Context) {
 	}
 }
 
-//钟声
+// 钟声：收割到期离线缓存（唯一正式下线通知在 reapOffline 内保证）
 func (a *GateActor) ding(ctx actor.Context) {
-	//glog.Debugf("ding: %v", ctx.Self().String())
-	//下线离线玩家
-	a.offlineStop(ctx)
+	_ = ctx
+	a.reapOffline()
 }
 
-//关闭时钟
+// 关闭时钟
 func (a *GateActor) closeTick() {
 	select {
 	case <-a.stopCh:
@@ -107,31 +108,60 @@ func (a *GateActor) closeTick() {
 }
 
 func (a *GateActor) handlerStop(ctx actor.Context) {
-	glog.Debugf("handlerStop: %s", a.Name)
-	//关闭
+	glog.Infof("handlerStop: %s begin", a.Name)
+	// 停止周期收割时钟
 	a.closeTick()
-	//关闭消息
-	msg1 := new(pb.OfflineStop)
-	for k, v := range a.offline {
-		glog.Debugf("Stop offline role: %s", k)
-		v.Tell(msg1)
+
+	// 会话状态机翻转关停：此后新登录 Attach 被拒绝；
+	// 一次性返回在线与离线缓存中的全部账号动作。
+	actions := sessionHub.Shutdown()
+	glog.Infof("handlerStop: %s shutdown actions=%d", a.Name, len(actions))
+
+	for _, act := range actions {
+		switch act.Phase {
+		case session.PhaseOnline:
+			// 在线连接：有序下发停服踢人帧并关闭 socket。
+			if ws, ok := act.Conn.(*WSConn); ok && ws != nil {
+				ws.kickClose(int32(pb.LOGOUT_TYPE2), time.Now())
+			} else if act.Conn != nil {
+				act.Conn.Close()
+			}
+			// 角色进程收到停服信号后做收尾并停止。
+			if rp, ok := act.Role.(*actor.PID); ok && rp != nil {
+				rp.Tell(new(pb.ServeClose))
+			}
+		case session.PhaseOffline:
+			// 离线缓存角色：收到下线信号并停止缓存进程。
+			if rp, ok := act.Role.(*actor.PID); ok && rp != nil {
+				rp.Tell(new(pb.OfflineStop))
+			}
+			// 离线缓存角色在关停时也要收到唯一一次正式下线通知（结算）。
+			if act.Logout != nil {
+				arg := new(pb.Logout)
+				arg.Userid = act.Account
+				if rp, ok := act.Role.(*actor.PID); ok && rp != nil {
+					arg.Sender = rp
+				}
+				if a.rolePid != nil {
+					a.rolePid.Tell(arg)
+				}
+				if a.roomPid != nil {
+					a.roomPid.Tell(arg)
+				}
+			}
+		}
 	}
-	//关闭消息
-	msg2 := new(pb.ServeClose)
-	for k, v := range a.online {
-		glog.Debugf("Stop role: %s", k)
-		v.Tell(msg1)
-		v.Tell(msg2)
-	}
-	//延迟
-	<-time.After(3 * time.Second)
-	//断开处理
+
+	// 有界等待本地 actor 邮箱与连接关闭收尾。旧实现此处固定等待 5s，
+	// 且 main 之后还无条件等待 10s，是关停超过 15s 的主要原因。
+	<-time.After(shutdownDrainBudget)
+
+	// 向中心服务注销本网关（Request 仅设置回复目标，不阻塞关停）。
 	msg := &pb.Disconnect{
 		Name: a.Name,
 	}
 	if a.dbmsPid != nil {
 		a.dbmsPid.Request(msg, ctx.Self())
 	}
-	//延迟
-	<-time.After(2 * time.Second)
+	glog.Infof("handlerStop: %s done", a.Name)
 }

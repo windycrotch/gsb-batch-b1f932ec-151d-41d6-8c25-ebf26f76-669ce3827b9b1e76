@@ -10,7 +10,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 )
 
-//Handler 消息处理
+// Handler 消息处理
 func (rs *RoleActor) Handler(msg interface{}, ctx actor.Context) {
 	switch msg.(type) {
 	case *pb.OfflineStop:
@@ -59,7 +59,7 @@ func (rs *RoleActor) Handler(msg interface{}, ctx actor.Context) {
 	}
 }
 
-//时钟
+// 时钟
 func (rs *RoleActor) ticker(ctx actor.Context) {
 	tick := time.Tick(time.Second)
 	msg := new(pb.Tick)
@@ -80,7 +80,7 @@ func (rs *RoleActor) ticker(ctx actor.Context) {
 	}
 }
 
-//30秒同步一次
+// 30秒同步一次
 func (rs *RoleActor) ding(ctx actor.Context) {
 	rs.timer++
 	if rs.timer != 30 {
@@ -94,31 +94,13 @@ func (rs *RoleActor) ding(ctx actor.Context) {
 	rs.syncUser()
 }
 
-//断线
+// 断线（兼容 *pb.ServeStop 直达角色进程的旧路径；新链路下断线由
+// roleDisconnected 世代围栏消息驱动）
 func (rs *RoleActor) stop(ctx actor.Context) {
 	glog.Infof("rs stop: %v", ctx.Self().String())
-	//已经断开,在别处登录
+	//已经断开或已在别处登录收尾
 	if !rs.online {
 		return
 	}
-	//关闭连接
-	rs.CloseWs()
-	//离开消息
-	rs.leaveDesk()
-	//回存数据
-	rs.syncUser()
-	//登出日志
-	msg2 := &pb.LogLogout{
-		Userid: rs.User.Userid,
-		Event:  int32(pb.LOGOUT_TYPE1), //正常断开
-	}
-	rs.loggerPid.Tell(msg2)
-	//断开处理
-	msg := &pb.Logout{
-		Sender: ctx.Self(),
-		Userid: rs.User.Userid,
-	}
-	nodePid.Tell(msg)
-	//表示已经断开
-	rs.online = false
+	rs.runOffline(ctx, int32(pb.LOGOUT_TYPE1)) //正常断开
 }

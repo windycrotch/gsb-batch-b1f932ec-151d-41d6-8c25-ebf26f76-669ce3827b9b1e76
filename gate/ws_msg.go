@@ -5,7 +5,7 @@ import (
 	"gohappy/pb"
 )
 
-//Router 路由
+// Router 路由
 func (ws *WSConn) Router(id uint32, body []byte) {
 	if aesStatus {
 		body = aesDe(body) //解密
@@ -15,10 +15,15 @@ func (ws *WSConn) Router(id uint32, body []byte) {
 		glog.Error("protocol unpack err:", id, err)
 		return
 	}
-	ws.pid.Tell(msg)
+	// 登录完成后业务消息直连账号角色进程；登录阶段仍由本连接的 WS actor 处理。
+	target := ws.pid
+	if ws.rsPid != nil {
+		target = ws.rsPid
+	}
+	target.Tell(msg)
 }
 
-//Send 发送消息
+// Send 发送消息
 func (ws *WSConn) Send(msg interface{}) {
 	//defer func() {
 	//	if err := recover(); err != nil {
@@ -47,7 +52,7 @@ func (ws *WSConn) Send(msg interface{}) {
 	}
 }
 
-//封包
+// 封包
 func pack(code, sid uint32, msg []byte) []byte {
 	if aesStatus {
 		msg = aesEn(msg) //加密

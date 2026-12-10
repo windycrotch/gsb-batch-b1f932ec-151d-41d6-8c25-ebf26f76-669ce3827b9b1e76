@@ -7,16 +7,19 @@ import (
 	"github.com/AsynkronIT/protoactor-go/actor"
 )
 
-//玩家数据请求处理
+// 玩家数据请求处理
 func (a *GateActor) handlerLogin(msg interface{}, ctx actor.Context) {
 	switch msg.(type) {
 	case *pb.LoginElse:
-		//在别的节点登录
+		// 跨节点登录的驱逐由中心角色服务直接投递到本网关的账号 RoleActor
+		// （见 RoleActor 的 *pb.LoginElse 处理）；会话表的状态迁移由
+		// 旧连接清理路径的世代围栏完成，GateActor 不再直接删表/停角色，
+		// 避免与新登录交错时误删新会话。
 		arg := msg.(*pb.LoginElse)
-		glog.Debugf("LoginElse %#v", arg)
-		a.loginElse(arg, ctx)
+		glog.Debugf("GateActor LoginElse (handled by role path) userid=%s gate=%s",
+			arg.GetUserid(), arg.GetGate())
 	case *pb.LoginedElse:
-		//在别的节点登录
+		//在别的节点登录响应
 		arg := msg.(*pb.LoginedElse)
 		glog.Debugf("LoginedElse %#v", arg)
 	case *pb.SetLogin:
@@ -28,130 +31,72 @@ func (a *GateActor) handlerLogin(msg interface{}, ctx actor.Context) {
 		glog.Infof("SetLogin %s", arg.Sender.String())
 		ctx.Respond(rsp)
 	case *pb.Logout:
-		//登出成功
+		// 账号 RoleActor 在连接离线收尾后上报。会话表已由 WS 清理路径
+		// 通过 sessionHub.Detach 原子迁移到离线缓存（带 TTL 计时），
+		// 这里不再维护第二份表，避免两边互相覆盖。
 		arg := msg.(*pb.Logout)
-		glog.Debugf("Logout %#v", arg)
-		a.logout(arg, ctx)
+		glog.Debugf("GateActor Logout (hub already offline) userid=%s sender=%s",
+			arg.GetUserid(), arg.GetSender().String())
 	case *pb.SelectGate:
-		//登录成功
+		//登录成功查询角色进程
 		arg := msg.(*pb.SelectGate)
-		glog.Debugf("SelectGate %#v", arg)
+		glog.Debugf("SelectGate userid=%s", arg.GetUserid())
 		a.selectRole(arg, ctx)
-	//case *pb.Login2Gate:
-	//	//登录成功
-	//	arg := msg.(*pb.Login2Gate)
-	//	glog.Debugf("Login2Gate %#v", arg)
-	//	a.spawnRole(arg, ctx)
 	default:
 		glog.Errorf("unknown message %v", msg)
 	}
 }
 
-//在别的节点登录
-func (a *GateActor) loginElse(arg *pb.LoginElse, ctx actor.Context) {
-	userid := arg.GetUserid()
-	if p, ok := a.online[userid]; ok {
-		p.Tell(arg)
-		//直接关闭
-		p.Tell(new(pb.OfflineStop))
-	} else if p, ok := a.offline[userid]; ok {
-		p.Tell(arg)
-		//直接关闭
-		p.Tell(new(pb.OfflineStop))
-	}
-	glog.Debugf("LoginElse userid: %s", userid)
-	//移除
-	delete(a.online, userid)
-	delete(a.offline, userid)
-	delete(a.offtime, userid)
-}
-
-//登出成功
-func (a *GateActor) logout(arg *pb.Logout, ctx actor.Context) {
-	userid := arg.GetUserid()
-	glog.Debugf("Logout userid: %s", userid)
-	//离线 arg.Sender == a.online[userid]
-	a.offline[userid] = arg.Sender
-	a.offtime[userid] = 10 //缓存5分钟
-	//移除
-	delete(a.online, userid)
-	//不能离开,因为缓存了数据,离开会出现数据不同步
-	//a.rolePid.Tell(arg)
-	//a.roomPid.Tell(arg)
-}
-
-//下线离线玩家
-func (a *GateActor) offlineStop(ctx actor.Context) {
-	for k, v := range a.offline {
-		if a.offtime[k] <= 0 {
-			v.Tell(new(pb.OfflineStop))
-			delete(a.offline, k)
-			delete(a.offtime, k)
-			//正式下线消息
-			arg := new(pb.Logout)
-			arg.Userid = k
-			arg.Sender = v
-			a.rolePid.Tell(arg)
-			a.roomPid.Tell(arg)
-			continue
+// reapOffline 收割会话表中到期的离线缓存。
+// session.Manager 保证每个离线片段只返回一次 LogoutEvent（重复扫描、
+// 与登录接管竞争都不会重复），这里据此：
+//  1. 通知缓存角色进程停止（OfflineStop -> 收尾并 StopRs）；
+//  2. 向中心角色服务与房间服务发送唯一一次正式 Logout（结算/离桌通知）。
+func (a *GateActor) reapOffline() {
+	events := sessionHub.ExpireDue()
+	for _, ev := range events {
+		glog.Infof("offline cache expired userid=%s gen=%d", ev.Account, ev.Gen)
+		if rp, ok := ev.Role.(*actor.PID); ok && rp != nil {
+			rp.Tell(new(pb.OfflineStop))
 		}
-		a.offtime[k]--
+		// 正式下线通知：同一缓存片段仅此一次，重复触发不会重复结算。
+		arg := new(pb.Logout)
+		arg.Userid = ev.Account
+		if rp, ok := ev.Role.(*actor.PID); ok && rp != nil {
+			arg.Sender = rp
+		}
+		if a.rolePid != nil {
+			a.rolePid.Tell(arg)
+		}
+		if a.roomPid != nil {
+			a.roomPid.Tell(arg)
+		}
 	}
 }
 
-////断开其它节点连接
-//func (a *GateActor) logoutOther(userid string, ctx actor.Context) {
-//	//TODO 数据一致性,防止数据覆盖
-//	msg1 := new(pb.LoginHall)
-//	msg1.Userid = userid
-//	msg1.NodeName = a.Name
-//	a.rolePid.Tell(msg1)
-//}
-
-//登录成功查询
+// 登录成功查询：复用会话表中的角色进程（在线或离线缓存），
+// 不存在则 spawn 新角色。WS 登录流程随后调用 sessionHub.Attach
+// 绑定新连接世代并完成旧会话驱逐。
 func (a *GateActor) selectRole(arg *pb.SelectGate, ctx actor.Context) {
 	userid := arg.GetUserid()
-	glog.Debugf("SelectGate userid: %s", userid)
-	//断开其它节点连接
-	//a.logoutOther(userid, ctx)
-	//在线表查询
-	if p, ok := a.online[userid]; ok {
-		//断开当前节点旧连接
-		msg1 := new(pb.LoginElse)
-		msg1.Userid = userid
-		msg1.Gate = a.Name
-		p.Request(msg1, ctx.Self())
-		glog.Debugf("SelectGate online userid: %s, %s", userid, p.String())
-		//响应登录
+	if rp := hubRolePid(userid); rp != nil {
+		glog.Debugf("SelectGate reuse role userid=%s pid=%s", userid, rp.String())
 		rsp := new(pb.SelectedGate)
-		rsp.Role = p
-		ctx.Respond(rsp)
-		return
-	}
-	//离线表查找
-	if p, ok := a.offline[userid]; ok {
-		//切换到在线表
-		a.online[userid] = p
-		delete(a.offline, userid)
-		delete(a.offtime, userid)
-		glog.Debugf("SelectGate offline userid: %s, %s", userid, p.String())
-		//响应登录
-		rsp := new(pb.SelectedGate)
-		rsp.Role = p
+		rsp.Role = rp
+		rsp.Error = pb.OK
 		ctx.Respond(rsp)
 		return
 	}
 	//新玩家
 	rolePid := a.spawnRole(userid)
-	//添加
-	a.online[userid] = rolePid
-	//响应登录,不存在
+	glog.Debugf("SelectGate spawn role userid=%s pid=%s", userid, rolePid.String())
 	rsp := new(pb.SelectedGate)
 	rsp.Role = rolePid
+	rsp.Error = pb.OK
 	ctx.Respond(rsp)
 }
 
-//新玩家
+// 新玩家
 func (a *GateActor) spawnRole(userid string) *actor.PID {
 	newRole := NewRole()
 	newRole.dbmsPid = a.dbmsPid

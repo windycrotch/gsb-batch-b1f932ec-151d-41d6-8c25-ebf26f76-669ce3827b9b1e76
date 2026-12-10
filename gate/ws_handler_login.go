@@ -304,29 +304,55 @@ func (ws *WSConn) logined(userid string, isRegist bool,
 	msg.Ip = ws.GetIPAddr()
 	msg.Userid = userid
 	msg.WsPid = ctx.Self()
-	//pid已经切换为rsPid
-	ws.pid.Tell(msg)
+	//投递给账号角色进程（ws.rsPid 在 logining 中已解析）。
+	if ws.rsPid != nil {
+		ws.rsPid.Tell(msg)
+		//绑定本连接的世代令牌，供角色进程对断线/接管事件做围栏校验。
+		ws.rsPid.Tell(&sessionBind{
+			Account: userid,
+			Gen:     ws.gen,
+			ConnID:  ws.id,
+			WsPid:   ctx.Self(),
+		})
+	}
 	//登录成功
 	ws.online = true
 	//成功
 	ctx.SetReceiveTimeout(0) //login Successfully, timeout off
 }
 
-//登录流程处理
+// resolveRoleForLogin 解析（或创建）本账号在本网关的角色进程。
+// 生产实现走 GateActor 的 SelectGate；验收测试可替换为内存桩，
+// 从而在不启动 dbms/protoactor 远端的情况下驱动真实 WS 链路。
+var resolveRoleForLogin = func(ws *WSConn, userid string, ctx actor.Context) *actor.PID {
+	return ws.selectGate(userid, ctx)
+}
+
+// 登录流程处理
 func (ws *WSConn) logining(userid string, ctx actor.Context) bool {
 	if userid == "" {
 		glog.Debugf("logining failed %s", userid)
 		return false
 	}
-	//当前节点中查询
-	if !ws.selectGate(userid, ctx) {
-		////节点中不存在新建一个
-		//if !ws.loginUser(userid, ctx) {
-		//	glog.Debugf("logining loginUser failed %s", userid)
-		//	return false
-		//}
+	// 当前节点中查询/创建角色进程
+	rolePid := resolveRoleForLogin(ws, userid, ctx)
+	if rolePid == nil {
+		glog.Debugf("logining resolve role failed %s", userid)
 		return false
 	}
+	ws.rsPid = rolePid
+	// 权威会话表原子接管：分配新世代，若存在旧在线连接则返回驱逐指令。
+	gen, eviction, err := sessionHub.Attach(userid, ws, ws.id, rolePid)
+	if err != nil {
+		// 网关关停中：拒绝新会话（WS 层随后会被 Close 流程关闭）。
+		glog.Errorf("session attach rejected account=%s: %v", userid, err)
+		return false
+	}
+	ws.account = userid
+	ws.gen = gen
+	// 立即驱逐旧连接：有序关闭旧 socket 并收尾旧角色会话。
+	// 旧连接之后的迟到清理携带旧世代，会被 sessionHub.Detach 围栏忽略。
+	hubEvictOld(eviction)
 	return true
 }
 
@@ -384,31 +410,29 @@ func (ws *WSConn) loginGate(msg2 *pb.Login2Gate, ctx actor.Context) bool {
 }
 */
 
-//查询节点
-func (ws *WSConn) selectGate(userid string, ctx actor.Context) bool {
+//查询节点：向 GateActor 解析/创建本账号的角色进程并返回其 PID。
+//注意：不再覆盖 ws.pid——ws.pid 始终是本连接的 WS actor，
+//业务消息路由通过 ws.rsPid 进行，连接清理事件才能准确回到本连接。
+func (ws *WSConn) selectGate(userid string, ctx actor.Context) *actor.PID {
 	msg2 := new(pb.SelectGate)
-	//msg2.WsPid = ws.pid
+	msg2.WsPid = ctx.Self()
 	msg2.Userid = userid
 	timeout := 3 * time.Second
 	res2, err2 := nodePid.RequestFuture(msg2, timeout).Result()
 	if err2 != nil {
 		glog.Errorf("selectGate err: %v", err2)
-		return false
+		return nil
 	}
 	glog.Debugf("res2: %#v", res2)
-	var response2 *pb.SelectedGate
-	var ok bool
-	if response2, ok = res2.(*pb.SelectedGate); !ok {
-		return false
+	response2, ok := res2.(*pb.SelectedGate)
+	if !ok {
+		return nil
 	}
 	if response2.Error != pb.OK || response2.Role == nil {
-		return false
+		return nil
 	}
-	glog.Debugf("ws selectGate %s", ws.pid.String())
-	glog.Debugf("role selectGate %s", response2.Role.String())
-	//登录成功,切换为玩家进程
-	ws.pid = response2.Role
-	return true
+	glog.Debugf("ws selectGate %s -> role %s", ctx.Self().String(), response2.Role.String())
+	return response2.Role
 }
 
 //登录成功数据处理

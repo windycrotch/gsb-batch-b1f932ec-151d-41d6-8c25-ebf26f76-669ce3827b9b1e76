@@ -74,7 +74,10 @@ func (handler *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	handler.mutexConns.Lock()
 	delete(handler.conns, conn)
 	handler.mutexConns.Unlock()
-	// pid stop
+	// 会话状态迁移：仅当本连接仍是当前世代时转入离线缓存并通知角色；
+	// 被新登录接管的旧连接会被世代围栏拦截，不会误踢新会话。
+	wsConn.handleDisconnect()
+	// pid stop（wsConn.pid 始终是本连接的 WS actor）
 	glog.Infof("wsConn.pid: %s", wsConn.pid.String())
 	wsConn.pid.Tell(new(pb.ServeStop))
 }
