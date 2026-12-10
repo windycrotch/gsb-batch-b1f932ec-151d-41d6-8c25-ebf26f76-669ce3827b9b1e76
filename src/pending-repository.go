@@ -36,7 +36,8 @@ var _pendingActionRepositoryOnce sync.Once
 func GetPendingActionRepository() *PendingActionRepository {
 	_pendingActionRepositoryOnce.Do(func() {
 		_pendingActionRepositoryInstance = &PendingActionRepository{}
-		ctx, _ := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
 		// Create unique index on 'token'
 		mod := mongo.IndexModel{
 			Keys: bson.M{
@@ -63,6 +64,29 @@ func GetPendingActionRepository() *PendingActionRepository {
 		if err != nil {
 			log.Fatal(err)
 		}
+		// Create non-unique index on 'userId' for fast invalidation of all
+		// pending actions of one user
+		mod = mongo.IndexModel{
+			Keys: bson.M{
+				"userId": 1,
+			},
+			Options: options.Index().SetUnique(false),
+		}
+		_, err = _pendingActionRepositoryInstance.GetCollection().Indexes().CreateOne(ctx, mod)
+		if err != nil {
+			log.Fatal(err)
+		}
+		// Create non-unique index on 'expiryDate' for cleanup
+		mod = mongo.IndexModel{
+			Keys: bson.M{
+				"expiryDate": 1,
+			},
+			Options: options.Index().SetUnique(false),
+		}
+		_, err = _pendingActionRepositoryInstance.GetCollection().Indexes().CreateOne(ctx, mod)
+		if err != nil {
+			log.Fatal(err)
+		}
 	})
 	return _pendingActionRepositoryInstance
 }
@@ -71,17 +95,24 @@ func (r *PendingActionRepository) GetCollection() *mongo.Collection {
 	return GetDatatabase().Database.Collection("pending_actions")
 }
 
-func (r *PendingActionRepository) Create(u *PendingAction) {
-	res, err := r.GetCollection().InsertOne(context.TODO(), u)
+func (r *PendingActionRepository) Create(u *PendingAction) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := r.GetCollection().InsertOne(ctx, u)
 	if err != nil {
-		log.Println(err)
+		return err
 	}
-	u.ID = res.InsertedID.(primitive.ObjectID)
+	if oid, ok := res.InsertedID.(primitive.ObjectID); ok {
+		u.ID = oid
+	}
+	return nil
 }
 
 func (r *PendingActionRepository) GetOne(id string) *PendingAction {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var pendingAction PendingAction
-	err := r.GetCollection().FindOne(context.TODO(), GetDatatabase().GetIDFilter(id)).Decode(&pendingAction)
+	err := r.GetCollection().FindOne(ctx, GetDatatabase().GetIDFilter(id)).Decode(&pendingAction)
 	if err != nil {
 		return nil
 	}
@@ -93,8 +124,10 @@ func (r *PendingActionRepository) GetOne(id string) *PendingAction {
 }
 
 func (r *PendingActionRepository) GetByToken(token string) *PendingAction {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var pendingAction PendingAction
-	err := r.GetCollection().FindOne(context.TODO(), bson.M{"token": token}).Decode(&pendingAction)
+	err := r.GetCollection().FindOne(ctx, bson.M{"token": token}).Decode(&pendingAction)
 	if err != nil {
 		return nil
 	}
@@ -107,18 +140,20 @@ func (r *PendingActionRepository) GetByToken(token string) *PendingAction {
 
 func (r *PendingActionRepository) GetByPayload(payload string) []*PendingAction {
 	var results []*PendingAction
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	col := &options.Collation{
 		Strength: 1,
 		Locale:   "en",
 	}
-	cur, err := r.GetCollection().Find(context.TODO(), bson.M{
+	cur, err := r.GetCollection().Find(ctx, bson.M{
 		"payload":    payload,
 		"expiryDate": bson.M{"$gte": time.Now()},
 	}, options.Find().SetCollation(col))
 	if err != nil {
 		return results
 	}
-	for cur.Next(context.TODO()) {
+	for cur.Next(ctx) {
 		var pendingAction PendingAction
 		err := cur.Decode(&pendingAction)
 		if err != nil {
@@ -126,22 +161,31 @@ func (r *PendingActionRepository) GetByPayload(payload string) []*PendingAction 
 		}
 		results = append(results, &pendingAction)
 	}
-	cur.Close(context.TODO())
+	cur.Close(ctx)
 	return results
 }
 
 func (r *PendingActionRepository) Delete(u *PendingAction) {
-	_, err := r.GetCollection().DeleteOne(context.TODO(), bson.M{"_id": u.ID})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := r.GetCollection().DeleteOne(ctx, bson.M{"_id": u.ID})
 	if err != nil {
 		log.Println(err)
 	}
 }
 
-func (r *PendingActionRepository) DeleteAllForUser(userID string) {
-	_, err := r.GetCollection().DeleteMany(context.TODO(), bson.M{"userId": GetDatatabase().GetObjectID(userID)})
+// DeleteAllForUser removes every pending action (signup confirmation, e-mail
+// change confirmation, password reset confirmation) of the given user. It is
+// invoked when an account is deleted so that previously mailed links stop
+// working.
+func (r *PendingActionRepository) DeleteAllForUser(userID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := r.GetCollection().DeleteMany(ctx, bson.M{"userId": GetDatatabase().GetObjectID(userID)})
 	if err != nil {
-		log.Println(err)
+		log.Println("Could not delete pending actions for user", userID, ":", err)
 	}
+	return err
 }
 
 func (r *PendingActionRepository) FindUnusedToken() string {
@@ -156,7 +200,9 @@ func (r *PendingActionRepository) FindUnusedToken() string {
 }
 
 func (r *PendingActionRepository) CleanUp() {
-	_, err := r.GetCollection().DeleteMany(context.TODO(), bson.M{"expiryDate": bson.M{"$lte": time.Now()}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := r.GetCollection().DeleteMany(ctx, bson.M{"expiryDate": bson.M{"$lte": time.Now()}})
 	if err != nil {
 		log.Println(err)
 	}

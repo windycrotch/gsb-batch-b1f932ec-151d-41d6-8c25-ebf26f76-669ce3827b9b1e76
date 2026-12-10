@@ -49,7 +49,10 @@ HTTP Response Body:
 ```
 
 ## Delete user
-Delete a user.
+Delete a user. Deleting a user invalidates all of that user's outstanding
+refresh tokens and pending actions (signup confirmation, email change
+confirmation and password reset confirmation), so previously mailed
+confirmation links stop working and return 404.
 
 URL: ```/users/<ID>```
 
@@ -59,6 +62,7 @@ HTTP Response Status Codes:
 
 * 204: No content (successful)
 * 404: Not found (invalid User ID)
+* 500: Internal server error (deletion failed)
 
 ## Set email address
 Set a user's email address.
@@ -102,7 +106,9 @@ HTTP Response Status Codes:
 * 404: Not found (invalid User ID)
 
 ## Disable user
-Disable a user account so that the user can't log in anymore.
+Disable a user account so that the user can't log in anymore. Disabling a user
+immediately invalidates all of that user's outstanding refresh tokens, so they
+can no longer be exchanged for new access tokens.
 
 URL: ```/users/<ID>/disable```
 
@@ -112,6 +118,7 @@ HTTP Response Status Codes:
 
 * 204: No content (successful)
 * 404: Not found (invalid User ID)
+* 500: Internal server error (state change failed)
 
 ## Enable user
 Enable a user account so that the user can log in.

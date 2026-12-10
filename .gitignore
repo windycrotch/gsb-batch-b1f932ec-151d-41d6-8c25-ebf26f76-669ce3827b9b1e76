@@ -2,3 +2,6 @@
 **/test/server/
 docs_build/
 .DS_Store
+dist/
+e2e/loadgen.exe
+e2e/loadgen/loadgen.exe

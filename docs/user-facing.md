@@ -61,6 +61,11 @@ HTTP Response Body if TOTP is required:
 ## Refresh Access Token
 Refresh short-lived Access Token with long-lived Refresh Token.
 
+A refresh token is **single-use**. A successful refresh immediately invalidates
+the presented token and returns a new refresh token in its place. If several
+requests present the same refresh token concurrently, at most one succeeds; all
+others are rejected with a 4xx status and do not receive any token.
+
 URL: ```/auth/refresh```
 
 Method: ```POST```
@@ -76,8 +81,8 @@ JSON Payload:
 
 HTTP Response Status Codes:
 * 200: OK (successful, result in response body payload)
-* 400: Bad request (invalid JSON payload)
-* 401: Unauthorized (authorization failed due to various reasons)
+* 400: Bad request (invalid JSON payload, unknown/expired/already-used Refresh Token)
+* 401: Unauthorized (authorization failed, or the account is disabled/deleted/logged out)
 
 HTTP Response Body:
 ```
@@ -87,8 +92,14 @@ HTTP Response Body:
 }
 ```
 
+Refreshing is also rejected if the account has been disabled, deleted or logged
+out since the refresh token was issued. In those cases the token (and all other
+refresh tokens of the user) is invalidated.
+
 ## Log out
-Invalidate Refresh Token.
+Invalidate Refresh Tokens. Logging out invalidates **all** refresh tokens of the
+user, not only the one supplied in the request, so no previously issued refresh
+token can be used to obtain new access tokens afterwards.
 
 URL: ```/auth/logout```
 

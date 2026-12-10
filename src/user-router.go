@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 type UserRouter struct {
@@ -49,7 +51,15 @@ func (router *UserRouter) Create(w http.ResponseWriter, r *http.Request) {
 		Data:           data.Data,
 		CreateDate:     time.Now(),
 	}
-	GetUserRepository().Create(user)
+	if err := GetUserRepository().Create(user); err != nil {
+		log.Println("Could not create user:", err)
+		if mongo.IsDuplicateKeyError(err) {
+			SendAleadyExists(w)
+		} else {
+			SendInternalServerError(w)
+		}
+		return
+	}
 	SendCreated(w, user.ID)
 }
 
@@ -75,7 +85,10 @@ func (router *UserRouter) delete(w http.ResponseWriter, r *http.Request) {
 		SendNotFound(w)
 		return
 	}
-	GetUserRepository().Delete(user)
+	if err := GetUserRepository().Delete(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -99,7 +112,10 @@ func (router *UserRouter) setEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user.Email = data.Email
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -115,7 +131,10 @@ func (router *UserRouter) setPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user.HashedPassword = GetUserRepository().GetHashedPassword(data.Password)
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -125,8 +144,24 @@ func (router *UserRouter) disableUser(w http.ResponseWriter, r *http.Request) {
 		SendNotFound(w)
 		return
 	}
-	user.Enabled = false
-	GetUserRepository().Update(user)
+	// Take the per-user lock so that a concurrent refresh/login cannot slip a
+	// new token in between the state change and the invalidation.
+	lock := GetUserLock(user.ID.Hex())
+	lock.Lock()
+	defer lock.Unlock()
+	// Atomically disable the account and advance its session epoch. The epoch
+	// bump is the commit point that invalidates every previously issued refresh
+	// token; deleting the stale tokens below only reclaims space. A concurrent
+	// login that lands after the commit carries the new epoch and survives.
+	epoch, err := GetUserRepository().DisableUser(user.ID)
+	if err != nil {
+		SendInternalServerError(w)
+		return
+	}
+	if err := GetRefreshTokenRepository().DeleteStaleForUser(user.ID.Hex(), epoch); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -136,8 +171,13 @@ func (router *UserRouter) enableUser(w http.ResponseWriter, r *http.Request) {
 		SendNotFound(w)
 		return
 	}
-	user.Enabled = true
-	GetUserRepository().Update(user)
+	lock := GetUserLock(user.ID.Hex())
+	lock.Lock()
+	defer lock.Unlock()
+	if err := GetUserRepository().SetEnabled(user.ID, true); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -153,7 +193,10 @@ func (router *UserRouter) setUserData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user.Data = data
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 

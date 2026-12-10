@@ -12,8 +12,8 @@ import (
 
 	"github.com/dgrijalva/jwt-go"
 
+	validator "github.com/go-playground/validator/v10"
 	"go.mongodb.org/mongo-driver/bson/primitive"
-	"gopkg.in/go-playground/validator.v10"
 
 	"github.com/gorilla/mux"
 )

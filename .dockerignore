@@ -2,4 +2,5 @@
 **/test/server/
 .DS_Store
 test/
-example/
+example/dist/
+e2e/.drain/

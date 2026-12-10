@@ -14,6 +14,8 @@ import (
 	"github.com/dgrijalva/jwt-go"
 
 	"github.com/gorilla/mux"
+
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // AuthRouter handles authentication related REST requests
@@ -97,7 +99,30 @@ func (router *AuthRouter) Login(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	log.Println("Successful login for UserID", user.ID.Hex())
-	refreshToken := router._CreateRefreshToken(user)
+	// Serialize with disable/delete/logout for this user and re-check the
+	// account state before issuing credentials, so a concurrent state change
+	// cannot be missed.
+	lock := GetUserLock(user.ID.Hex())
+	lock.Lock()
+	defer lock.Unlock()
+	user = GetUserRepository().GetOne(user.ID.Hex())
+	if user == nil || !user.Confirmed || !user.Enabled {
+		log.Println("Invalid login attempt: account state changed during login for UserID (account missing, unconfirmed or disabled)")
+		SendUnauthorized(w)
+		return
+	}
+	refreshToken, err := GetRefreshTokenRepository().CreateNew(user)
+	if err != nil {
+		log.Println("Could not create refresh token for UserID", user.ID.Hex(), ":", err)
+		SendInternalServerError(w)
+		return
+	}
+	if latest := GetUserRepository().GetOne(user.ID.Hex()); latest == nil || !latest.Enabled || !latest.Confirmed || latest.SessionEpoch != refreshToken.SessionEpoch {
+		log.Println("Login raced with an account state change; discarding new token for UserID", user.ID.Hex())
+		GetRefreshTokenRepository().Delete(refreshToken)
+		SendUnauthorized(w)
+		return
+	}
 	accessToken := router._CreateAccessToken(user)
 	SendJSON(w, &LoginResponse{
 		AccessToken:  accessToken,
@@ -105,7 +130,14 @@ func (router *AuthRouter) Login(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Refresh handles /refresh requests
+// Refresh handles /refresh requests.
+//
+// A refresh token can be consumed exactly once. The token is atomically marked
+// as used in MongoDB (a single conditional find-and-update), so among any
+// number of concurrent requests presenting the same token at most one succeeds,
+// regardless of which process handles them. Account state is re-validated both
+// before and after issuing the replacement token, and the user's session epoch
+// fences out tokens issued before a concurrent logout/disable/delete.
 func (router *AuthRouter) Refresh(w http.ResponseWriter, r *http.Request) {
 	var data RefreshRequest
 	if UnmarshalValidateBody(r, &data) != nil {
@@ -113,30 +145,64 @@ func (router *AuthRouter) Refresh(w http.ResponseWriter, r *http.Request) {
 		SendBadRequest(w)
 		return
 	}
-	refreshToken := GetRefreshTokenRepository().GetByToken(data.RefreshToken)
+
+	// Atomically consume the token. Only one concurrent caller can win this
+	// conditional update; everybody else gets nil and is rejected. The token
+	// must belong to the user authenticated by the access token, which is
+	// enforced inside the same atomic filter.
+	refreshToken, err := GetRefreshTokenRepository().ConsumeToken(data.RefreshToken, GetUserIDFromContext(r))
+	if err != nil {
+		log.Println("Invalid token refresh attempt: could not consume refresh token:", err)
+		SendInternalServerError(w)
+		return
+	}
 	if refreshToken == nil {
-		log.Println("Invalid token refresh attempt: invalid refresh token")
+		// Unknown, expired, already consumed by a concurrent request, or not
+		// owned by the authenticated user.
+		log.Println("Invalid token refresh attempt: refresh token unknown, expired, already used or not owned by user")
 		SendBadRequest(w)
 		return
 	}
-	if refreshToken.ExpiryDate.Before(time.Now()) {
-		log.Println("Invalid token refresh attempt: refresh token expired")
-		SendBadRequest(w)
-		return
-	}
-	user := GetUserRepository().GetOne(GetUserIDFromContext(r))
+
+	user := GetUserRepository().GetOne(refreshToken.UserID.Hex())
 	if user == nil {
-		log.Println("Invalid token refresh attempt: invalid UserID", GetUserIDFromContext(r))
+		log.Println("Invalid token refresh attempt: invalid UserID", refreshToken.UserID.Hex())
 		SendUnauthorized(w)
 		return
 	}
-	if user.Confirmed == false {
-		log.Println("Invalid token refresh attempt: unconfirmed account", user.ID.Hex())
+	if refreshToken.SessionEpoch != user.SessionEpoch {
+		log.Println("Invalid token refresh attempt: refresh token predates a session invalidation for UserID", user.ID.Hex())
 		SendUnauthorized(w)
 		return
 	}
-	if user.Enabled == false {
-		log.Println("Invalid token refresh attempt: disabled account", user.ID.Hex())
+	if !user.Confirmed || !user.Enabled {
+		log.Println("Invalid token refresh attempt: account is not confirmed or not enabled", user.ID.Hex())
+		// Only tokens minted before the state change are removed; a token from
+		// a concurrent fresh login/logout keeps its own epoch and is left alone.
+		GetRefreshTokenRepository().DeleteStaleForUser(user.ID.Hex(), user.SessionEpoch)
+		SendUnauthorized(w)
+		return
+	}
+
+	// Rotate: the old token has been consumed above; hand out a new one.
+	newRefreshToken, err := GetRefreshTokenRepository().CreateNew(user)
+	if err != nil {
+		log.Println("Could not create refresh token for UserID", user.ID.Hex(), ":", err)
+		SendInternalServerError(w)
+		return
+	}
+	// Final fence: if the account was disabled, deleted or logged out between
+	// the read above and the issuance below, the epoch has advanced (or the
+	// user is gone). Discard this token and any token minted under the old
+	// epoch; tokens with the new epoch from a concurrent fresh login survive.
+	if latest := GetUserRepository().GetOne(user.ID.Hex()); latest == nil || !latest.Enabled || !latest.Confirmed || latest.SessionEpoch != user.SessionEpoch {
+		log.Println("Token refresh raced with an account state change; discarding new token for UserID", user.ID.Hex())
+		if latest == nil {
+			GetRefreshTokenRepository().DeleteAllForUser(user.ID.Hex())
+		} else {
+			GetRefreshTokenRepository().DeleteStaleForUser(user.ID.Hex(), latest.SessionEpoch)
+		}
+		GetRefreshTokenRepository().Delete(newRefreshToken)
 		SendUnauthorized(w)
 		return
 	}
@@ -144,11 +210,15 @@ func (router *AuthRouter) Refresh(w http.ResponseWriter, r *http.Request) {
 	accessToken := router._CreateAccessToken(user)
 	SendJSON(w, &LoginResponse{
 		AccessToken:  accessToken,
-		RefreshToken: refreshToken.Token,
+		RefreshToken: newRefreshToken.Token,
 	})
 }
 
-// Logout handles /logout requests
+// Logout handles /logout requests.
+//
+// Logging out invalidates every refresh token of the user, not only the one
+// supplied by the client, so no previously issued token can be used to obtain
+// new access tokens afterwards.
 func (router *AuthRouter) Logout(w http.ResponseWriter, r *http.Request) {
 	var data RefreshRequest
 	if UnmarshalValidateBody(r, &data) != nil {
@@ -156,13 +226,36 @@ func (router *AuthRouter) Logout(w http.ResponseWriter, r *http.Request) {
 		SendBadRequest(w)
 		return
 	}
-	refreshToken := GetRefreshTokenRepository().GetByToken(data.RefreshToken)
+	refreshToken := GetRefreshTokenRepository().GetAnyByToken(data.RefreshToken)
 	if refreshToken == nil {
 		log.Println("Invalid logout attempt: invalid refresh token")
 		SendBadRequest(w)
 		return
 	}
-	GetRefreshTokenRepository().Delete(refreshToken)
+	// A user may only log out tokens belonging to their own account.
+	if userID := GetUserIDFromContext(r); userID != "" && userID != refreshToken.UserID.Hex() {
+		log.Println("Invalid logout attempt: refresh token does not belong to authenticated user")
+		SendUnauthorized(w)
+		return
+	}
+	lock := GetUserLock(refreshToken.UserID.Hex())
+	lock.Lock()
+	defer lock.Unlock()
+	// Advance the session epoch first: this is the commit point that makes every
+	// previously issued refresh token unusable. Deleting stale tokens afterwards
+	// only reclaims space; a concurrent login that lands after the bump carries
+	// the new epoch and is preserved.
+	epoch, err := GetUserRepository().BumpSessionEpoch(refreshToken.UserID)
+	if err != nil {
+		log.Println("Invalid logout attempt: could not bump session epoch:", err)
+		SendInternalServerError(w)
+		return
+	}
+	if err := GetRefreshTokenRepository().DeleteStaleForUser(refreshToken.UserID.Hex(), epoch); err != nil {
+		log.Println("Invalid logout attempt: could not delete refresh tokens:", err)
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -210,8 +303,21 @@ func (router *AuthRouter) Signup(w http.ResponseWriter, r *http.Request) {
 		Enabled:        true,
 		CreateDate:     time.Now(),
 	}
-	GetUserRepository().Create(user)
-	pa := router._CreateConfirmPendingAction(user, PendingActionTypeConfirmAccount, "")
+	if err := GetUserRepository().Create(user); err != nil {
+		log.Println("Could not create user:", err)
+		if mongo.IsDuplicateKeyError(err) {
+			SendAleadyExists(w)
+		} else {
+			SendInternalServerError(w)
+		}
+		return
+	}
+	pa, err := router._CreateConfirmPendingAction(user, PendingActionTypeConfirmAccount, "")
+	if err != nil {
+		log.Println("Could not create pending action:", err)
+		SendInternalServerError(w)
+		return
+	}
 	router._SendWelcomeMailToNewUser(user, pa)
 	SendCreated(w, user.ID)
 }
@@ -236,7 +342,10 @@ func (router *AuthRouter) ChangePassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	user.HashedPassword = GetUserRepository().GetHashedPassword(data.NewPassword)
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -267,7 +376,12 @@ func (router *AuthRouter) ChangeEmail(w http.ResponseWriter, r *http.Request) {
 		SendAleadyExists(w)
 		return
 	}
-	pa := router._CreateConfirmPendingAction(user, PendingActionTypeChangeEmail, data.Email)
+	pa, err := router._CreateConfirmPendingAction(user, PendingActionTypeChangeEmail, data.Email)
+	if err != nil {
+		log.Println("Could not create pending action:", err)
+		SendInternalServerError(w)
+		return
+	}
 	router._SendConfirmEmailChangeMail(user, pa)
 	SendUpdated(w)
 }
@@ -286,7 +400,12 @@ func (router *AuthRouter) InitForgotPassword(w http.ResponseWriter, r *http.Requ
 		SendBadRequest(w)
 		return
 	}
-	pa := router._CreateConfirmPendingAction(user, PendingActionTypeInitPasswordReset, "")
+	pa, err := router._CreateConfirmPendingAction(user, PendingActionTypeInitPasswordReset, "")
+	if err != nil {
+		log.Println("Could not create pending action:", err)
+		SendInternalServerError(w)
+		return
+	}
 	router._SendConfirmPasswordResetMail(user, pa)
 	SendUpdated(w)
 }
@@ -310,15 +429,35 @@ func (router *AuthRouter) DeleteAccount(w http.ResponseWriter, r *http.Request) 
 		SendUnauthorized(w)
 		return
 	}
-	GetUserRepository().Delete(user)
+	if err := GetUserRepository().Delete(user); err != nil {
+		log.Println("Invalid delete account attempt: could not delete user:", err)
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
-// Confirm handles /confirm requests
+// Confirm handles /confirm requests.
+//
+// The pending action is looked up and, together with the user it refers to,
+// re-validated and consumed under the per-user lock. Deleting a pending action
+// at the end of a successful confirmation (or account deletion) means an old
+// confirmation link can never be used twice and returns "not found" afterwards.
 func (router *AuthRouter) Confirm(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	log.Println("Requested confirm for ID", vars["id"])
 	pa := GetPendingActionRepository().GetByToken(vars["id"])
+	if pa == nil {
+		SendNotFound(w)
+		return
+	}
+	lock := GetUserLock(pa.UserID.Hex())
+	lock.Lock()
+	defer lock.Unlock()
+
+	// Re-read the pending action under the lock: it may have been consumed or
+	// invalidated (e.g. account deletion) since the initial lookup.
+	pa = GetPendingActionRepository().GetByToken(vars["id"])
 	if pa == nil {
 		SendNotFound(w)
 		return
@@ -372,7 +511,10 @@ func (router *AuthRouter) OTPInit(w http.ResponseWriter, r *http.Request) {
 	}
 	user.OTPSecret = secret
 	user.OTPEnabled = false
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 
 	img, _ := key.Image(256, 256)
 	buf := bytes.NewBuffer([]byte{})
@@ -386,9 +528,16 @@ func (router *AuthRouter) OTPInit(w http.ResponseWriter, r *http.Request) {
 
 func (router *AuthRouter) OTPDisable(w http.ResponseWriter, r *http.Request) {
 	user := GetUserRepository().GetOne(GetUserIDFromContext(r))
+	if user == nil {
+		SendUnauthorized(w)
+		return
+	}
 	user.OTPSecret = ""
 	user.OTPEnabled = false
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -415,7 +564,10 @@ func (router *AuthRouter) OTPConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user.OTPEnabled = true
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	SendUpdated(w)
 }
 
@@ -429,15 +581,20 @@ func (router *AuthRouter) _IsValidOTP(user *User, passcode string) bool {
 }
 
 func (router *AuthRouter) _ConfirmAccountActivation(w http.ResponseWriter, pa *PendingAction, user *User) {
-	user.Confirmed = true
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().SetConfirmed(user.ID, true); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	GetPendingActionRepository().Delete(pa)
 	SendUpdated(w)
 }
 
 func (router *AuthRouter) _ConfirmEmailChange(w http.ResponseWriter, pa *PendingAction, user *User) {
 	user.Email = pa.Payload
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	GetPendingActionRepository().Delete(pa)
 	SendUpdated(w)
 }
@@ -445,24 +602,16 @@ func (router *AuthRouter) _ConfirmEmailChange(w http.ResponseWriter, pa *Pending
 func (router *AuthRouter) _ConfirmPasswordReset(w http.ResponseWriter, pa *PendingAction, user *User) {
 	password := GetConfig().GenerateRandomPassword(8)
 	user.HashedPassword = GetUserRepository().GetHashedPassword(password)
-	GetUserRepository().Update(user)
+	if err := GetUserRepository().Update(user); err != nil {
+		SendInternalServerError(w)
+		return
+	}
 	GetPendingActionRepository().Delete(pa)
 	router._SendNewPassword(user, password)
 	SendUpdated(w)
 }
 
-func (router *AuthRouter) _CreateRefreshToken(user *User) *RefreshToken {
-	e := &RefreshToken{
-		Token:      GetRefreshTokenRepository().FindUnusedToken(),
-		CreateDate: time.Now(),
-		ExpiryDate: time.Now().Add(time.Duration(time.Minute) * GetConfig().RefreshTokenLifetime),
-		UserID:     user.ID,
-	}
-	GetRefreshTokenRepository().Create(e)
-	return e
-}
-
-func (router *AuthRouter) _CreateConfirmPendingAction(user *User, actionType int, payload string) *PendingAction {
+func (router *AuthRouter) _CreateConfirmPendingAction(user *User, actionType int, payload string) (*PendingAction, error) {
 	pa := PendingAction{
 		ActionType: actionType,
 		CreateDate: time.Now(),
@@ -471,8 +620,10 @@ func (router *AuthRouter) _CreateConfirmPendingAction(user *User, actionType int
 		Payload:    payload,
 		Token:      GetPendingActionRepository().FindUnusedToken(),
 	}
-	GetPendingActionRepository().Create(&pa)
-	return &pa
+	if err := GetPendingActionRepository().Create(&pa); err != nil {
+		return nil, err
+	}
+	return &pa, nil
 }
 
 func (router *AuthRouter) _SendWelcomeMailToNewUser(user *User, pa *PendingAction) {

@@ -149,45 +149,88 @@ func (a *App) Run(publicListenAddr, backendListenAddr string) {
 	}
 	log.Println("Initializing REST services...")
 	publicServer := &http.Server{
-		Addr:         publicListenAddr,
-		WriteTimeout: time.Second * 15,
-		ReadTimeout:  time.Second * 15,
-		IdleTimeout:  time.Second * 60,
-		Handler:      a.PublicRouter,
+		Addr:              publicListenAddr,
+		WriteTimeout:      time.Second * 15,
+		ReadTimeout:       time.Second * 15,
+		ReadHeaderTimeout: time.Second * 10,
+		IdleTimeout:       time.Second * 60,
+		Handler:           a.PublicRouter,
 	}
+	publicErr := make(chan error, 1)
 	go func() {
-		if err := publicServer.ListenAndServe(); err != nil {
-			log.Fatal(err)
-			os.Exit(-1)
+		if err := publicServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			publicErr <- err
+			return
 		}
+		publicErr <- nil
 	}()
 	log.Println("Public HTTP Server listening on", publicListenAddr)
 	tlsConfig := a._CreateTLSConfig()
 	backendServer := &http.Server{
-		Addr:         backendListenAddr,
-		WriteTimeout: time.Second * 15,
-		ReadTimeout:  time.Second * 15,
-		IdleTimeout:  time.Second * 60,
-		Handler:      a.BackendRouter,
-		TLSConfig:    tlsConfig,
+		Addr:              backendListenAddr,
+		WriteTimeout:      time.Second * 15,
+		ReadTimeout:       time.Second * 15,
+		ReadHeaderTimeout: time.Second * 10,
+		IdleTimeout:       time.Second * 60,
+		Handler:           a.BackendRouter,
+		TLSConfig:         tlsConfig,
 	}
+	backendErr := make(chan error, 1)
 	go func() {
-		if err := backendServer.ListenAndServeTLS(GetConfig().BackendCertDir+"server.crt", GetConfig().BackendCertDir+"server.key"); err != nil {
-			log.Fatal(err)
-			os.Exit(-1)
+		if err := backendServer.ListenAndServeTLS(GetConfig().BackendCertDir+"server.crt", GetConfig().BackendCertDir+"server.key"); err != nil && err != http.ErrServerClosed {
+			backendErr <- err
+			return
 		}
+		backendErr <- nil
 	}()
 	log.Println("Backend HTTPS Server listening on", backendListenAddr)
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
-	<-c
-	log.Println("Shutting down...")
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
+	c := make(chan os.Signal, 2)
+	// React to Ctrl+C, container/systemd termination and (on Windows) a
+	// CTRL_BREAK_EVENT so harnesses can request a graceful drain.
+	sigs := append([]os.Signal{os.Interrupt}, platformSignals()...)
+	signal.Notify(c, sigs...)
+	select {
+	case sig := <-c:
+		log.Println("Received signal", sig, "- shutting down...")
+	case err := <-publicErr:
+		if err != nil {
+			log.Println("Public server failed:", err)
+		}
+	case err := <-backendErr:
+		if err != nil {
+			log.Println("Backend server failed:", err)
+		}
+	}
+	// Stop background cleanup work first so no new writes happen during drain.
+	if a.CleanPendingActionsTicker != nil {
+		a.CleanPendingActionsTicker.Stop()
+	}
+	if a.CleanRefreshTokensTicker != nil {
+		a.CleanRefreshTokensTicker.Stop()
+	}
+	// Stop accepting new connections immediately, then wait for in-flight
+	// requests to finish. The hard 12s limit stays inside the required 15s.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second*12)
 	defer cancel()
-	a.CleanPendingActionsTicker.Stop()
-	a.CleanRefreshTokensTicker.Stop()
-	backendServer.Shutdown(ctx)
-	publicServer.Shutdown(ctx)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := publicServer.Shutdown(shutdownCtx); err != nil {
+			log.Println("Public server shutdown:", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := backendServer.Shutdown(shutdownCtx); err != nil {
+			log.Println("Backend server shutdown:", err)
+		}
+	}()
+	wg.Wait()
+	// Force-close anything still hanging on so the process can exit.
+	publicServer.Close()
+	backendServer.Close()
+	log.Println("Shutdown complete.")
 }
 
 func (a *App) _CreateTLSConfig() *tls.Config {

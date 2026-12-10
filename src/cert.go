@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -10,6 +11,11 @@ import (
 	"os"
 	"time"
 )
+
+func sha1Sum(b []byte) []byte {
+	h := sha1.Sum(b)
+	return h[:]
+}
 
 type Cert struct {
 	PrivateKey  *rsa.PrivateKey
@@ -27,6 +33,7 @@ func CertCreateCA() (*Cert, error) {
 		Subject: pkix.Name{
 			Organization: []string{"Virtualzone"},
 			Country:      []string{"DE"},
+			CommonName:   "jwt-auth-proxy-ca",
 		},
 		NotBefore:             time.Now(),
 		NotAfter:              time.Now().AddDate(10, 0, 0),
@@ -39,6 +46,13 @@ func CertCreateCA() (*Cert, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A subject key identifier is required for strict clients (OpenSSL, Python,
+	// browsers) to build the chain from the leaves to this CA.
+	caPubKeyBytes, err := x509.MarshalPKIXPublicKey(&caPrivKey.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	ca.SubjectKeyId = sha1Sum(caPubKeyBytes)
 	caBytes, err := x509.CreateCertificate(rand.Reader, ca, ca, &caPrivKey.PublicKey, caPrivKey)
 	if err != nil {
 		return nil, err
@@ -61,19 +75,25 @@ func CertCreateSign(caCert *Cert) (*Cert, error) {
 		Subject: pkix.Name{
 			Organization: []string{"Virtualzone"},
 			Country:      []string{"DE"},
+			CommonName:   "jwt-auth-proxy",
 		},
-		IPAddresses:  GetConfig().BackendCertIPs,
-		DNSNames:     GetConfig().BackendCertHostnames,
-		NotBefore:    time.Now(),
-		NotAfter:     time.Now().AddDate(10, 0, 0),
-		SubjectKeyId: []byte{1, 2, 3, 4, 6},
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		KeyUsage:     x509.KeyUsageDigitalSignature,
+		IPAddresses:    GetConfig().BackendCertIPs,
+		DNSNames:       GetConfig().BackendCertHostnames,
+		NotBefore:      time.Now(),
+		NotAfter:       time.Now().AddDate(10, 0, 0),
+		ExtKeyUsage:    []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		KeyUsage:       x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		AuthorityKeyId: caCert.Certificate.SubjectKeyId,
 	}
 	certPrivKey, err := rsa.GenerateKey(rand.Reader, 4096)
 	if err != nil {
 		return nil, err
 	}
+	certPubKeyBytes, err := x509.MarshalPKIXPublicKey(&certPrivKey.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	cert.SubjectKeyId = sha1Sum(certPubKeyBytes)
 	certBytes, err := x509.CreateCertificate(rand.Reader, cert, caCert.Certificate, &certPrivKey.PublicKey, caCert.PrivateKey)
 	if err != nil {
 		return nil, err
