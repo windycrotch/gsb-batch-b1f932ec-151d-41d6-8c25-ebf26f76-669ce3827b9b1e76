@@ -36,6 +36,12 @@ type Subscriber[T any] struct {
 // - the ring buffer is closed (end of stream), or
 // - the subscriber context ends.
 //
+// While the stream is open, a subscriber more than MaxLag items behind the writer
+// is dropped with ErrTooSlow. Once the stream is closed, the writer is gone and no
+// slot can be overwritten anymore, so the lag barrier widens to the full buffer:
+// a subscriber drains everything still intact (up to Size() items back) and then
+// gets io.EOF. Only data already overwritten at Close() time is lost (ErrTooSlow).
+//
 // Example usage:
 //
 //	items := make([]T, 32)
@@ -73,7 +79,12 @@ func (s *Subscriber[T]) Read(p []T) (int, error) {
 		// Return error if the reader is too far behind.
 		lag := writePos - s.pos
 		if lag > s.maxLag {
-			return 0, fmt.Errorf("subscriber[%v] fell behind (lag=%v, maxLag=%v): %w", s.Name, lag, s.maxLag, ErrTooSlow)
+			// Once closed, writePos is frozen and no slot is ever overwritten again,
+			// so the subscriber may drain whatever is still intact (up to size)
+			// instead of dying at the MaxLag barrier.
+			if !s.rb.isClosed() || lag > s.rb.size {
+				return 0, fmt.Errorf("subscriber[%v] fell behind (lag=%v, maxLag=%v): %w", s.Name, lag, s.maxLag, ErrTooSlow)
+			}
 		}
 
 		// Lock-free hot path.
@@ -177,7 +188,8 @@ func (s *Subscriber[T]) checkEnd(pos uint64) (writePos uint64, err error, ok boo
 }
 
 // Seek positions the subscriber at the matched item using a lock-free binary search within
-// the current buffer window (up to MaxLag behind the writer).
+// the current buffer window (up to MaxLag behind the writer while the stream is open,
+// up to the full buffer size once it is closed).
 //
 // It returns true only if it finds an item for which cmp(item) == 0 (an exact match) in the
 // current buffer window. If found, it positions the subscriber to read FROM that matched
@@ -259,7 +271,13 @@ func (s *Subscriber[T]) SeekAfter(cmp func(T) int) bool {
 func (s *Subscriber[T]) seek(cmp func(T) int) (bool, uint64, uint64) {
 	writePos := s.rb.writePos.Load()
 
-	window := min(s.maxLag, uint64(math.MaxInt)) // sort.Search is limited on 32-bit CPUs
+	// Once closed, the buffer is frozen and the oldest intact slot is a full
+	// buffer behind, so the searchable window widens from MaxLag to size.
+	limit := s.maxLag
+	if s.rb.isClosed() {
+		limit = s.rb.size
+	}
+	window := min(limit, uint64(math.MaxInt)) // sort.Search is limited on 32-bit CPUs
 	if writePos < window && s.rb.writeEpoch.Load() == 0 {
 		// Before the first writePos overflow, positions < 0 never existed.
 		window = writePos

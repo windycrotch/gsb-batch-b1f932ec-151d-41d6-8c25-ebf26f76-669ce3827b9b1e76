@@ -48,7 +48,7 @@ case errors.Is(err, context.Canceled):   // ctx ended.
 }
 ```
 
-The owner of the stream calls `stream.Close()` once, from the writer side, when no more data will come. Subscribers drain the buffer and then get `io.EOF`.
+The owner of the stream calls `stream.Close()` once, from the writer side, when no more data will come. Subscribers drain the buffer and then get `io.EOF`. After `Close()` no slot can be overwritten, so `MaxLag` no longer applies while draining: everything still intact in the buffer (up to `Size()` items back) stays readable, and `Seek`/`SeekAfter` search the whole frozen buffer.
 
 Zero-allocation batch read, for hot paths:
 

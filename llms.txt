@@ -22,7 +22,7 @@ Key facts:
 - All subscribers see items in the same order, even with many concurrent writers.
 - Concurrent writers take turns in one short critical section. More writers don't raise total throughput (20 ns per item with 1 writer, 77 ns with 8, at 1,000 subscribers), but ringbuf stays almost 600x ahead of channel fan-out there.
 - Late joiners replay buffered items with `StartBehind`. Reconnecting subscribers resume with `Seek()` / `SeekAfter()`.
-- After `Close()`, `Write()` returns `ErrClosed`; subscribers drain the buffer and get `io.EOF`.
+- After `Close()`, `Write()` returns `ErrClosed`; subscribers drain the buffer and get `io.EOF`. The frozen buffer can't be overwritten, so `MaxLag` no longer applies while draining: everything still intact (up to `Size()` items back) stays readable, and `Seek()` / `SeekAfter()` search the whole frozen buffer.
 
 Minimal usage:
 

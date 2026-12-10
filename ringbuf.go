@@ -195,8 +195,11 @@ func (rb *RingBuffer[T]) wakeAll() {
 // Close signals the end of the stream and wakes up all waiting subscribers.
 //
 // Subscribers don't fail immediately: they can drain remaining buffered data
-// and then stop when errors.Is(err, io.EOF) (end of stream). New subscriptions are
-// still allowed after Close() and they will never block waiting for new data.
+// and then stop when errors.Is(err, io.EOF) (end of stream). Because no slot can
+// be overwritten after Close(), the MaxLag barrier no longer applies while draining:
+// everything still intact in the buffer (up to Size() items back) stays readable.
+// New subscriptions are still allowed after Close() and they will never block
+// waiting for new data.
 //
 // It is safe to call Close() concurrently with Write() and with subscribers. After Close()
 // returns, no more data lands in the buffer: subsequent Write() calls return ErrClosed.

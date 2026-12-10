@@ -307,6 +307,7 @@ Any number of writers can write to the same ring buffer while any number of subs
 - `Write()` returns `ringbuf.ErrClosed` after `Close()`. Once `Close()` returns, no more data lands in the buffer.
 - `Close()` twice panics, same as closing a channel twice.
 - `Subscribe()` is safe to call at any time, including while writers are writing and after `Close()`.
+- After `Close()` the buffer is frozen, so `MaxLag` no longer applies while draining: a subscriber reads everything still intact (up to `Size()` items back) and then gets `io.EOF`. Only data already overwritten at `Close()` time is lost.
 - Each `Subscriber` belongs to one goroutine. Give every subscriber goroutine its own subscriber.
 - Concurrent writers are serialized. All subscribers see the items in the same order.
 
