@@ -23,6 +23,8 @@ func (h *Handler) SetupHandler() http.Handler {
 	mux.HandleFunc("/create-room", h.CreateRoom)
 	mux.HandleFunc("/get-room", h.GetRoom)
 	mux.HandleFunc("/join-room", h.JoinRoom)
+	mux.HandleFunc("/leave-room", h.LeaveRoom)
+	mux.HandleFunc("/health", h.Health)
 	mux.HandleFunc("/ws", h.ServeWS)
 	mux.Handle("/swagger/", httpSwagger.WrapHandler)
 

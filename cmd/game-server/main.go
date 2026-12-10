@@ -23,17 +23,24 @@ func main() {
 	cfg := config.Load()
 	ctx := context.Background()
 
+	var s store.Store
+
 	pg, err := database.NewPostgres(ctx, cfg.PostgresDSN)
 	if err != nil {
-		log.Fatalf("Failed to connect to database: %v", err)
+		// Degraded mode: keep the process alive with the in-memory store so
+		// the realtime room/seat lifecycle and HTTP API remain fully usable
+		// (e.g. local evaluation or environments without PostgreSQL). The
+		// memory store implements the same atomic seat semantics as Postgres.
+		log.Printf("Warning: PostgreSQL not available, falling back to in-memory store: %v", err)
+		s = store.NewMemoryStore()
+	} else {
+		defer pg.Close()
+		s = store.NewPostgresStore(pg)
 	}
-	defer pg.Close()
-
-	var s store.Store = store.NewPostgresStore(pg)
 
 	rdb, err := redis2.NewClient(ctx, cfg.RedisAddr, cfg.RedisPass)
 	if err != nil {
-		log.Printf("Warning: Redis not available, real-time features disabled: %v", err)
+		log.Printf("Warning: Redis not available, real-time pub/sub disabled (local broadcast only): %v", err)
 		rdb = nil
 	}
 

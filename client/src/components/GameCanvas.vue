@@ -4,13 +4,17 @@
     <span>🏠 Code: {{ roomId }}</span>
     <span>👥 {{ playerCount }}</span>
     <span>⭐ {{ score }}</span>
-    <a class="back-link" href="#" @click.prevent="$emit('leave')">Leave</a>
+    <span class="conn-status" :class="wsStatus">
+      {{ wsStatus === "connected" ? "🟢 live" : wsStatus === "reconnecting" ? "🟡 reconnecting…" : "⚪ connecting…" }}
+    </span>
+    <a class="back-link" href="#" @click.prevent="leaveRoom">Leave</a>
   </div>
 </template>
 
 <script lang="ts">
 import { defineComponent, onMounted, onUnmounted, ref, computed } from "vue"
 import { GameSocket } from "../game/websocket"
+import type { SocketStatus } from "../game/websocket"
 import type { MovePayload, CoinCollectedPayload, PlayerJoinedPayload, PlayerPositions, Coin, Particle } from "../game/types"
 
 const WORLD = 2000
@@ -47,9 +51,10 @@ const TREES = [
 export default defineComponent({
   props: { host: String, playerId: String, roomId: String, nickname: String },
   emits: ["leave"],
-  setup(props) {
+  setup(props, { emit }) {
     const canvasRef = ref<HTMLCanvasElement | null>(null)
     const ws = new GameSocket()
+    const wsStatus = ref<SocketStatus>("connecting")
     const players = ref<PlayerPositions>({})
     const nicknames = ref<Record<string, string>>({})
     const score = ref(0)
@@ -364,6 +369,29 @@ export default defineComponent({
       keys[e.key.toLowerCase()] = down
     }
 
+    function handleKeyDown(e: KeyboardEvent) {
+      onKey(e, true)
+    }
+
+    function handleKeyUp(e: KeyboardEvent) {
+      onKey(e, false)
+    }
+
+    async function leaveRoom() {
+      // Best-effort durable seat release; the WS teardown removes the live seat.
+      try {
+        await fetch(`http://${props.host}/leave-room`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ roomId: props.roomId, playerId: props.playerId }),
+          keepalive: true,
+        })
+      } catch {
+        // Offline / server unreachable: leaving the screen still tears down WS.
+      }
+      emit("leave")
+    }
+
     function resize() {
       const c = canvasRef.value
       if (!c) return
@@ -374,11 +402,15 @@ export default defineComponent({
     onMounted(() => {
       resize()
       window.addEventListener("resize", resize)
-      window.addEventListener("keydown", (e) => onKey(e, true))
-      window.addEventListener("keyup", (e) => onKey(e, false))
+      window.addEventListener("keydown", handleKeyDown)
+      window.addEventListener("keyup", handleKeyUp)
 
       players.value = { [props.playerId!]: { x: localPos.x, y: localPos.y } }
       nicknames.value = { [props.playerId!]: props.nickname! }
+
+      ws.onStatus((status) => {
+        wsStatus.value = status
+      })
 
       ws.on("player_moved", (ev) => {
         const pl = ev.payload as MovePayload
@@ -390,25 +422,48 @@ export default defineComponent({
 
       ws.on("player_joined", (ev) => {
         const pl = ev.payload as PlayerJoinedPayload
-        players.value = { ...players.value, [ev.playerId!]: { x: 400, y: 300 } }
-        nicknames.value = { ...nicknames.value, [ev.playerId!]: pl?.nickname || ev.playerId!.slice(0, 8) }
+        const pid = ev.playerId!
+        nicknames.value = { ...nicknames.value, [pid]: pl?.nickname || pid.slice(0, 8) }
+        // The server echoes player_joined to the joining connection too. Never
+        // reset the local player's live position on (re)connect.
+        if (pid !== props.playerId && !players.value[pid]) {
+          players.value = { ...players.value, [pid]: { x: 400, y: 300 } }
+        }
       })
 
       ws.on("player_left", (ev) => {
+        const pid = ev.playerId!
         const copy = { ...players.value }
-        delete copy[ev.playerId!]
+        delete copy[pid]
         players.value = copy
+        const nicks = { ...nicknames.value }
+        delete nicks[pid]
+        nicknames.value = nicks
       })
 
       ws.on("room_state", (ev) => {
         const pl = ev.payload as any
-        if (pl?.positions) {
-          for (const [pid, pos] of Object.entries(pl.positions)) {
-            players.value = { ...players.value, [pid]: pos }
-          }
-        }
         if (pl?.nicknames) {
-          nicknames.value = { ...nicknames.value, ...pl.nicknames }
+          const nextNicks: Record<string, string> = { ...nicknames.value, ...pl.nicknames }
+          // The snapshot is authoritative for seat membership: drop remote
+          // players that left while this client was disconnected (ghost
+          // cleanup is server-side; this reconciles missed player_left).
+          const nextPlayers = { ...players.value }
+          for (const pid of Object.keys(nicknames.value)) {
+            if (pid !== props.playerId && !(pid in pl.nicknames)) {
+              delete nextNicks[pid]
+              delete nextPlayers[pid]
+            }
+          }
+          nicknames.value = nextNicks
+          players.value = nextPlayers
+        }
+        if (pl?.positions) {
+          const next = { ...players.value }
+          for (const [pid, pos] of Object.entries(pl.positions)) {
+            next[pid] = pos as { x: number; y: number }
+          }
+          players.value = next
         }
       })
 
@@ -432,9 +487,11 @@ export default defineComponent({
       cancelAnimationFrame(animId)
       ws.disconnect()
       window.removeEventListener("resize", resize)
+      window.removeEventListener("keydown", handleKeyDown)
+      window.removeEventListener("keyup", handleKeyUp)
     })
 
-    return { canvasRef, roomId: props.roomId, playerCount, score }
+    return { canvasRef, roomId: props.roomId, playerCount, score, wsStatus, leaveRoom }
   },
 })
 </script>
@@ -467,5 +524,16 @@ export default defineComponent({
 }
 .back-link:hover {
   text-decoration: underline;
+}
+.conn-status {
+  font-size: 12px;
+  opacity: 0.85;
+  white-space: nowrap;
+}
+.conn-status.reconnecting {
+  color: #f5a623;
+}
+.conn-status.connected {
+  color: #16c79a;
 }
 </style>

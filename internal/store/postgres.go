@@ -88,11 +88,89 @@ func (s *PostgresStore) GetRoom(ctx context.Context, id string) (domain.Room, er
 
 func (s *PostgresStore) AddPlayerToRoom(ctx context.Context, roomID, playerID string) error {
 	_, err := s.db.Pool.Exec(ctx,
-		`INSERT INTO room_players (room_id, player_id) VALUES ($1, $2)`,
+		`INSERT INTO room_players (room_id, player_id) VALUES ($1, $2)
+		 ON CONFLICT (room_id, player_id) DO NOTHING`,
 		roomID, playerID,
 	)
 	if err != nil {
 		return fmt.Errorf("add player to room: %w", err)
+	}
+	return nil
+}
+
+// JoinRoomSeat is the production-safe seat assignment. The rooms row is
+// locked FOR UPDATE for the duration of the transaction, serializing joins
+// to the same room so the count check and insert cannot oversell. The
+// (room_id, player_id) primary key makes the seat idempotent even if two
+// transactions race past the membership check.
+func (s *PostgresStore) JoinRoomSeat(ctx context.Context, roomID, playerID string) (JoinOutcome, error) {
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return JoinAdded, fmt.Errorf("begin join tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var maxPlayers int
+	err = tx.QueryRow(ctx,
+		`SELECT max_players FROM rooms WHERE id = $1 FOR UPDATE`, roomID,
+	).Scan(&maxPlayers)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return JoinAdded, ErrNotFound
+		}
+		return JoinAdded, fmt.Errorf("lock room for join: %w", err)
+	}
+
+	// Existing member? Idempotent replay must succeed even when the room is
+	// full (a returning member keeps their seat).
+	var exists bool
+	err = tx.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM room_players WHERE room_id = $1 AND player_id = $2)`,
+		roomID, playerID,
+	).Scan(&exists)
+	if err != nil {
+		return JoinAdded, fmt.Errorf("check existing seat: %w", err)
+	}
+	if exists {
+		if err := tx.Commit(ctx); err != nil {
+			return JoinAdded, fmt.Errorf("commit idempotent join: %w", err)
+		}
+		return JoinAlreadyMember, nil
+	}
+
+	if maxPlayers > 0 {
+		var count int
+		if err := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM room_players WHERE room_id = $1`, roomID,
+		).Scan(&count); err != nil {
+			return JoinAdded, fmt.Errorf("count room seats: %w", err)
+		}
+		if count >= maxPlayers {
+			return JoinAdded, ErrRoomFull
+		}
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO room_players (room_id, player_id) VALUES ($1, $2)
+		 ON CONFLICT (room_id, player_id) DO NOTHING`,
+		roomID, playerID,
+	); err != nil {
+		return JoinAdded, fmt.Errorf("insert room seat: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return JoinAdded, fmt.Errorf("commit join: %w", err)
+	}
+	return JoinAdded, nil
+}
+
+func (s *PostgresStore) RemovePlayerFromRoom(ctx context.Context, roomID, playerID string) error {
+	_, err := s.db.Pool.Exec(ctx,
+		`DELETE FROM room_players WHERE room_id = $1 AND player_id = $2`,
+		roomID, playerID,
+	)
+	if err != nil {
+		return fmt.Errorf("remove player from room: %w", err)
 	}
 	return nil
 }

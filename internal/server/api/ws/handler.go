@@ -29,7 +29,7 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request) {
 	client := &Client{
 		Hub:      hub,
 		Conn:     conn,
-		Send:     make(chan []byte, 256),
+		Send:     make(chan []byte, sendBufferSize),
 		RoomID:   roomID,
 		PlayerID: playerID,
 		Nickname: nickname,

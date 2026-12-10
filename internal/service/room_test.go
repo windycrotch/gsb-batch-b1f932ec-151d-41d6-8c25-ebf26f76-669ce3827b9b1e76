@@ -108,17 +108,34 @@ func TestRoomService_JoinRoom(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate player gets conflict", func(t *testing.T) {
-		appErr := svc.JoinRoom(context.Background(), room.ID, "p1")
-		if appErr == nil {
-			t.Fatal("expected error for duplicate player")
+	t.Run("duplicate player join is idempotent", func(t *testing.T) {
+		// The same player repeatedly joining the same room must keep exactly
+		// one seat and succeed (reconnect / replay semantics, A1/A9).
+		for i := 0; i < 10; i++ {
+			appErr := svc.JoinRoom(context.Background(), room.ID, "p1")
+			if appErr != nil {
+				t.Fatalf("duplicate join #%d must succeed, got %v", i+1, appErr)
+			}
 		}
-		if appErr.Code != error_handling.CodeConflict {
-			t.Errorf("expected CodeConflict, got %s", appErr.Code)
+
+		got, _ := store.GetRoom(context.Background(), room.ID)
+		if len(got.PlayerIDs) != 2 { // p1 + p2
+			t.Errorf("expected exactly 2 seats after repeated joins, got %d: %v", len(got.PlayerIDs), got.PlayerIDs)
 		}
 	})
 
-	t.Run("room full", func(t *testing.T) {
+	t.Run("rejoining existing member succeeds when room full", func(t *testing.T) {
+		// Room capacity is 2 and p1/p2 already hold both seats. A replay join
+		// by an existing member must not be rejected by the capacity gate (A2).
+		if appErr := svc.JoinRoom(context.Background(), room.ID, "p1"); appErr != nil {
+			t.Fatalf("existing member reconnect must succeed when full, got %v", appErr)
+		}
+		if appErr := svc.JoinRoom(context.Background(), room.ID, "p2"); appErr != nil {
+			t.Fatalf("existing member p2 reconnect must succeed when full, got %v", appErr)
+		}
+	})
+
+	t.Run("room full rejects new player", func(t *testing.T) {
 		appErr := svc.JoinRoom(context.Background(), room.ID, "p3")
 		if appErr == nil {
 			t.Fatal("expected error for full room")

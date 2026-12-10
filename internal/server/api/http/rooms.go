@@ -50,3 +50,22 @@ func (h *Handler) JoinRoom(w http.ResponseWriter, r *http.Request) {
 
 	error_handling.WriteJSON(w, http.StatusOK, map[string]string{"message": "Player joined the room"})
 }
+
+func (h *Handler) LeaveRoom(w http.ResponseWriter, r *http.Request) {
+	var req domain.JoinRoomRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		error_handling.WriteError(w, error_handling.BadRequestError("Invalid request body"))
+		return
+	}
+
+	if appErr := h.Services.Room.LeaveRoom(r.Context(), req.RoomID, req.PlayerID); appErr != nil {
+		error_handling.WriteError(w, appErr)
+		return
+	}
+
+	error_handling.WriteJSON(w, http.StatusOK, map[string]string{"message": "Player left the room"})
+}
+
+func (h *Handler) Health(w http.ResponseWriter, r *http.Request) {
+	error_handling.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}

@@ -295,13 +295,26 @@ func TestJoinRoom(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate player", func(t *testing.T) {
+	t.Run("duplicate player is idempotent", func(t *testing.T) {
 		body := fmt.Sprintf(`{"roomId":"%s","playerId":"%s"}`, roomID, playerID)
-		resp := apiPost(t, server, "/join-room", body)
-		defer resp.Body.Close()
+		for i := 0; i < 5; i++ {
+			resp := apiPost(t, server, "/join-room", body)
+			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				t.Fatalf("duplicate join #%d expected 200, got %d", i+1, resp.StatusCode)
+			}
+			resp.Body.Close()
+		}
 
-		if resp.StatusCode != http.StatusConflict {
-			t.Errorf("expected 409, got %d", resp.StatusCode)
+		// The member list must contain the player exactly once.
+		roomResp := apiGet(t, server, "/get-room?roomId="+roomID)
+		defer roomResp.Body.Close()
+		ar := decodeResponse(t, roomResp)
+		data, _ := json.Marshal(ar.Data)
+		var room domain.Room
+		json.Unmarshal(data, &room)
+		if len(room.PlayerIDs) != 1 || room.PlayerIDs[0] != playerID {
+			t.Errorf("expected exactly one seat for %s, got %v", playerID, room.PlayerIDs)
 		}
 	})
 

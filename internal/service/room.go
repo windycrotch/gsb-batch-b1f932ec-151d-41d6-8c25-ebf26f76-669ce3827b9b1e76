@@ -81,6 +81,13 @@ func (svc *RoomService) GetRoom(ctx context.Context, roomID string) (*domain.Roo
 	return &room, nil
 }
 
+// JoinRoom assigns the player a single seat in the room. The operation is
+// idempotent over the whole join—reconnect—replay lifecycle:
+//   - a player already holding a seat gets success and keeps exactly one seat,
+//     regardless of the current capacity;
+//   - a brand-new player is rejected with 409 when the room is full;
+//   - the check-and-write happens atomically in the store, so concurrent
+//     joins cannot duplicate seats or oversell capacity.
 func (svc *RoomService) JoinRoom(ctx context.Context, roomID, playerID string) *error_handling.AppError {
 	roomID = strings.TrimSpace(roomID)
 	playerID = strings.TrimSpace(playerID)
@@ -88,30 +95,51 @@ func (svc *RoomService) JoinRoom(ctx context.Context, roomID, playerID string) *
 		return error_handling.BadRequestError("RoomID and PlayerID are required")
 	}
 
-	room, err := svc.store.GetRoom(ctx, roomID)
+	outcome, err := svc.store.JoinRoomSeat(ctx, roomID, playerID)
 	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return error_handling.NotFoundError("Room not found: " + roomID)
+		case errors.Is(err, store.ErrRoomFull):
+			return error_handling.ConflictError("Room is full")
+		default:
+			return error_handling.InternalErrorWrap("Could not join room", err)
+		}
+	}
+
+	// Only announce a genuinely new seat. Replaying the join for an existing
+	// member must not emit another player_joined, otherwise realtime clients
+	// would re-spawn (and visually reset) the returning player.
+	if outcome == store.JoinAdded {
+		svc.publishEvent(ctx, domain.Event{
+			Type:      domain.EventPlayerJoined,
+			RoomID:    roomID,
+			PlayerID:  playerID,
+			Timestamp: time.Now(),
+		})
+	}
+
+	return nil
+}
+
+// LeaveRoom releases the player's durable seat. It is idempotent: leaving a
+// room the player does not belong to is still success.
+func (svc *RoomService) LeaveRoom(ctx context.Context, roomID, playerID string) *error_handling.AppError {
+	roomID = strings.TrimSpace(roomID)
+	playerID = strings.TrimSpace(playerID)
+	if roomID == "" || playerID == "" {
+		return error_handling.BadRequestError("RoomID and PlayerID are required")
+	}
+
+	if err := svc.store.RemovePlayerFromRoom(ctx, roomID, playerID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return error_handling.NotFoundError("Room not found: " + roomID)
 		}
-		return error_handling.InternalErrorWrap("Could not retrieve room", err)
-	}
-
-	for _, pid := range room.PlayerIDs {
-		if pid == playerID {
-			return error_handling.ConflictError("Player is already in the room")
-		}
-	}
-
-	if room.MaxPlayers > 0 && len(room.PlayerIDs) >= room.MaxPlayers {
-		return error_handling.ConflictError("Room is full")
-	}
-
-	if err := svc.store.AddPlayerToRoom(ctx, roomID, playerID); err != nil {
-		return error_handling.InternalErrorWrap("Could not join room", err)
+		return error_handling.InternalErrorWrap("Could not leave room", err)
 	}
 
 	svc.publishEvent(ctx, domain.Event{
-		Type:      domain.EventPlayerJoined,
+		Type:      domain.EventPlayerLeft,
 		RoomID:    roomID,
 		PlayerID:  playerID,
 		Timestamp: time.Now(),

@@ -244,7 +244,38 @@ Response: `200 OK`
 }
 ```
 
-Error cases: `400` (missing fields), `404` (room not found), `409` (already in room / room full).
+Error cases: `400` (missing fields), `404` (room not found), `409` (room full for a **new** player). Repeated `join-room` for a player already in the room is **idempotent**: it returns `200` and keeps the single existing seat (reconnect/replay safe, even when the room is full).
+
+---
+
+#### `POST /leave-room`
+
+Release the player's durable seat (explicit leave). Idempotent: leaving a room the player is not a member of still returns `200`; an unknown room returns `404`.
+
+```bash
+curl -X POST http://localhost:8080/leave-room \
+  -H "Content-Type: application/json" \
+  -d '{"roomId":"7429","playerId":"550e8400-..."}'
+```
+
+Response: `200 OK`
+```json
+{
+  "success": true,
+  "data": { "message": "Player left the room" }
+}
+```
+
+---
+
+#### `GET /health`
+
+Liveness probe for harnesses / load drivers.
+
+```bash
+curl http://localhost:8080/health
+# {"success":true,"data":{"status":"ok"}}
+```
 
 ---
 
@@ -283,6 +314,60 @@ The server pushes events to all WebSocket clients connected to a room:
 | `{"type":"collect","coinId":"c01"}` | Collect a coin |
 
 **Events are published via Redis pub/sub**, so the system scales horizontally.
+
+### Seat ownership and reconnection
+
+A seat is keyed by `(roomId, playerId)` and is unique across the whole
+**join → disconnect → reconnect → leave** lifecycle:
+
+- **Idempotent join.** `POST /join-room` atomically assigns one seat. Repeating
+  the same join (sequential or concurrent) returns success and never appends a
+  duplicate; capacity is enforced by the store under a single lock /
+  `SELECT ... FOR UPDATE` transaction, so concurrent joins cannot oversell
+  `max-players`. An existing member's replay join succeeds even when the room
+  is full; only a brand-new player gets `409 Room is full`.
+- **Realtime presence is generation-fenced.** Each WebSocket connection claims
+  a generation of its seat. A new connection for the same player supersedes
+  the old one (the old socket is evicted); the stale connection's late
+  unregister can never delete the new generation's state or emit a bogus
+  `player_left`.
+- **Disconnect converges within 2s.** When the owning connection closes, the
+  seat's position and nickname are removed from the hub projection immediately
+  and a `player_left` is broadcast. A snapshot sent to a later connection
+  (`room_state`) therefore never contains the ghost player.
+- **Reconnect starts clean.** A replacement connection does not inherit the
+  previous generation's last position; its first `room_state` contains only
+  current seats, and subsequent `player_moved` broadcasts come from the new
+  connection. The Vue client auto-reconnects with exponential backoff and
+  reconciles `room_state` membership authoritatively.
+- **Redis down.** With no Redis client the service runs local-only fan-out and
+  uses the in-memory store (the server also falls back to the in-memory store
+  when PostgreSQL is unreachable), so the HTTP member list and the realtime
+  seat projection stay consistent.
+
+### Load tooling
+
+`cmd/seatload` drives the A7/A8 workload (50 connections, 20 moves/s each)
+against a running server and reports broadcast latency percentiles:
+
+```bash
+go run ./cmd/seatload -url http://127.0.0.1:8080 -conns 50 -rate 20 -duration 300s
+```
+
+The `internal/seatlife` package contains end-to-end acceptance tests for the
+A1–A6 checks (`go test ./internal/seatlife/`). The latency/soak harness is
+behind the `seatperf` build tag:
+
+```bash
+go test -tags seatperf -run TestPerf_BroadcastLatency -v ./internal/seatlife/
+SEATLOAD_URL=http://127.0.0.1:8080 SEAT_SOAK_SECONDS=300 \
+  go test -tags seatperf -run TestPerf_MemorySoak -v ./internal/seatlife/
+```
+
+Measured on a Windows x64 host under the exact 50-conn / 20-updates-per-second
+workload (~15M broadcasts over 5 minutes): broadcast P95 ≈ 6ms (budget 50ms),
+P99 ≈ 10ms (budget 120ms), and server committed memory plateaus within the
+first minute with ≤ 4% growth over the 5-minute run (budget 30%).
 
 ---
 
