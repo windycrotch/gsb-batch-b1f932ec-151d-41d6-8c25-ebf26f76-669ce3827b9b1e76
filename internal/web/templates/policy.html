@@ -1,0 +1,57 @@
+{{template "app" .}}
+{{define "content"}}
+<h1>{{.T "Settings"}}</h1>
+<div class="settings">
+{{template "settingstabs" .}}
+<div class="settings-body">
+<form method="post" action="/settings/policy" class="stack wide">
+  <section class="panel">
+    <h2>{{template "icon" "lock"}}{{.T "Locking and clipboard"}}</h2>
+    <div class="cols">
+      <label>{{.T "Lock the vault after inactivity (minutes)"}}<input type="number" name="lock_minutes" value="{{.Data.LockMinutes}}" min="0" max="480" required><small>{{.T "0: the vault stays open until the user locks it or closes the browser (the default). Users may choose a shorter time for themselves, not a longer one."}}</small></label>
+      <label>{{.T "Clear copied passwords after (seconds)"}}<input type="number" name="clipboard_seconds" value="{{.Data.ClipboardSeconds}}" min="5" max="600" required></label>
+    </div>
+    <div class="cols">
+      <label>{{.T "Minimum master password length"}}<input type="number" name="min_password_length" value="{{.Data.MinPasswordLength}}" min="10" max="64" required><small>{{.T "For new accounts and changed master passwords."}}</small></label>
+      <label>{{.T "Empty the trash after (days)"}}<input type="number" name="trash_days" value="{{.Data.TrashDays}}" min="1" max="365" required></label>
+    </div>
+    <div class="cols">
+      <label>{{.T "Former passwords kept per item"}}<input type="number" name="history_count" value="{{.Data.HistoryCount}}" min="1" max="100" required><small>{{.T "The password history of an item; former passwords can be shown and restored."}}</small></label>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>{{template "icon" "file"}}{{.T "Files and breach check"}}</h2>
+    <div class="cols">
+      <label>{{.T "Largest attached file (MB)"}}<input type="number" name="max_file_mb" value="{{.Data.MaxFileMB}}" min="1" max="100" required></label>
+      <label>{{.T "Storage for files per user (MB)"}}<input type="number" name="storage_mb" value="{{.Data.StorageMB}}" min="1" max="100000" required></label>
+    </div>
+    <label class="check"><input type="checkbox" name="breach_check" value="1" {{if .Data.BreachCheck}}checked{{end}}> {{.T "Let users check their passwords against known data breaches (Have I Been Pwned)"}}</label>
+    <p class="small muted">{{.T "The browser sends only the first 5 characters of a password's SHA-1 hash; this server asks api.pwnedpasswords.com for all hashes starting with them, padded with random entries. Neither this server nor the service learns a password. The server needs access to the internet for it."}}</p>
+  </section>
+  <section class="panel">
+    <h2>{{template "icon" "users"}}{{.T "Sharing and export"}}</h2>
+    <label class="check"><input type="checkbox" name="shared_admins_only" value="1" {{if .Data.SharedAdminsOnly}}checked{{end}}> {{.T "Only administrators may create shared vaults"}}</label>
+    <label class="check"><input type="checkbox" name="no_export" value="1" {{if .Data.NoExport}}checked{{end}}> {{.T "Users may not export their vaults"}}</label>
+    <label class="check"><input type="checkbox" name="no_sends" value="1" {{if .Data.NoSends}}checked{{end}}> {{.T "Users may not make secret links"}}</label>
+    <p class="small muted">{{.T "Without export, the web vault and the extension offer no export file. Anyone who can open an item can still read and copy it: these rules prevent mistakes, they are no protection against a member with bad intent."}}</p>
+  </section>
+  <section class="panel">
+    <h2>{{template "icon" "users"}}{{.T "Four-eyes principle"}}</h2>
+    <label class="check"><input type="checkbox" name="four_eyes" value="1" {{if .Data.FourEyes}}checked{{end}}> {{.T "Sensitive administrator actions need a second administrator"}}</label>
+    <p class="small muted">{{.T "Deleting a user, resetting a second factor, making an administrator, and changing the policy, sign-in, network or company sign-in settings then wait under Approvals until another administrator approves them (within 24 hours). It takes effect only with at least two active administrators."}}</p>
+  </section>
+  <section class="panel">
+    <h2>{{template "icon" "key"}}{{.T "Key derivation (Argon2id)"}}</h2>
+    <p class="muted">{{.T "How much work the browser does to turn a master password into keys. More memory and passes make guessing a stolen password hash slower, but every unlock takes longer (with the default: about 0.7 s on a normal PC). Accounts are moved to new settings at their next unlock."}}</p>
+    <div class="cols">
+      <label>{{.T "Memory (MiB)"}}<input type="number" name="kdf_m" value="{{div .Data.KDF.M 1024}}" min="19" max="1024" required></label>
+      <label>{{.T "Passes"}}<input type="number" name="kdf_t" value="{{.Data.KDF.T}}" min="2" max="20" required></label>
+      <label>{{.T "Lanes"}}<input type="number" name="kdf_p" value="{{.Data.KDF.P}}" min="1" max="16" required></label>
+    </div>
+    <p class="small muted">{{.T "Default: 64 MiB, 3 passes, 4 lanes. Phones and old PCs may struggle above 256 MiB."}}</p>
+  </section>
+  <div><button class="primary">{{.T "Save"}}</button></div>
+</form>
+</div>
+</div>
+{{end}}

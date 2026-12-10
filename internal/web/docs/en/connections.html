@@ -1,0 +1,33 @@
+<h1>Remote connections</h1>
+<p class="lead">Open RDP, SSH, WinSCP, WinBox, VNC and Telnet connections straight from the browser extension, with the login saved in PassZit — without typing or seeing the password.</p>
+
+<h2 id="item">Saving a connection</h2>
+<p>Choose <i>Remote Desktop (RDP)</i>, <i>SSH with a password</i>, <i>SSH key</i>, <i>WinSCP (SFTP)</i>, <i>WinBox (MikroTik)</i>, <i>VNC</i> or <i>Telnet</i> under <b>New item</b> — or edit an existing login — and fill in <b>Remote connection</b>: the program, the address of the device (a name or an IP address) and, if it is not the usual one, the port. For an SSH key also enter the user name. The user name and password of a login are used for the connection; an SSH key is used with its passphrase.</p>
+<p>In shared vaults every member may open the connection (<i>Connect and fill</i>). It is reported in <i>Who used this item</i> as "connected with it".</p>
+
+<h2 id="helper">The MaxZit Launcher</h2>
+<p>A browser may not start programs, so a small program on your computer does it: the <b>MaxZit Launcher</b> for Windows — the same program WatchZit uses, so one installation serves both, and either works alone.</p>
+<ol>
+  <li>Download it under <b>Launcher</b> in the menu of the web vault (WatchZit offers the same file). The installer sets it up for your Windows user without administrator rights and puts it in Apps, where it can be removed again.</li>
+  <li>Pair it once per browser: <i>Pair this browser</i> on that page (or <i>Pair with the MaxZit Launcher</i> in the extension menu ≡), then allow it in the launcher's window. Pair it on the WatchZit console too if you use one.</li>
+  <li>The extension menu then shows "The MaxZit Launcher answers".</li>
+</ol>
+<p>On Linux the release has <code>passzit-helper</code> for the same job: put it in <code>~/.local/bin</code> and run <code>passzit-helper install --chrome-id ID</code> (the ID of the extension from the browser's extensions page) or <code>passzit-helper install --firefox</code> once.</p>
+
+<h2 id="connect">Connecting</h2>
+<p>Logins with a connection get a <b>terminal button</b> in the extension (in <i>This site</i> and <i>Search</i>). Click it and confirm. The helper then opens:</p>
+<ul>
+  <li><b>RDP</b> — on Windows the Remote Desktop client (<code>mstsc</code>) with the login stored for a few seconds in the Windows credential manager; on Linux <code>xfreerdp</code>, which gets the password on its input.</li>
+  <li><b>SSH</b> with a password — PuTTY when it is installed (password in a temporary file only the helper can read, deleted right after); otherwise the system's <code>ssh</code>, and the password is on the clipboard for the prompt.</li>
+  <li><b>SSH</b> with a key — the system's <code>ssh</code> with the key in a temporary file that is deleted after the connection starts; a passphrase is put on the clipboard.</li>
+  <li><b>WinBox</b> (Windows) — WinBox accepts the password only on its command line, where other programs of your Windows user can read it while WinBox runs. PassZit warns you before.</li>
+  <li><b>WinSCP</b> (Windows), <b>VNC</b> (TightVNC, TigerVNC, RealVNC or UltraVNC viewer) and <b>Telnet</b> (PuTTY, else the system's telnet) — these programs ask for the password themselves; PassZit puts it on the clipboard for their prompt.</li>
+</ul>
+<p>Copied passwords are cleared from the clipboard after the time set in the policy.</p>
+
+<h2 id="devices">Device pages</h2>
+<p>On the device page of a monitoring console such as WatchZit, the extension shows the logins saved for that device under <i>Device …</i>, so you can connect from there. The page names the device in a <code>&lt;meta name="passzit-device"&gt;</code> tag; PassZit only offers logins whose connection address matches it.</p>
+<h2 id="one-click">One click from WatchZit</h2>
+<p>Open the console (for example a device page or a map of WatchZit) and click the PassZit icon: the extension shows <i>MaxZit console</i> with the address of the page — click <i>Allow on this console</i> and allow the browser's question. Or add it by hand under <i>Settings → MaxZit consoles (WatchZit)</i> in the extension (for example <code>https://watchzit.example.com:8443</code>). Only consoles over HTTPS can be added, and only the exact address you allowed. Then <i>Open with</i> on a device of that console opens the connection with the login saved for the device: same address and the same tool (any tool for custom tools of the console), the console's user name first. When PassZit is locked, a small PassZit window asks you to unlock it (master password, or Windows Hello in the web vault) and the connection opens right after. When no login fits, the console opens the MaxZit Launcher as before and you type the password. The console never sees the password: it only names the device, and the extension hands the login to the launcher on your computer.</p>
+
+<div class="callout"><p>The helper gets one login per click, only from the PassZit extension (the browser checks its id), and keeps nothing. The vault stays encrypted in the browser.</p></div>

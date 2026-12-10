@@ -1,0 +1,84 @@
+<h1>Users, invitations and settings</h1>
+<p class="lead">Administrators manage accounts and the server's rules. They have a vault like everyone else — and, like everyone else, cannot read other users' vaults.</p>
+
+<h2 id="roles">Roles</h2>
+<table>
+  <tr><th>Role</th><th>May</th></tr>
+  <tr><td>User</td><td>use an own vault</td></tr>
+  <tr><td>Administrator</td><td>also invite and manage users, read the audit log and change the settings</td></tr>
+</table>
+
+<h2 id="invite">Inviting users</h2>
+<p>Accounts are made <b>only by invitation</b>. Under <b>Users → Invite a user</b> enter the e-mail address and the role. PassZit shows the invitation link once; send it to the person. The link works once and for the number of days in <i>Sign-in and security</i> (7 by default). The invited person chooses the master password and sets up two-factor sign-in. Open invitations can be withdrawn.</p>
+
+<h2 id="manage">Managing users</h2>
+<ul>
+  <li><b>Disable</b> a user to stop all sign-ins at once (open sessions end). Enabling again restores everything.</li>
+  <li><b>Reset two-factor sign-in</b> for a user who lost the phone and the recovery codes. It removes the authenticator, the recovery codes, all security keys and passkeys and Windows Hello unlock of the user and ends the user's sessions; the user sets up two-factor sign-in again at the next sign-in.</li>
+  <li><b>Reset the single sign-on link</b> when the user's account at the identity provider was replaced (see <a href="#company">Company sign-in</a>).</li>
+  <li><b>Delete the account</b> removes the user with the personal vault for good — type the address to confirm. Files the user attached to items of shared vaults stay for the other members (they then count toward nobody's storage).</li>
+</ul>
+<p>Administrators cannot see or reset master passwords. A user who forgot it and has no recovery key can only start over with an empty vault: delete the account and invite again. The user list shows who has made a recovery key.</p>
+
+<h2 id="policy">Vault policy</h2>
+<ul>
+  <li><b>Lock the vault after inactivity</b> (0 by default: it stays open until the user locks it or closes the browser) and <b>clear copied passwords</b> (30 seconds) — users may choose shorter times, and a lock time of their own when it is 0.</li>
+  <li><b>Minimum master password length</b> (12) for new accounts and changed passwords.</li>
+  <li><b>Empty the trash</b> after a number of days (30).</li>
+  <li><b>Former passwords kept per item</b> (10): the length of the password history; former passwords can be shown and restored.</li>
+  <li><b>Files:</b> the largest attached file (10 MB) and the storage for files per user (500 MB). Files are encrypted in the browser; the server cannot read them.</li>
+  <li><b>Sharing and export:</b> only administrators make shared vaults; no exports (the web vault and the extension offer none — anyone who can open an item can still copy it).</li>
+  <li><b>Breach check</b> (off by default): lets users compare their passwords with the Have I Been Pwned list. The server then asks api.pwnedpasswords.com with a five-character hash prefix and padding — it needs internet access for it, and neither side learns a password.</li>
+  <li><b>Key derivation (Argon2id):</b> memory, passes and lanes. Stronger settings make stolen data harder to attack but every unlock slower; accounts move to new settings at their next unlock.</li>
+</ul>
+
+<h2 id="security">Sign-in and security</h2>
+<p>Session length and inactivity timeout, how many failed sign-ins block an address and for how long (doubling for repeated blocks), and how long invitations work. Blocked addresses can be released here or on the server with <code>passzit-server --unblock-ip ADDRESS</code>.</p>
+
+<h2 id="network">Network and access</h2>
+<p>The listen address, the networks allowed to connect (others are refused before TLS) and the public address used in invitation links. If you lock yourself out, run <code>passzit-server --reset-allowlist</code> on the server (it also clears the trusted proxies).</p>
+<p><b>Trusted reverse proxies</b>: when nginx, Caddy or another reverse proxy forwards the requests, every request comes from the proxy's address — on the same server that is 127.0.0.1, which the allow-list always lets in and sign-in blocks never stop. Enter the proxy's address (or network) here; empty by default. For requests from a trusted proxy PassZit takes the client's address from <code>X-Forwarded-For</code>: the rightmost address there that is not a trusted proxy (what the client wrote further left proves nothing). The allow-list, sign-in blocks, sessions and the audit log then use that address, and the proxy's own address is no longer let in like the server itself. The proxy must add the header: in nginx <code>proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;</code>, Caddy does it by itself. A trusted proxy may connect even if it is not in the allowed networks; requests that reach the port directly from other addresses are checked as before. Sign-in blocks of IPv6 addresses cover the whole /64 network of the address.</p>
+
+<h2 id="certificate">Certificate</h2>
+<p>A fresh server uses its own self-signed certificate: browsers warn about it once, and the <b>browser extensions cannot connect</b> to such a server. Under <i>Settings → Certificate</i> give it one that browsers trust:</p>
+<ul>
+  <li><b>Upload a certificate</b> — from your company CA or bought — as PEM with the intermediate certificates, and its private key. It may also be for an IP address.</li>
+  <li><b>Let's Encrypt</b> — free, renewed by itself 30 days before it expires. It needs a public DNS name for the server. Let's Encrypt checks the name either over <b>port 80</b> of this server (reachable from the internet) or through a <b>DNS record at Cloudflare</b> — that also works for servers only in your network: create a Cloudflare API token with <i>Zone → DNS → Edit</i> for the zone; PassZit stores it encrypted.</li>
+</ul>
+<p>The certificate is used at once on the console port, without a restart. <i>Serve port 80</i> sends browsers that type the name without HTTPS to the console. The DNS of your network must point the name to this server. Back to the self-signed certificate: choose <i>The console's own certificate</i>.</p>
+<p>If a certificate locks you out of the console (wrong name, expired), go back to the self-signed one on the server: in the appliance's setup menu <i>Certificate</i>, or <code>sudo runuser -u passzit -- sh -c 'set -a; . /etc/passzit/server.env; passzit-server -data-dir /var/lib/passzit --certificate self'</code> and restart the service. <code>--certificate info</code> shows the current one.</p>
+
+<h2 id="email">E-mail</h2>
+<p>Under <i>Settings → E-mail</i> enter an SMTP server (STARTTLS on port 587 or TLS on 465; the password is stored encrypted and is sent only over an encrypted connection), the sender address and the administrators' addresses. <i>Send a test message to me</i> checks it.</p>
+<ul>
+  <li><b>Administrators</b> get notices about the server: a Let's Encrypt certificate that was not renewed, an uploaded certificate that expires within 21 days (once a day), a failed console backup or backup copy, and a change that waits for a second administrator (four-eyes principle).</li>
+  <li><b>Users</b> get mail about what concerns them, in their own language: an invitation (when you tick <i>Also send the invitation by e-mail</i>), and emergency access that was requested, approved or rejected.</li>
+</ul>
+<p>Messages say only what happened and link to the console; they never contain passwords or other secrets. A message that cannot be sent is noted in the audit log.</p>
+
+<h2 id="audit">Audit log</h2>
+<p>Sign-ins, failed attempts, blocks, invitations, user changes, settings, master-password changes and recovery are recorded with time, user and address. Every entry contains a hash of the previous one; the page shows whether the chain is intact. The log never contains passwords or item contents.</p>
+
+<h2 id="backup">Console backup</h2>
+<p>Daily, always encrypted backups of the whole server with an optional copy to an SFTP folder; download, delete and restore are described in <a href="/docs/install#backup">Installing the server</a>. Every backup, download and change is in the audit log.</p>
+
+<h2 id="updates">Updates and server</h2>
+<p>New versions (only signed releases), the update channel (Stable or Testing), automatic installation in a chosen hour, the time zone and a restart of the service. On the appliance the server's network is set here as well. Details: <a href="/docs/install#updates">Installing the server</a>.</p>
+
+<h2 id="groups">Groups</h2>
+<p>Under <b>Groups</b> administrators make groups and choose their members; vault managers then give a group access to a shared vault. See <a href="/docs/sharing#groups">Shared vaults and groups</a>.</p>
+
+<h2 id="company">Company sign-in</h2>
+<p><b>Settings → Company sign-in</b> connects PassZit with the company's accounts. The master password always stays — it is the key to the vault; these add who may sign in: An e-mail address that the identity provider marks as not confirmed is refused. <i>Single sign-on required</i> applies to the web vault; to stop extension and command-line sign-ins of a person, disable the user in PassZit or use the directory (LDAP).</p>
+<ul>
+  <li><b>Single sign-on</b> with OpenID Connect (Microsoft Entra ID, Google, Okta, Keycloak …) or SAML 2.0 (ADFS, Entra ID, Okta …). The sign-in page shows <i>Sign in with …</i>; the identity provider confirms the address, then the user enters the master password. Without <i>Also ask for PassZit's own second factor</i> the identity provider's sign-in replaces the authenticator code. <i>Users must sign in through the identity provider</i> stops people who were disabled there (administrators can always sign in, so a broken provider does not lock everyone out). Accounts still come only by invitation.</li>
+  <li><b>Active Directory / LDAP</b>: at every sign-in (also of extensions) PassZit looks the address up with a service account; missing or disabled accounts cannot sign in. <i>Look up</i> tests the settings with an address.</li>
+  <li>Both can keep <b>PassZit groups</b> in step with company groups of the same name at every sign-in. These changes are applied without the four-eyes approval: the directory is the source of truth for its groups. No vault key reaches a new member that way alone — a manager of each shared vault still confirms the person's key by its fingerprint before the vault key is sealed to it (see <a href="/docs/sharing#groups">Shared vaults and groups</a>).</li>
+</ul>
+<p>The first complete sign-in through the identity provider <b>links</b> the PassZit account to that account of the provider (OpenID Connect: issuer and subject; SAML: issuer and NameID, unless it is transient). A later single sign-on with another account of the provider is refused, even if it carries the same e-mail address — so an account whose address can be changed at the provider cannot take over someone else's. When a user's account at the provider was really replaced, open the user under <b>Users</b> and choose <b>Reset the single sign-on link</b> (with the four-eyes principle on, a second administrator approves it); the next single sign-on links again. A linked account is not signed in by a provider answer without a lasting account name (for example a transient NameID), because the link cannot be checked then; configure a persistent NameID at the provider.</p>
+<p>Browser extensions cannot use single sign-on; they sign in with the master password and the authenticator code (and are checked against the directory).</p>
+
+<h2 id="four-eyes">Four-eyes principle</h2>
+<p>With <i>Settings → Vault policy → Four-eyes principle</i>, sensitive actions of an administrator wait under <b>Approvals</b> until a <b>second administrator</b> approves them: deleting a user, resetting a second factor or a single sign-on link, making, inviting or enabling again an administrator, adding people to a group (they get the keys of the group's shared vaults, so an administrator cannot give himself access to them), and changing the vault policy, sign-in and security, network and company sign-in settings. Requests end after 24 hours; nobody approves their own. The stored request is sealed with the server key (it can contain secrets) and runs as the approving administrator; both are in the audit log. It takes effect with at least two active administrators — turning it off needs an approval too.</p>
+
+<p>Taking the administrator role from an administrator or disabling one waits for approval too, so the rule cannot be switched off by reducing the administrators to one. Nobody approves their own request.</p>

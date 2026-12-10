@@ -1,0 +1,33 @@
+<h1>Udaljene veze</h1>
+<p class="lead">Otvarajte RDP, SSH, WinSCP, WinBox, VNC i Telnet veze direktno iz ekstenzije pregledača, sa prijavom sačuvanom u PassZit-u — bez kucanja i gledanja lozinke.</p>
+
+<h2 id="item">Čuvanje veze</h2>
+<p>Pod <b>Nova stavka</b> izaberite <i>Udaljena radna površina (RDP)</i>, <i>SSH sa lozinkom</i>, <i>SSH ključ</i>, <i>WinSCP (SFTP)</i>, <i>WinBox (MikroTik)</i>, <i>VNC</i> ili <i>Telnet</i> — ili izmenite postojeću prijavu — i popunite <b>Udaljena veza</b>: program, adresu uređaja (ime ili IP adresu) i port, ako nije uobičajeni. Za SSH ključ unesite i korisničko ime. Za vezu se koriste korisničko ime i lozinka prijave; SSH ključ se koristi sa svojom lozinkom ključa.</p>
+<p>U deljenim trezorima vezu može da otvori svaki član (<i>Povezivanje i popunjavanje</i>). Veza se beleži u <i>Ko je koristio ovu stavku</i> kao „povezao se njime“.</p>
+
+<h2 id="helper">MaxZit Launcher</h2>
+<p>Pregledač ne sme da pokreće programe, pa to radi mali program na vašem računaru: <b>MaxZit Launcher</b> za Windows — isti program koji koristi WatchZit, pa jedna instalacija služi za oba, a svaki radi i sam.</p>
+<ol>
+  <li>Preuzmite ga pod <b>Launcher</b> u meniju web trezora (WatchZit nudi isti fajl). Instaler ga podešava za vaš Windows nalog bez administratorskih prava i stavlja ga u Aplikacije, odakle može ponovo da se ukloni.</li>
+  <li>Uparite ga jednom po pregledaču: <i>Upari ovaj pregledač</i> na toj stranici (ili <i>Upari sa MaxZit Launcherom</i> u meniju ekstenzije ≡), pa dozvolite u prozoru launchera. Uparite ga i na WatchZit konzoli ako je koristite.</li>
+  <li>Meni ekstenzije zatim prikazuje „MaxZit Launcher odgovara“.</li>
+</ol>
+<p>Na Linux-u izdanje sadrži <code>passzit-helper</code> za isti posao: stavite ga u <code>~/.local/bin</code> i jednom pokrenite <code>passzit-helper install --chrome-id ID</code> (ID ekstenzije sa stranice ekstenzija u pregledaču) ili <code>passzit-helper install --firefox</code>.</p>
+
+<h2 id="connect">Povezivanje</h2>
+<p>Prijave sa vezom dobijaju <b>dugme terminala</b> u ekstenziji (u <i>Ovaj sajt</i> i <i>Pretraga</i>). Kliknite ga i potvrdite. Pomoćnik zatim otvara:</p>
+<ul>
+  <li><b>RDP</b> — na Windows-u klijent udaljene radne površine (<code>mstsc</code>), sa prijavom sačuvanom nekoliko sekundi u Windows menadžeru akreditiva; na Linux-u <code>xfreerdp</code>, koji lozinku dobija na svom ulazu.</li>
+  <li><b>SSH</b> sa lozinkom — PuTTY ako je instaliran (lozinka u privremenoj datoteci koju čita samo pomoćnik, odmah obrisanoj); inače sistemski <code>ssh</code>, a lozinka je u klipbordu za upit.</li>
+  <li><b>SSH</b> sa ključem — sistemski <code>ssh</code> sa ključem u privremenoj datoteci koja se briše kada veza krene; lozinka ključa ide u klipbord.</li>
+  <li><b>WinBox</b> (Windows) — WinBox prima lozinku samo u komandnoj liniji, gde je drugi programi vašeg Windows korisnika mogu pročitati dok WinBox radi. PassZit vas pre toga upozorava.</li>
+  <li><b>WinSCP</b> (Windows), <b>VNC</b> (TightVNC, TigerVNC, RealVNC ili UltraVNC viewer) i <b>Telnet</b> (PuTTY, inače sistemski telnet) — ovi programi sami traže lozinku; PassZit je stavlja u klipbord za njihov upit.</li>
+</ul>
+<p>Kopirane lozinke se brišu iz klipborda posle vremena podešenog u smernicama.</p>
+
+<h2 id="devices">Stranice uređaja</h2>
+<p>Na stranici uređaja u konzoli za nadzor kao što je WatchZit, ekstenzija prikazuje prijave sačuvane za taj uređaj pod <i>Uređaj …</i>, pa se možete povezati odatle. Stranica imenuje uređaj u oznaci <code>&lt;meta name="passzit-device"&gt;</code>; PassZit nudi samo prijave čija adresa veze se poklapa.</p>
+<h2 id="one-click">Jedan klik iz WatchZit-a</h2>
+<p>Otvorite konzolu (na primer stranicu uređaja ili mapu u WatchZit-u) i kliknite na PassZit ikonu: ekstenzija prikazuje <i>MaxZit konzola</i> sa adresom stranice — kliknite <i>Dozvoli na ovoj konzoli</i> i potvrdite pitanje pregledača. Ili je dodajte ručno u ekstenziji pod <i>Podešavanja → MaxZit konzole (WatchZit)</i> (na primer <code>https://watchzit.example.com:8443</code>). Mogu da se dodaju samo konzole preko HTTPS-a, i samo tačno adresa koju ste dozvolili. Tada <i>Otvori pomoću</i> na uređaju te konzole otvara vezu sa prijavom sačuvanom za taj uređaj: ista adresa i isti alat (bilo koji alat za prilagođene alate konzole), prvo sa korisničkim imenom iz konzole. Kada je PassZit zaključan, mali PassZit prozor traži da ga otključate (glavna lozinka ili Windows Hello u web trezoru) i veza se otvara odmah posle toga. Kada nijedna prijava ne odgovara, konzola otvara MaxZit Launcher kao ranije i lozinku kucate sami. Konzola nikada ne vidi lozinku: samo imenuje uređaj, a ekstenzija predaje prijavu launcheru na vašem računaru.</p>
+
+<div class="callout"><p>Pomoćnik dobija jednu prijavu po kliku, samo od PassZit ekstenzije (pregledač proverava njegov id), i ništa ne čuva. Trezor ostaje šifrovan u pregledaču.</p></div>

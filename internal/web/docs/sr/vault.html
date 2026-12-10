@@ -1,0 +1,50 @@
+<h1>Rad sa trezorom</h1>
+<p class="lead">Trezor čuva vaše prijave, bezbedne beleške, kartice, identitete i SSH ključeve. Otvara se posle prijave, a posle zaključavanja ponovo glavnom lozinkom.</p>
+
+<h2 id="items">Stavke</h2>
+<ul>
+  <li><b>Prijava</b> — naziv, korisničko ime, lozinka, jedan ili više sajtova, beleške i sopstvena polja.</li>
+  <li><b>Bezbedna beleška</b> — naziv i tekst, za licencne ključeve, Wi-Fi lozinke, PIN-ove i slično.</li>
+  <li><b>Kartica</b> — vlasnik, broj, rok važenja i sigurnosni kod. Broj se prikazuje sa vrstom kartice i skriven je dok ne kliknete na oko.</li>
+  <li><b>Identitet</b> — ime, adresa, e-mail, telefon i firma, za formulare koje popunjavate iznova.</li>
+  <li><b>SSH ključ</b> — privatni i javni ključ sa opcionom lozinkom. <i>Generiši Ed25519 ključ</i> pravi novi ključ u pregledaču; javni ključ nalepite u <code>~/.ssh/authorized_keys</code> na serveru.</li>
+</ul>
+<p>Kliknite <b>Nova stavka</b> i izaberite šta čuvate: prijavu na sajt, uređaj koji otvarate preko udaljene radne površine (RDP), SSH-a ili WinBox-a, SSH ključ, sigurnu belešku, karticu ili identitet. Uređivač se otvara u prozoru preko trezora (i sa <b>Izmeni</b> na stavci); popunite polja i <b>Sačuvaj</b>, ili ga zatvorite sa <i>Otkaži</i> ili Esc. Za uređaj adresa ide prva; bez imena stavka dobija ime po adresi. Dugme sa kockicom pored lozinke otvara generator; <i>Koristi ovu lozinku</i> stavlja rezultat u stavku. <i>Dodatna polja</i> dodaju sopstvena polja — za tajne ih označite kao <i>Skriveno</i>.</p>
+<p>U prikazu stavke dugmad za kopiranje kopiraju korisničko ime ili lozinku; kopirane lozinke nestaju iz klipborda posle vremena iz podešavanja naloga. Oko prikazuje skrivenu vrednost. Sajtovi se otvaraju u novoj kartici.</p>
+
+<h2 id="totp">Jednokratni kodovi (prijava u dva koraka)</h2>
+<p>Prijava može da sadrži <i>Ključ autentifikatora (TOTP)</i> koji sajt pokaže kada uključite njegovu prijavu u dva koraka — nalepite tajni ključ ili celu <code>otpauth://</code> adresu. Ako sajt pokazuje samo QR kod, kliknite QR dugme pored polja i izaberite sliku ili snimak ekrana, ili nalepite kopiranu sliku u polje; QR kod se čita u vašem pregledaču. Stavka tada prikazuje trenutni šestocifreni kod i koliko sekundi još važi, spreman za kopiranje. Imajte na umu: ko otvori trezor, tada ima oba faktora; za najvažnije naloge odvojena aplikacija za autentifikaciju ih drži razdvojenim.</p>
+
+<h2 id="files">Priloženi fajlovi</h2>
+<p><b>Priloži fajl</b> u prikazu stavke dodaje fajlove kao što su ključevi, sertifikati ili skenirani dokumenti. Svaki fajl se šifruje u pregledaču sopstvenim ključem, koji se čuva u šifrovanoj stavci — server čuva samo bajtove koje ne može da pročita. Administrator određuje najveći fajl (10 MB) i prostor po korisniku (500 MB). <b>Preuzmi</b> dešifruje fajl u pregledaču; trajnim brisanjem stavke brišu se i njeni fajlovi.</p>
+
+<h2 id="docs">Dokumentacija</h2>
+<p>Svaka stavka može da ima <b>dokumentaciju</b>: stranicu kao kratak dokument, na primer kako je uređaj podešen, šta proveriti posle ažuriranja ili koga pozvati. U prikazu stavke kliknite <b>Napiši dokumentaciju</b> (ili <b>Izmeni</b>). Traka sa alatima ima naslove, podebljano, kurziv, podvučeno, liste, citate, blokove koda za komande i konfiguraciju, tabele, linije, linkove i slike. Snimke ekrana možete da nalepite ili prevučete direktno u stranicu.</p>
+<p>Stranica i njene slike šifruju se u pregledaču kao priloženi fajlovi; server čuva samo bajtove koje ne može da pročita. Stavka prikazuje početak stranice i ko ju je poslednji promenio; <b>Otvori dokumentaciju</b> prikazuje celu. Članovi koji imaju samo <i>Povezivanje i popunjavanje</i> je ne vide (kao ni beleške). Čuva se samo obično formatiranje: skripte, stilovi i ugrađeni sadržaj uklanjaju se pri čuvanju i ponovo pri prikazu, pa stranica ne može da pokrene kod u trezoru drugog člana. Linkovi se otvaraju u novoj kartici.</p>
+
+<h2 id="health">Zdravlje lozinki</h2>
+<p><b>Zdravlje lozinki</b> u delu <i>Alati</i> prikazuje prijave sa <b>slabim</b> lozinkama, lozinke <b>ponovljene</b> na više sajtova i lozinke <b>koje nisu menjane godinu dana</b>, uz ocenu koliko je prijava u redu. Provera se izvršava u potpunosti u pregledaču.</p>
+<p>Ako ju je administrator uključio, <b>Poznata curenja podataka</b> proverava vaše lozinke na listi procurelih lozinki Have I Been Pwned. Šalje se samo prvih pet znakova SHA-1 heša svake lozinke; odgovor sadrži stotine heševa, a poklapanje se traži u pregledaču, pa ni PassZit server ni taj servis ne saznaju nijednu lozinku.</p>
+
+<h2 id="history">Istorija lozinki</h2>
+<p>Kada promenite lozinku prijave — u web trezoru, sa <i>Ažuriraj</i> u ekstenziji ili komandom <code>passzit rotate</code> — stara se čuva u <i>Istoriji lozinki</i> stavke, šifrovana kao i sve ostalo. Pravila trezora određuju koliko starih lozinki stavka čuva (podrazumevano deset). Svaki unos pokazuje do kada je lozinka važila i ko ju je promenio; stavka pokazuje kada je i ko poslednji put promenio lozinku.</p>
+<p>Dugmetom za vraćanje pored stare lozinke (potrebno je <i>Dodavanje i izmena</i>) ta lozinka ponovo postaje trenutna; trenutna lozinka ide u istoriju, pa se ništa ne gubi. U deljenim trezorima izmene i vraćanja se vide i pod <i>Ko je koristio ovu stavku</i>.</p>
+
+<h2 id="overview">Šta je u trezoru</h2>
+<p>Trezor prikazuje stavke kao listu preko cele širine. <b>Dvoklik</b> na stavku je otvara: sajt se otvara u novom tabu, RDP, SSH, WinSCP, WinBox, VNC ili Telnet stavka se otvara svojim programom preko PassZit ekstenzije i launchera (vidite <a href="/docs/connections">Udaljene veze</a>), a sve ostalo prikazuje detalje. Klik bira stavku i pokazuje njena dugmad: poveži ili otvori, kopiraj korisničko ime, kopiraj lozinku, <i>Izmeni</i> i <i>Detalji</i> (polja, fajlovi, istorija lozinki, slanje kopije, korpa) — oba se otvaraju u prozoru preko liste. Levo otvorite <i>Moj trezor</i> ili timski trezor. Iznad liste red pokazuje šta trezor sadrži — <i>Veb-sajtovi</i>, <i>Kredencijali</i> (prijave bez sajta), <i>RDP</i>, <i>SSH</i>, <i>WinBox</i>, <i>SSH ključevi</i>, <i>Bezbedne beleške</i>, <i>Kartice</i>, <i>Identiteti</i> i <i>Omiljeno</i>, svaka vrsta sa brojem; klik prikazuje samo tu vrstu, drugi klik opet sve. Svaka stavka ima ikonicu svoje vrste: globus za sajtove, karticu za kredencijale, ekran za RDP, terminal za SSH, ruter za WinBox. Kada je vrsta izabrana, <b>Nova stavka</b> počinje sa tom vrstom.</p>
+
+<h2 id="organise">Fascikle, omiljeno, pretraga</h2>
+<ul>
+  <li><b>Fascikle</b> pripadaju trezoru, i svi koji imaju pristup timskom trezoru vide njegove fascikle — na primer fascikla po klijentu, a u njoj fascikla po lokaciji. Fascikla ima vrstu sa svojom ikonicom — <i>Fascikla</i>, <i>Klijent</i>, <i>Lokacija</i>, <i>Ekspozitura</i>, <i>Odeljenje</i>, <i>Data centar</i>, <i>Mreža</i> ili <i>Projekat</i>; birate je kada pravite fasciklu i možete je kasnije promeniti. Dugme fascikle pored imena trezora pravi fasciklu; dugmad na fascikli prave fasciklu u njoj (ispod klijenta se predlaže lokacija), menjaju je ili je brišu. Klik na fasciklu je otvara ili zatvara; nove stavke idu u fasciklu koju ste poslednju kliknuli, a u uređivaču stavke je možete premestiti u drugu fasciklu. Brisanjem fascikle njen sadržaj prelazi nivo iznad.</li>
+  <li><b>Omiljeno:</b> zvezdica u prikazu stavke. <i>Omiljeno</i> iznad liste ih prikazuje.</li>
+  <li><b>Pretraga</b> pretražuje nazive, korisnička imena, sajtove, adrese i beleške otvorenog trezora — u vašem pregledaču, jer samo on može da ih pročita. Dugme u polju za pretragu pretražuje sve vaše trezore; svaki rezultat pokazuje svoj trezor i fasciklu.</li>
+</ul>
+
+<h2 id="trash">Korpa</h2>
+<p><i>Premesti u korpu</i> sklanja stavku; u <b>Korpi</b> je možete vratiti ili trajno obrisati. Stavke u korpi se automatski brišu posle broja dana iz pravila (podrazumevano 30).</p>
+
+<h2 id="devices">Više uređaja i kartica</h2>
+<p>Trezor svakih 30 sekundi proverava da li ima izmena i učitava ih. Ako je stavka izmenjena na drugom uređaju dok ste je uređivali, čuvanje se odbija uz poruku: učitajte ponovo i ponovite izmenu — ništa se ne prepisuje bez upozorenja.</p>
+
+<h2 id="generator">Generator lozinki</h2>
+<p><b>Lozinka</b> pravi nasumične znakove (dužina 8–64, sa ili bez velikih slova, cifara i simbola; znakovi koji liče jedan na drugi, kao l, 1, I, O i 0, izostavljaju se osim ako ih želite). <b>Fraza</b> spaja nasumične reči sa liste od 7 776 reči — pet reči daje oko 65 bita i mnogo se lakše kucaju. Prikazana jačina je stvarna nasumičnost rezultata.</p>

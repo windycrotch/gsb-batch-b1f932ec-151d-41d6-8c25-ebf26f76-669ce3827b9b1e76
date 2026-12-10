@@ -1,0 +1,33 @@
+<h1>Glavna lozinka, ključ za oporavak i prijava u dva koraka</h1>
+<p class="lead">Sve o vašem nalogu nalazi se u delu <b>Moj nalog</b>.</p>
+
+<h2 id="master">Izbor glavne lozinke</h2>
+<p>Glavna lozinka štiti sve ostalo, zato treba da bude duga i da se koristi samo ovde. <b>Fraza</b> od četiri do šest nasumičnih reči (na primer iz generatora) lako se pamti, a teško pogađa. Merač prikazuje procenu; pravila određuju najmanju dužinu (podrazumevano 12 znakova).</p>
+
+<h2 id="change">Promena glavne lozinke</h2>
+<p>Unesite trenutnu i novu glavnu lozinku. Pregledač ponovo omotava ključ naloga novom lozinkom; same stavke ostaju kakve jesu, pa je to brzo. Ostale vaše sesije se odjavljuju. Nova lozinka dobija izvođenje ključa iz pravila trezora; ako pravila traže slabija podešavanja nego što vaš nalog sada koristi, pregledač prvo upozorava i zadržava jača ako se ne složite.</p>
+
+<h2 id="recovery">Ključ za oporavak</h2>
+<p><i>Napravi ključ za oporavak</i> prikazuje ključ od 32 slova i cifre — samo jednom. Odštampajte ga ili zapišite i čuvajte van računara, na primer uz važne dokumente. Novi ključ zamenjuje stari; ključ možete i ukloniti.</p>
+<p>Ako zaboravite glavnu lozinku: na stranici za prijavu kliknite <i>Zaboravili ste glavnu lozinku?</i>, unesite e-mail adresu, ključ za oporavak, kod iz aplikacije za autentifikaciju i novu glavnu lozinku.</p>
+<div class="callout warn"><p>Ko ima vaš ključ za oporavak i vaš drugi faktor, može da preuzme vaš trezor. Ne čuvajte ključ za oporavak u samom trezoru ni pored telefona.</p></div>
+
+<h2 id="2fa">Prijava u dva koraka</h2>
+<p>Pri prvoj prijavi skenirate QR kod aplikacijom za autentifikaciju (Microsoft Authenticator, Google Authenticator, Authy, 2FAS, …) i dobijate deset <b>kodova za oporavak</b>. Svaki kod jednom zamenjuje aplikaciju. Kodom iz aplikacije možete napraviti nove kodove za oporavak; stari tada prestaju da važe.</p>
+<p>Izgubili ste telefon i kodove? Administrator može da resetuje vaš drugi faktor; ponovo ga podešavate pri sledećoj prijavi. Reset uklanja i vaše sigurnosne ključeve i otključavanje pomoću Windows Hello, pa ih posle ponovo dodajte. Vaš trezor time nije pogođen.</p>
+
+<h2 id="keys">Sigurnosni ključevi i passkey-evi</h2>
+<p>U delu <i>Sigurnosni ključevi i passkey-evi</i> možete dodati sigurnosni ključ (YubiKey, Titan …) ili passkey vašeg uređaja (Windows Hello, Touch ID, Android). Pri prijavi, posle glavne lozinke, <i>Koristi sigurnosni ključ ili passkey</i> zamenjuje kod aplikacije za autentifikaciju. Aplikacija i kodovi za oporavak ostaju kao rezerva, a ekstenzije pregledača i dalje koriste aplikaciju. Ključevi rade samo na HTTPS adresi na kojoj su dodati. Dodavanje ključa traži vašu glavnu lozinku, pa pregledač u kome ste ostali prijavljeni nije dovoljan da se ključ doda; kada je e-pošta podešena, dobijate poruku o svakom novom ključu.</p>
+
+<h2 id="unlock">Otključavanje pomoću Windows Hello</h2>
+<p>U delu <i>Otključavanje pomoću Windows Hello</i>, <i>Podesi na ovom uređaju</i> pravi passkey ovog uređaja (Windows Hello, Touch ID, zaključavanje ekrana Android telefona). Od tada zaključan trezor prikazuje <i>Otključaj pomoću Windows Hello</i> i odmah ga traži: otisak prsta, lice ili PIN uređaja otvaraju trezor umesto glavne lozinke, a sa njim se otvara i ekstenzija pregledača (jedno otključavanje).</p>
+<p>Kako radi: passkey preko WebAuthn PRF proširenja daje pregledaču tajnu; pregledač iz nje izvodi ključ i njime zapečati ključ vašeg naloga. Server čuva samo tu zapečaćenu kopiju, pa ne može da otvori vaš trezor. Svaki uređaj i profil pregledača se podešava posebno; radi u novim verzijama Chrome, Edge i Safari pregledača, na HTTPS adresi na kojoj je podešen (ili <code>localhost</code>). Za prijavu posle isteka sesije i dalje vam treba glavna lozinka, koja i dalje radi svuda. Uklonite uređaj sa liste da biste to zaustavili.</p>
+
+<h2 id="share-key">Vaš ključ za deljenje</h2>
+<p>Otisak vašeg javnog ključa, izračunat u vašem pregledaču. Osobe koje dele trezor sa vama vide isti otisak; jednom ga uporedite sa njima.</p>
+
+<h2 id="locking">Zaključavanje i klipbord</h2>
+<p>Podrazumevano trezor ostaje otvoren dok ga ne zaključate ili ne zatvorite pregledač. Unesite minute pod <i>Zaključaj trezor posle</i> da bi se zaključavao posle toliko neaktivnosti; ako je administrator odredio vreme, možete izabrati samo kraće. Vreme klipborda radi isto. Prazna polja koriste vrednosti iz pravila.</p>
+
+<h2 id="sessions">Sesije</h2>
+<p>Lista pokazuje gde ste prijavljeni, uključujući ekstenzije pregledača. <i>Odjavi sve ostale sesije</i> završava sve osim ove.</p>

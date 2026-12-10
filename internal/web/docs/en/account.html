@@ -1,0 +1,33 @@
+<h1>Master password, recovery key and two-factor sign-in</h1>
+<p class="lead">Everything about your own account is under <b>My account</b>.</p>
+
+<h2 id="master">Choosing a master password</h2>
+<p>The master password protects everything else, so it should be long and only used here. A <b>passphrase</b> of four to six random words (for example from the generator) is easy to remember and hard to guess. The meter shows an estimate; the policy sets a minimum length (12 characters by default).</p>
+
+<h2 id="change">Changing the master password</h2>
+<p>Enter the current and the new master password. Your browser wraps your account key again with the new password; the items themselves stay as they are, so this is quick. Your other sessions are signed out. The new password gets the key derivation of the vault policy; if the policy asks for weaker settings than your account uses now, your browser warns first and keeps the stronger ones unless you agree.</p>
+
+<h2 id="recovery">Recovery key</h2>
+<p><i>Make a recovery key</i> shows a key of 32 letters and digits — only once. Print it or write it down and keep it offline, for example with your important documents. Making a new key replaces the old one; you can also remove it.</p>
+<p>If you forget the master password: on the sign-in page click <i>Forgot the master password?</i>, enter your e-mail address, the recovery key, a code of your authenticator app and a new master password.</p>
+<div class="callout warn"><p>Anyone with your recovery key and your second factor can take over your vault. Do not store the recovery key in the vault itself or next to your phone.</p></div>
+
+<h2 id="2fa">Two-factor sign-in</h2>
+<p>At the first sign-in you scan a QR code with an authenticator app (Microsoft Authenticator, Google Authenticator, Authy, 2FAS, …) and get ten <b>recovery codes</b>. Each code replaces the app once. With a code of the app you can make new recovery codes; the old ones stop working.</p>
+<p>Lost the phone and the codes? An administrator can reset your second factor; you set it up again at the next sign-in. The reset also removes your security keys and Windows Hello unlock, so add them again afterwards. Your vault is not affected.</p>
+
+<h2 id="keys">Security keys and passkeys</h2>
+<p>Under <i>Security keys and passkeys</i> you can add a security key (YubiKey, Titan …) or a passkey of your device (Windows Hello, Touch ID, Android). At sign-in, after the master password, <i>Use a security key or passkey</i> replaces the code of the authenticator app. The app and the recovery codes stay as a fallback, and browser extensions still use the app. Keys work only on the HTTPS address they were added on. Adding a key asks for your master password, so a browser you left signed in is not enough to add one; when e-mail is set up, you get a message about every new key.</p>
+
+<h2 id="unlock">Unlock with Windows Hello</h2>
+<p>Under <i>Unlock with Windows Hello</i>, <i>Set up on this device</i> creates a passkey of this device (Windows Hello, Touch ID, the screen lock of an Android phone). From then on the locked vault shows <i>Unlock with Windows Hello</i> and asks for it at once: a fingerprint, the face or the PIN of the device opens the vault instead of the master password, and the browser extension opens with it (one unlock).</p>
+<p>How it works: the passkey gives the browser a secret through the WebAuthn PRF extension; the browser derives a key from it and seals your account key with it. The server stores only that sealed copy, so it cannot open your vault. Each device and browser profile needs its own setup; it works in recent Chrome, Edge and Safari, on the HTTPS address it was set up on (or <code>localhost</code>). You still need the master password to sign in after the session ends, and it keeps working everywhere. Remove a device from the list to stop it.</p>
+
+<h2 id="share-key">Your key for sharing</h2>
+<p>The fingerprint of your public key, computed in your browser. People who share a vault with you see the same fingerprint; compare it once with them.</p>
+
+<h2 id="locking">Locking and the clipboard</h2>
+<p>By default the vault stays open until you lock it or close the browser. Enter minutes under <i>Lock the vault after</i> to lock it after that much inactivity; if your administrator set a lock time, you can only choose a shorter one. The clipboard time works the same way. Empty fields use the policy's values.</p>
+
+<h2 id="sessions">Sessions</h2>
+<p>The list shows where you are signed in. <i>Sign out all other sessions</i> ends all except this one.</p>

@@ -1,0 +1,41 @@
+{{template "app" .}}
+{{define "scripts"}}<script type="module" src="/static/pz/launcher.js?v={{.Asset}}"></script>{{end}}
+{{define "content"}}
+<h1>{{.T "MaxZit Launcher"}}</h1>
+<p class="muted">{{.T "A browser cannot start programs on your computer. The MaxZit Launcher is a small Windows program that opens the remote connections of your logins — RDP, SSH, WinSCP, WinBox, VNC, Telnet — signed in with the password from your vault. WatchZit uses the same program, so one installation serves both. It installs for your Windows user, without administrator rights."}}</p>
+<section class="panel">
+  <ol class="steps">
+    <li>
+      <h3>{{.T "Install it on your computer"}}</h3>
+      {{if .Data.LauncherMSI}}<p><a class="btn primary" href="/downloads/maxzit-launcher-x64.msi" download>{{template "icon" "download"}}{{.T "Download the installer"}}</a>{{if .Data.Launcher}} <a class="small" href="/downloads/maxzit-launcher.exe" download>{{.T "or the program alone (.exe)"}}</a>{{end}}</p>
+      <p class="small muted">{{.T "The installer sets the launcher up for your Windows user, without administrator rights, and puts it in Apps with its icon, where it can be removed again. Windows may warn that the publisher is unknown; choose More info → Run anyway."}}</p>
+      {{else if .Data.Launcher}}<p><a class="btn primary" href="/downloads/maxzit-launcher.exe" download>{{template "icon" "download"}}{{.T "Download the MaxZit Launcher"}}</a></p>
+      <p class="small muted">{{.T "Run the downloaded file once: it installs itself for your Windows user. Windows may warn that the publisher is unknown; choose More info → Run anyway."}}</p>{{end}}
+      {{if not (or .Data.Launcher .Data.LauncherMSI)}}<p class="small muted">{{.T "The launcher is not on this server yet: download it from a WatchZit console or the WatchZit release, it is the same program."}}</p>{{end}}
+    </li>
+    <li>
+      <h3>{{.T "Pair it with the PassZit extension"}}</h3>
+      <p><button type="button" class="btn secondary" id="pz-pair">{{template "icon" "link"}}{{.T "Pair this browser"}}</button></p>
+      <p class="small muted" id="pz-pair-state" role="status"></p>
+      <p class="small muted">{{.T "The launcher asks whether the PassZit extension of this browser may open connections with your passwords: allow it. Do this once in each browser you use. In WatchZit you pair the launcher with the WatchZit server separately — pair it with the products you use, one is enough."}}</p>
+      <p><a href="/extensions">{{.T "The browser extension is not installed yet?"}}</a></p>
+    </li>
+    <li>
+      <h3>{{.T "Open connections"}}</h3>
+      <p class="small muted">{{.T "Logins with a remote connection get a terminal button in the extension. Click it and confirm: the launcher opens the program, signed in."}}</p>
+    </li>
+  </ol>
+</section>
+<section class="panel">
+  <h2>{{.T "Programs it starts"}}</h2>
+  <ul class="small">
+    <li><b>RDP</b> — {{.T "the Windows Remote Desktop client, signed in."}}</li>
+    <li><b>SSH</b> — {{.T "PuTTY when it is installed (signed in), otherwise the SSH client built into Windows."}}</li>
+    <li><b>WinSCP</b>, <b>VNC</b>, <b>Telnet</b> — {{.T "they ask for the password themselves: it is on the clipboard for them."}}</li>
+    <li><b>WinBox</b> — {{.T "winbox64.exe from Program Files, Downloads or the Desktop."}}</li>
+  </ul>
+  <p class="small muted">{{.T "The launcher finds the usual programs by itself. Programs in other places are set once on the computer, in the launcher's settings — for WatchZit and PassZit together."}}</p>
+  <p><a href="/docs/connections">{{.T "More in the user guide"}}</a></p>
+  <p class="small muted"><a href="https://github.com/Max-Zit/watchzit/blob/main/THIRD_PARTY_LICENSES.md" target="_blank" rel="noopener">{{.T "The licenses of the launcher and of the components in it are in THIRD_PARTY_LICENSES.md of the WatchZit project."}}</a></p>
+</section>
+{{end}}
