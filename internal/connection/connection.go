@@ -115,6 +115,13 @@ type Connection struct {
 	// Status gates whether this connection may start or complete logins.
 	Status ConnectionStatus
 
+	// Epoch identifies one incarnation of this connection's login service.
+	// It is assigned at creation and bumped on every disable, so a pending
+	// login recorded under an older epoch can never mint a code again —
+	// not even after the connection is re-enabled. Storage owns the value;
+	// callers only read it.
+	Epoch int64
+
 	// CreatedAt records when the connection was provisioned, for audit trails.
 	CreatedAt time.Time
 }

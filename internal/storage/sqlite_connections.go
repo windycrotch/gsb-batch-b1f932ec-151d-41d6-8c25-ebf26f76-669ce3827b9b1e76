@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -15,6 +17,18 @@ import (
 // list or the unseal logic.
 type rowScanner interface {
 	Scan(dest ...any) error
+}
+
+// newEpoch draws a fresh connection incarnation marker. Random (rather
+// than a counter) so that deleting a connection and later recreating one
+// under the same ID can never land on the epoch an old pending login
+// recorded.
+func newEpoch() (int64, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return 0, fmt.Errorf("storage: new epoch: %w", err)
+	}
+	return int64(binary.BigEndian.Uint64(raw[:]) & 0x7fffffffffffffff), nil
 }
 
 // CreateConnection records one IdP config, sealing the OIDC secret first.
@@ -42,15 +56,19 @@ func (s *SQLiteStore) CreateConnection(ctx context.Context, c connection.Connect
 			}
 		}
 	}
-	_, err := s.db.ExecContext(ctx,
+	epoch, err := newEpoch()
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO connections(id, tenant_id, type, status, saml_metadata,
 		 oidc_issuer, oidc_client_id, oidc_secret_sealed,
-		 attr_email, attr_name, attr_groups, created_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 attr_email, attr_name, attr_groups, created_at, epoch)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.TenantID, string(c.Type), string(c.Status), samlMetadata,
 		oidcIssuer, oidcClientID, sealed,
 		c.AttributeMap.EmailClaim, c.AttributeMap.NameClaim, c.AttributeMap.GroupsClaim,
-		c.CreatedAt.Unix())
+		c.CreatedAt.Unix(), epoch)
 	if err != nil {
 		return fmt.Errorf("storage: create connection %q: %w", c.ID, err)
 	}
@@ -68,7 +86,7 @@ func (s *SQLiteStore) connectionFromRow(row rowScanner) (connection.Connection, 
 	var created int64
 	err := row.Scan(&c.ID, &c.TenantID, &connType, &status, &samlMetadata,
 		&oidcIssuer, &oidcClientID, &sealed, &c.AttributeMap.EmailClaim,
-		&c.AttributeMap.NameClaim, &c.AttributeMap.GroupsClaim, &created)
+		&c.AttributeMap.NameClaim, &c.AttributeMap.GroupsClaim, &created, &c.Epoch)
 	if err != nil {
 		return connection.Connection{}, err
 	}
@@ -95,7 +113,7 @@ func (s *SQLiteStore) connectionFromRow(row rowScanner) (connection.Connection, 
 }
 
 const connectionColumns = `id, tenant_id, type, status, saml_metadata, oidc_issuer,
-	oidc_client_id, oidc_secret_sealed, attr_email, attr_name, attr_groups, created_at`
+	oidc_client_id, oidc_secret_sealed, attr_email, attr_name, attr_groups, created_at, epoch`
 
 // GetConnection fetches one IdP config by ID.
 func (s *SQLiteStore) GetConnection(ctx context.Context, id string) (connection.Connection, error) {
@@ -132,9 +150,19 @@ func (s *SQLiteStore) ListConnectionsByTenant(ctx context.Context, tenantID stri
 	return connections, nil
 }
 
-// DeleteConnection removes one IdP config.
+// DeleteConnection removes one IdP config together with its pending
+// logins, in one transaction: a login that outlived its connection could
+// otherwise still mint a code through the old callback URL.
 func (s *SQLiteStore) DeleteConnection(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM connections WHERE id = ?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: delete connection %q: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_requests WHERE connection_id = ?`, id); err != nil {
+		return fmt.Errorf("storage: delete connection %q: %w", id, err)
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM connections WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("storage: delete connection %q: %w", id, err)
 	}
@@ -144,6 +172,9 @@ func (s *SQLiteStore) DeleteConnection(ctx context.Context, id string) error {
 	}
 	if affected == 0 {
 		return flow.ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: delete connection %q: %w", id, err)
 	}
 	return nil
 }
@@ -151,6 +182,10 @@ func (s *SQLiteStore) DeleteConnection(ctx context.Context, id string) error {
 // UpdateConnectionStatus flips one connection's lifecycle state. Only active
 // and disabled are legal targets: untested is the creation state and must
 // never be re-entered, so a tested connection cannot silently regress.
+// Flipping to disabled additionally bumps the connection's epoch and purges
+// its pending logins in the same transaction, so anything started before
+// the disable is retired for good — re-activation starts a clean slate,
+// never a revival of old logins.
 func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, status connection.ConnectionStatus) error {
 	switch status {
 	case connection.ConnectionStatusActive, connection.ConnectionStatusDisabled:
@@ -158,7 +193,19 @@ func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, sta
 		return fmt.Errorf("storage: update connection %q status: status must be %q or %q",
 			id, connection.ConnectionStatusActive, connection.ConnectionStatusDisabled)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE connections SET status = ? WHERE id = ?`, string(status), id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: update connection %q status: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var result sql.Result
+	if status == connection.ConnectionStatusDisabled {
+		result, err = tx.ExecContext(ctx,
+			`UPDATE connections SET status = ?, epoch = epoch + 1 WHERE id = ?`, string(status), id)
+	} else {
+		result, err = tx.ExecContext(ctx,
+			`UPDATE connections SET status = ? WHERE id = ?`, string(status), id)
+	}
 	if err != nil {
 		return fmt.Errorf("storage: update connection %q status: %w", id, err)
 	}
@@ -168,6 +215,14 @@ func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, sta
 	}
 	if affected == 0 {
 		return flow.ErrNotFound
+	}
+	if status == connection.ConnectionStatusDisabled {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_requests WHERE connection_id = ?`, id); err != nil {
+			return fmt.Errorf("storage: update connection %q status: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: update connection %q status: %w", id, err)
 	}
 	return nil
 }

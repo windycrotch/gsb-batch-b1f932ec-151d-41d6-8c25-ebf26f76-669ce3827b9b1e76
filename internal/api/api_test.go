@@ -49,8 +49,9 @@ func TestSAMLCallbackEndToEnd(t *testing.T) {
 	ctx := context.Background()
 
 	req, err := flow.NewAuthRequest(flow.NewAuthRequestParams{TenantID: "acme",
-		ConnectionID: "conn-saml", Protocol: connection.ConnectionTypeSAML,
-		State: "relay-e2e", AppState: "app-99", SAMLRequestID: "req-e2e",
+		ConnectionID: "conn-saml", ConnectionEpoch: connectionEpochOf(t, store, "conn-saml"),
+		Protocol: connection.ConnectionTypeSAML,
+		State:    "relay-e2e", AppState: "app-99", SAMLRequestID: "req-e2e",
 		RedirectURI: apiApp, Now: time.Now()})
 	if err != nil {
 		t.Fatalf("NewAuthRequest: %v", err)

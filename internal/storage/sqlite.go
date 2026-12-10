@@ -10,7 +10,9 @@ import (
 )
 
 // schemaV1 creates every table Keyway needs. A single versioned exec keeps
-// v1 honest: there is exactly one schema, applied idempotently at open.
+// v1 honest: there is exactly one base schema, applied idempotently at
+// open. It deliberately leaves user_version at 0 so the migrator can tell
+// a fresh database from a migrated one; later schemas own the version.
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS tenants(
   id TEXT PRIMARY KEY,
@@ -55,7 +57,19 @@ CREATE TABLE IF NOT EXISTS auth_codes(
   expires_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
-PRAGMA user_version = 1;
+`
+
+// schemaV2 binds pending logins to the incarnation of their connection:
+// connections gain an epoch (random at creation, bumped on every disable)
+// and auth_requests record the epoch they started under. A code may only
+// be issued while the connection still sits on that exact epoch, so a
+// disabled, deleted, or re-enabled connection's unfinished logins can
+// never mint one. Existing v1 rows migrate to epoch 0 on both sides, so
+// logins already in flight at upgrade time keep their original rules.
+const schemaV2 = `
+ALTER TABLE connections ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE auth_requests ADD COLUMN connection_epoch INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 2;
 `
 
 // SQLiteStore persists Keyway records in a single SQLite file.
@@ -79,7 +93,13 @@ func NewSQLiteStore(path string, box *secret.Box) (*SQLiteStore, error) {
 	if box == nil {
 		return nil, fmt.Errorf("storage: open sqlite: secret box is required")
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout%3d5000&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	// WAL plus synchronous=NORMAL: commits still land in the WAL file on
+	// every write, so a process restart sees every committed record (the
+	// recovery contract here); only an OS-level crash could lose the last
+	// commit, which FULL would survive. That trade buys back the per-commit
+	// fsync that otherwise serializes concurrent logins into milliseconds
+	// of disk latency each.
+	dsn := "file:" + path + "?_pragma=busy_timeout%3d5000&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("storage: open sqlite: %w", err)
@@ -92,6 +112,17 @@ func NewSQLiteStore(path string, box *secret.Box) (*SQLiteStore, error) {
 	if _, err := db.Exec(schemaV1); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: open sqlite: apply schema: %w", err)
+	}
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("storage: open sqlite: read schema version: %w", err)
+	}
+	if version < 2 {
+		if _, err := db.Exec(schemaV2); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("storage: open sqlite: migrate to v2: %w", err)
+		}
 	}
 	return &SQLiteStore{db: db, box: box}, nil
 }

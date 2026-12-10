@@ -9,10 +9,11 @@ import (
 )
 
 // FinishOIDC completes one OIDC callback: code plus state in, single-use
-// code out. The pending login's protocol is checked before any adapter is
-// touched, so a state value can never smuggle a record into this flow.
+// code out. The pending login is claimed atomically before any adapter is
+// touched, so a retried callback can never mint a second code and a state
+// value can never smuggle a record into this flow.
 func (s *Service) FinishOIDC(ctx context.Context, connectionID, code, state string) (FinishResult, error) {
-	req, err := s.lookupRequest(ctx, connectionID, state, connection.ConnectionTypeOIDC)
+	req, err := s.claimRequest(ctx, connectionID, state, connection.ConnectionTypeOIDC)
 	if err != nil {
 		return FinishResult{}, err
 	}

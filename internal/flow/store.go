@@ -13,6 +13,12 @@ import (
 // cannot be used as an oracle for which codes ever existed.
 var ErrNotFound = errors.New("flow: record not found")
 
+// ErrConnectionInactive signals that a login's connection is no longer the
+// active incarnation it started under: disabled, deleted, or re-enabled
+// since (each of those moves the connection to a new epoch). Logins that
+// hit it fail closed and stay failed on retry.
+var ErrConnectionInactive = errors.New("flow: connection no longer active")
+
 // Storage persists tenants, their IdP connections, and flow records.
 //
 // WHY this interface lives in the consuming package instead of beside its
@@ -55,13 +61,19 @@ type Storage interface {
 	ListConnectionsByTenant(ctx context.Context, tenantID string) ([]connection.Connection, error)
 
 	// DeleteConnection removes one IdP config so a decommissioned IdP can
-	// no longer complete logins through its old callback URL.
+	// no longer complete logins through its old callback URL. The removal
+	// and the purge of that connection's pending logins are one atomic
+	// unit, so no unfinished login can outlive its connection and mint a
+	// code afterwards.
 	DeleteConnection(ctx context.Context, id string) error
 
 	// UpdateConnectionStatus flips one connection's lifecycle state (e.g.
 	// untested to active after a dry-run passes). Only active and disabled
 	// are legal targets: there is no path back to untested, so a tested
-	// connection can never silently regress to pre-test state.
+	// connection can never silently regress to pre-test state. Flipping to
+	// disabled additionally bumps the connection's epoch and purges its
+	// pending logins in the same atomic unit, so a login started before
+	// the disable can never mint a code — not even after re-activation.
 	UpdateConnectionStatus(ctx context.Context, id string, status connection.ConnectionStatus) error
 
 	// SaveAuthRequest records one pending login started by /authorize.
@@ -73,10 +85,12 @@ type Storage interface {
 	// by the flow layer, which owns the clock for login-time decisions.
 	GetAuthRequest(ctx context.Context, id string) (AuthRequest, error)
 
-	// GetAuthRequestByState fetches one pending login by its opaque state
-	// value. Callbacks carry only this value, so it is the sole key binding
-	// a returning response to the login that produced it.
-	GetAuthRequestByState(ctx context.Context, state string) (AuthRequest, error)
+	// ClaimAuthRequest atomically wins one pending login for finishing: a
+	// single delete-and-return matching state, protocol, connection, and
+	// the expiry window. Exactly one concurrent callback can claim a
+	// login; every retry or duplicate reports ErrNotFound, so one login
+	// can never mint two codes.
+	ClaimAuthRequest(ctx context.Context, state string, protocol connection.ConnectionType, connectionID string, nowUnix int64) (AuthRequest, error)
 
 	// DeleteAuthRequest discards one pending login after it completes,
 	// fails, or is superseded, so stale logins cannot accumulate.
@@ -84,6 +98,13 @@ type Storage interface {
 
 	// IssueCode stores one single-use code carrying its verified Identity.
 	IssueCode(ctx context.Context, c AuthCode) error
+
+	// IssueCodeForActiveConnection stores one single-use code only if the
+	// connection it was minted under is still active and still on the
+	// epoch the login started with — one statement, so the check and the
+	// insert cannot be split by a concurrent disable or delete. A
+	// connection that moved on reports ErrConnectionInactive.
+	IssueCodeForActiveConnection(ctx context.Context, c AuthCode, connectionID string, connectionEpoch int64) error
 
 	// ConsumeCode atomically redeems one code: a single DELETE with a
 	// RETURNING clause enforces exactly-once redemption and the expiry

@@ -168,17 +168,19 @@ Empty list == deny all.
 
 ### 3d. Anti-guessing, anti-replay, anti-smuggling
 
-Picture two lines at the bouncer: the French line (OIDC) and Spanish line (SAML). You can't get a French ticket and sneak into the Spanish line:
+Picture two lines at the bouncer: the French line (OIDC) and Spanish line (SAML). You can't get a French ticket and sneak into the Spanish line — and once your ticket is punched, it's gone:
 
 ```go
-// internal/flow/finish.go:29-47
-req := GetAuthRequestByState(state)
-if req.Protocol != protocol { Delete(req); REJECT }       // line-hopper? out.
-if req.ConnectionID != connectionID { Delete(req); REJECT } // wrong company? out.
-if now >= req.ExpiresAt { Delete(req); REJECT }              // late? out.
+// internal/flow/finish.go:29-40
+req := ClaimAuthRequest(state, protocol, connectionID, now)
+// ONE atomic DELETE ... RETURNING gated on state + protocol + connection + expiry.
+// Exactly one callback ever holds the ticket. Duplicates, retries, line-hoppers,
+// and late arrivals all get the same "not found".
 ```
 
-Codes give nothing away (`internal/flow/store.go:11-14`, `storage/sqlite_codes.go:30-44`):
+Every pending login also records the connection's **epoch** — a random incarnation marker that bumps on every disable and re-randomizes on recreate. The code is inserted only if the connection is still active on that exact epoch, in the same SQL statement (`storage/sqlite_codes.go`). Disable, delete, or disable-then-reenable mid-login → the old login can never mint a code. Re-enabling starts a clean slate, never a revival.
+
+Codes give nothing away (`internal/flow/store.go:11-14`, `storage/sqlite_codes.go`):
 
 ```text
 Wrong code? Expired code? Already-used code? → same answer: "not found".
@@ -214,7 +216,8 @@ Step 2 ── Callback  (internal/api/callback.go + flow/finish_oidc.go + finish
   OIDC: IdP → GET /callback/oidc/conn-1?code=xyz&state=<state>
   SAML: IdP → POST /callback/saml/conn-1 {SAMLResponse, RelayState}
   Keyway:
-    1. lookupRequest(state) — protocol + connection + expiry (see 3d).
+    1. claimRequest(state) — ONE atomic DELETE...RETURNING gated on protocol +
+       connection + expiry (see 3d). One winner; every duplicate sees "not found".
     2. Re-fetch connection — still active? Flipped mid-login → reject.
     3. VERIFY (the only place untrusted bytes become trusted):
        OIDC: ExchangeCode(code) → raw ID token → VerifyToken(raw, expectedNonce)
@@ -227,7 +230,9 @@ Step 2 ── Callback  (internal/api/callback.go + flow/finish_oidc.go + finish
              time window NotBefore/NotOnOrAfter ± skew (saml/login.go:126-139),
              then attributes by map. Panics converted to rejections.
     4. finishIdentity: mint AuthCode{32 random bytes → hex, tenant, Identity, redirect, expires=now+60s}
-       IssueCode (INSERT) + DeleteAuthRequest (one login → one code, never two)
+       INSERT ... WHERE EXISTS(connection active AND epoch == login's epoch)
+       (guard + insert in one statement — a disable/delete/re-enable mid-flight
+        can never slip a code through; one login → one code, never two)
   Browser: 302 → app/callback?code=<one-time>&state=app-123 (verbatim round-trip for app CSRF)
 
 Step 3 ── POST /token  (internal/api/token.go + flow/finish.go:66-78)
@@ -303,18 +308,19 @@ Prod safety net (both must agree): compose fails fast without token + Caddy answ
 
 ## 6. Storage: one file, four tables, zero servers
 
-`internal/storage/sqlite.go:15-59` (pure-Go `modernc.org/sqlite`, WAL, single conn, FK on):
+`internal/storage/sqlite.go` (pure-Go `modernc.org/sqlite`, WAL + `synchronous=NORMAL`, single conn, FK on). WAL keeps every commit durable across a *process* restart without the per-commit fsync that would otherwise serialize concurrent logins into disk latency; schema migrations are versioned via `PRAGMA user_version` (v2 adds the epoch columns):
 
 ```sql
 tenants(id PK, name, redirect_uris JSON '[]', created_at)
 connections(id PK, tenant_id FK→tenants, type, status, saml_metadata, oidc_issuer,
-            oidc_client_id, oidc_secret_sealed BLOB, attr_email, attr_name, attr_groups, created_at)
-auth_requests(id PK, tenant_id, connection_id, protocol, state INDEXED, app_state,
-              nonce, saml_request_id, redirect_uri, expires_at, created_at)
+            oidc_client_id, oidc_secret_sealed BLOB, attr_email, attr_name, attr_groups,
+            created_at, epoch)
+auth_requests(id PK, tenant_id, connection_id, connection_epoch, protocol, state INDEXED,
+              app_state, nonce, saml_request_id, redirect_uri, expires_at, created_at)
 auth_codes(code PK, tenant_id, identity_json, redirect_uri, expires_at, created_at)
 ```
 
-Story for a 5-year-old: one toy box with four drawers. `tenants` = which families may play. `connections` = which ID-checker each family trusts (secrets in a locked pouch). `auth_requests` = "Ada went to the ID-checker, expect her back in 10 minutes with ticket #9f". `auth_codes` = "Ada proved who she is, here's a 60-second sticker". A janitor (`DeleteExpired`) throws away old tickets so the box never overflows.
+Story for a 5-year-old: one toy box with four drawers. `tenants` = which families may play. `connections` = which ID-checker each family trusts (secrets in a locked pouch; `epoch` = which *shift* the checker is on — every time the checker is sent home, the shift number changes and old tickets stop working). `auth_requests` = "Ada went to the ID-checker, expect her back in 10 minutes with ticket #9f". `auth_codes` = "Ada proved who she is, here's a 60-second sticker". A janitor (`DeleteExpired`, run every minute by the server) throws away old tickets so the box never overflows.
 
 ---
 

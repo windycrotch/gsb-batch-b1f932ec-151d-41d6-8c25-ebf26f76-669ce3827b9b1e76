@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"keyway/internal/connection"
 	"keyway/internal/flow"
 )
 
@@ -23,6 +24,39 @@ func (s *SQLiteStore) IssueCode(ctx context.Context, c flow.AuthCode) error {
 		c.ExpiresAt.Unix(), c.CreatedAt.Unix())
 	if err != nil {
 		return fmt.Errorf("storage: issue code: %w", err)
+	}
+	return nil
+}
+
+// IssueCodeForActiveConnection stores one single-use code only while the
+// connection the login started under is still active on the same epoch.
+// The guard and the insert are one statement, so a concurrent disable,
+// delete, or re-enable cannot slip between check and write: SQLite
+// serializes writers, and whichever transaction commits first decides the
+// outcome for the other. A moved-on connection reports
+// ErrConnectionInactive and no code is stored.
+func (s *SQLiteStore) IssueCodeForActiveConnection(ctx context.Context, c flow.AuthCode, connectionID string, connectionEpoch int64) error {
+	identityJSON, err := json.Marshal(c.Identity)
+	if err != nil {
+		return fmt.Errorf("storage: issue code: %w", err)
+	}
+	result, err := s.db.ExecContext(ctx,
+		`INSERT INTO auth_codes(code, tenant_id, identity_json, redirect_uri, expires_at, created_at)
+		 SELECT ?, ?, ?, ?, ?, ?
+		 WHERE EXISTS(SELECT 1 FROM connections
+		              WHERE id = ? AND status = ? AND epoch = ?)`,
+		c.Code, c.TenantID, string(identityJSON), c.RedirectURI,
+		c.ExpiresAt.Unix(), c.CreatedAt.Unix(),
+		connectionID, string(connection.ConnectionStatusActive), connectionEpoch)
+	if err != nil {
+		return fmt.Errorf("storage: issue code: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("storage: issue code: %w", err)
+	}
+	if affected == 0 {
+		return flow.ErrConnectionInactive
 	}
 	return nil
 }

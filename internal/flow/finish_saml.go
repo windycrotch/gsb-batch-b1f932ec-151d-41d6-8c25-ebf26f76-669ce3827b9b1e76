@@ -9,11 +9,11 @@ import (
 )
 
 // FinishSAML completes one SAML callback: posted response plus relay state
-// in, single-use code out. The pending login's protocol is checked before
-// any adapter is touched, so a relay value can never smuggle a record into
-// this flow.
+// in, single-use code out. The pending login is claimed atomically before
+// any adapter is touched, so a retried callback can never mint a second
+// code and a relay value can never smuggle a record into this flow.
 func (s *Service) FinishSAML(ctx context.Context, connectionID, responseB64, relayState string) (FinishResult, error) {
-	req, err := s.lookupRequest(ctx, connectionID, relayState, connection.ConnectionTypeSAML)
+	req, err := s.claimRequest(ctx, connectionID, relayState, connection.ConnectionTypeSAML)
 	if err != nil {
 		return FinishResult{}, err
 	}

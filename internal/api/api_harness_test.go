@@ -37,6 +37,22 @@ const (
 
 func apiStack(t *testing.T) (*Server, flow.Storage, *flow.Service, *rsa.PrivateKey, *x509.Certificate) {
 	t.Helper()
+	idpKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate IdP key: %v", err)
+	}
+	idpCert := apiCert(t, idpKey, "api-idp")
+	server, store, svc := apiOpen(t, filepath.Join(t.TempDir(), "api.db"))
+	apiSeed(t, store, idpCert)
+	return server, store, svc, idpKey, idpCert
+}
+
+// apiOpen builds the running stack (store, flow service, HTTP server) over
+// one explicit database file without seeding anything, so a test can close
+// it and open a fresh stack on the same file to simulate a restart. The
+// concrete store type is returned so tests can close it mid-test.
+func apiOpen(t *testing.T, dbPath string) (*Server, *storage.SQLiteStore, *flow.Service) {
+	t.Helper()
 	key := make([]byte, secret.KeyLength)
 	if _, err := rand.Read(key); err != nil {
 		t.Fatalf("generate key: %v", err)
@@ -45,7 +61,7 @@ func apiStack(t *testing.T) (*Server, flow.Storage, *flow.Service, *rsa.PrivateK
 	if err != nil {
 		t.Fatalf("NewBox: %v", err)
 	}
-	store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "api.db"), box)
+	store, err := storage.NewSQLiteStore(dbPath, box)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -56,33 +72,6 @@ func apiStack(t *testing.T) (*Server, flow.Storage, *flow.Service, *rsa.PrivateK
 		t.Fatalf("generate SP key: %v", err)
 	}
 	spCert := apiCert(t, spKey, "api-sp")
-	idpKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("generate IdP key: %v", err)
-	}
-	idpCert := apiCert(t, idpKey, "api-idp")
-
-	ctx := context.Background()
-	err = store.CreateTenant(ctx, tenant.Tenant{ID: "acme", Name: "Acme",
-		AllowedRedirectURIs: []string{apiApp}, CreatedAt: time.Now()})
-	if err != nil {
-		t.Fatalf("CreateTenant: %v", err)
-	}
-	metadata := `<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="` + apiIDP + `">` +
-		`<IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">` +
-		`<KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">` +
-		`<X509Data><X509Certificate>` + base64.StdEncoding.EncodeToString(idpCert.Raw) + `</X509Certificate></X509Data>` +
-		`</KeyInfo></KeyDescriptor>` +
-		`<SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="` + apiSSO + `"/>` +
-		`</IDPSSODescriptor></EntityDescriptor>`
-	err = store.CreateConnection(ctx, connection.Connection{ID: "conn-saml", TenantID: "acme",
-		Type:         connection.ConnectionTypeSAML,
-		SAML:         &connection.SAMLConnectionConfig{MetadataXML: metadata},
-		AttributeMap: connection.AttributeMap{EmailClaim: "email"},
-		Status:       connection.ConnectionStatusActive, CreatedAt: time.Now()})
-	if err != nil {
-		t.Fatalf("CreateConnection: %v", err)
-	}
 	svc, err := flow.NewService(store, flow.Config{
 		BaseURL: "https://keyway.test", SPEntityID: apiEntity, SPKey: spKey, SPCert: spCert,
 	})
@@ -93,7 +82,38 @@ func apiStack(t *testing.T) (*Server, flow.Storage, *flow.Service, *rsa.PrivateK
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	return server, store, svc, idpKey, idpCert
+	return server, store, svc
+}
+
+// apiSeed inserts the standard tenant and active SAML connection whose IdP
+// metadata carries the given certificate.
+func apiSeed(t *testing.T, store flow.Storage, idpCert *x509.Certificate) {
+	t.Helper()
+	ctx := context.Background()
+	err := store.CreateTenant(ctx, tenant.Tenant{ID: "acme", Name: "Acme",
+		AllowedRedirectURIs: []string{apiApp}, CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	err = store.CreateConnection(ctx, connection.Connection{ID: "conn-saml", TenantID: "acme",
+		Type:         connection.ConnectionTypeSAML,
+		SAML:         &connection.SAMLConnectionConfig{MetadataXML: apiMetadata(idpCert)},
+		AttributeMap: connection.AttributeMap{EmailClaim: "email"},
+		Status:       connection.ConnectionStatusActive, CreatedAt: time.Now()})
+	if err != nil {
+		t.Fatalf("CreateConnection: %v", err)
+	}
+}
+
+// apiMetadata renders the test IdP's metadata document for one certificate.
+func apiMetadata(idpCert *x509.Certificate) string {
+	return `<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="` + apiIDP + `">` +
+		`<IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">` +
+		`<KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">` +
+		`<X509Data><X509Certificate>` + base64.StdEncoding.EncodeToString(idpCert.Raw) + `</X509Certificate></X509Data>` +
+		`</KeyInfo></KeyDescriptor>` +
+		`<SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="` + apiSSO + `"/>` +
+		`</IDPSSODescriptor></EntityDescriptor>`
 }
 
 func apiCert(t *testing.T, key *rsa.PrivateKey, name string) *x509.Certificate {
@@ -111,6 +131,18 @@ func apiCert(t *testing.T, key *rsa.PrivateKey, name string) *x509.Certificate {
 		t.Fatalf("parse cert: %v", err)
 	}
 	return cert
+}
+
+// connectionEpochOf reads the epoch a seeded connection was assigned, so
+// tests that fabricate a pending login directly can bind it to the
+// connection's current incarnation exactly like StartLogin does.
+func connectionEpochOf(t *testing.T, store flow.Storage, id string) int64 {
+	t.Helper()
+	conn, err := store.GetConnection(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetConnection: %v", err)
+	}
+	return conn.Epoch
 }
 
 func apiGet(t *testing.T, handler http.Handler, target string) *httptest.ResponseRecorder {

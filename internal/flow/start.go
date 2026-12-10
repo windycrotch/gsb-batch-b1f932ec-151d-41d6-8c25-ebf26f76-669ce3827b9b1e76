@@ -69,7 +69,7 @@ func (s *Service) startOIDC(ctx context.Context, t tenant.Tenant, conn connectio
 		return "", err
 	}
 	req, err := NewAuthRequest(NewAuthRequestParams{TenantID: t.ID,
-		ConnectionID: conn.ID, Protocol: connection.ConnectionTypeOIDC,
+		ConnectionID: conn.ID, ConnectionEpoch: conn.Epoch, Protocol: connection.ConnectionTypeOIDC,
 		State: state, AppState: appState, Nonce: nonce,
 		RedirectURI: redirectURI, Now: s.now()})
 	if err != nil {
@@ -95,7 +95,7 @@ func (s *Service) startSAML(ctx context.Context, t tenant.Tenant, conn connectio
 		return "", fmt.Errorf("flow: start login: %w", err)
 	}
 	req, err := NewAuthRequest(NewAuthRequestParams{TenantID: t.ID,
-		ConnectionID: conn.ID, Protocol: connection.ConnectionTypeSAML,
+		ConnectionID: conn.ID, ConnectionEpoch: conn.Epoch, Protocol: connection.ConnectionTypeSAML,
 		State: relay, AppState: appState, SAMLRequestID: challenge.RequestID,
 		RedirectURI: redirectURI, Now: s.now()})
 	if err != nil {

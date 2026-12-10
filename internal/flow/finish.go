@@ -21,42 +21,37 @@ type FinishResult struct {
 	AppState string
 }
 
-// lookupRequest fetches the pending login for a callback and enforces the
-// two checks every finish path shares: the record must belong to the
-// connection in the callback URL, and its protocol must match the endpoint
-// it arrived on. The protocol check runs before any adapter is touched, so
-// a state value can never smuggle a record into the wrong flow's checks.
-func (s *Service) lookupRequest(ctx context.Context, connectionID, state string, protocol connection.ConnectionType) (AuthRequest, error) {
-	req, err := s.store.GetAuthRequestByState(ctx, state)
+// claimRequest wins the pending login for one callback. The claim is a
+// single atomic delete-and-return gated on the connection in the callback
+// URL, the protocol of the endpoint it arrived on, and the expiry window:
+// exactly one of any number of concurrent or repeated callbacks walks away
+// with the record, and every other one gets the same ErrNotFound a
+// never-started login would produce. The protocol check runs before any
+// adapter is touched, so a state value can never smuggle a record into the
+// wrong flow's checks.
+func (s *Service) claimRequest(ctx context.Context, connectionID, state string, protocol connection.ConnectionType) (AuthRequest, error) {
+	req, err := s.store.ClaimAuthRequest(ctx, state, protocol, connectionID, s.now().Unix())
 	if err != nil {
 		return AuthRequest{}, fmt.Errorf("flow: finish login: %w", err)
-	}
-	if req.Protocol != protocol {
-		_ = s.store.DeleteAuthRequest(ctx, req.ID)
-		return AuthRequest{}, fmt.Errorf("flow: finish login: pending login is %q, not %q", req.Protocol, protocol)
-	}
-	if req.ConnectionID != connectionID {
-		_ = s.store.DeleteAuthRequest(ctx, req.ID)
-		return AuthRequest{}, fmt.Errorf("flow: finish login: pending login belongs to another connection")
-	}
-	if !s.now().Before(req.ExpiresAt) {
-		_ = s.store.DeleteAuthRequest(ctx, req.ID)
-		return AuthRequest{}, fmt.Errorf("flow: finish login: pending login expired")
 	}
 	return req, nil
 }
 
-// finishIdentity issues the code for one verified identity and retires the
-// pending login, so the same login can never mint a second code.
+// finishIdentity issues the code for one verified identity. The insert is
+// gated on the connection still being active on the epoch the login
+// started with, checked in the same statement as the insert, so a
+// connection disabled, deleted, or re-enabled while the IdP exchange was
+// in flight cannot have a code minted through its old logins. The pending
+// login is already retired by the claim, so the same login can never mint
+// a second code.
 func (s *Service) finishIdentity(ctx context.Context, req AuthRequest, identity normalize.Identity) (FinishResult, error) {
 	code, err := NewAuthCode(req.TenantID, identity, req.RedirectURI, s.now())
 	if err != nil {
 		return FinishResult{}, err
 	}
-	if err := s.store.IssueCode(ctx, code); err != nil {
+	if err := s.store.IssueCodeForActiveConnection(ctx, code, req.ConnectionID, req.ConnectionEpoch); err != nil {
 		return FinishResult{}, fmt.Errorf("flow: finish login: %w", err)
 	}
-	_ = s.store.DeleteAuthRequest(ctx, req.ID)
 	return FinishResult{Code: code.Code, RedirectURI: req.RedirectURI, AppState: req.AppState}, nil
 }
 

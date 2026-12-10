@@ -7,10 +7,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"time"
 
 	"keyway/internal/api"
 	"keyway/internal/flow"
 )
+
+// sweepInterval is how often the running server reclaims expired pending
+// logins and codes. A minute keeps the table small without measurable
+// write pressure.
+const sweepInterval = time.Minute
 
 // StartParams configures one server run. SPEntityID defaults to BaseURL
 // when blank; SPKeyPath/SPCertPath both blank means an ephemeral identity
@@ -65,6 +71,23 @@ func Start(params StartParams) error {
 	go func() {
 		<-ctx.Done()
 		_ = httpServer.Close()
+	}()
+	// Sweep expired pending logins and codes so abandoned attempts cannot
+	// pile up. Consumption already rejects expired records fail-closed;
+	// this reclaims the rows. Runs until shutdown.
+	go func() {
+		ticker := time.NewTicker(sweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := store.DeleteExpired(context.Background(), time.Now().Unix()); err != nil {
+					slog.Default().Warn("sweep expired records", "err", err)
+				}
+			}
+		}
 	}()
 	fmt.Printf("keyway listening on %s\n", params.Addr)
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
