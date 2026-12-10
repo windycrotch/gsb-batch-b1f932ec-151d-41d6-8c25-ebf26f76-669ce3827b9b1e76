@@ -25,7 +25,13 @@ type Options struct {
 	Initializer Initializer
 
 	// 服务发现注册中心
+	//
+	// 生产环境必填，*cluster.Registry 实现 NodeRouter 接口。
+	// 测试或自定义路由场景可以改用 Router 注入替身。
 	Registry *cluster.Registry
+
+	// Router 节点路由实现，为空时使用 Registry。
+	Router NodeRouter
 
 	// 集群事件消息总线
 	EventBus *event.Bus
@@ -44,6 +50,13 @@ type Options struct {
 	// 网络连接保持活跃时间，默认1分钟
 	// 如果超过这个时间还没有任何的读写操作，就认为此连接已断开
 	KeepaliveInterval time.Duration
+
+	// SessionCleanupDelay 会话断开后延迟回收状态路由的时间，默认5分钟。
+	//
+	// 延迟清理是世代安全的：宽限期内同账号重连会接管路由，
+	// 旧会话的清理任务到期时若发现已有更新的会话世代，不会清除新路由。
+	// 测试中可以通过 WithSessionCleanupDelay 缩短该时间。
+	SessionCleanupDelay time.Duration
 
 	// 每次请求的接口执行超时时间，默认5秒
 	RequstTimeout time.Duration
@@ -64,6 +77,7 @@ type Options struct {
 func newOptions() *Options {
 	return &Options{
 		KeepaliveInterval:     1 * time.Minute,
+		SessionCleanupDelay:   defaultSessionCleanupDelay,
 		RequstTimeout:         5 * time.Second,
 		RequestInterceptor:    defaultRequestInterceptor,
 		ConnectInterceptor:    defaultConnectInterceptor,
@@ -73,7 +87,7 @@ func newOptions() *Options {
 
 // Validate 有效性检查
 func (opt *Options) Validate() error {
-	if opt.Registry == nil {
+	if opt.Registry == nil && opt.Router == nil {
 		return errors.New("registry is nil")
 	} else if opt.Transporter == nil {
 		return errors.New("transporter is nil")
@@ -95,6 +109,24 @@ type Option func(opt *Options)
 func WithRegistry(registry *cluster.Registry) Option {
 	return func(opt *Options) {
 		opt.Registry = registry
+	}
+}
+
+// WithRouter 注入节点路由实现（测试或自定义路由场景）。
+// 未设置时使用 WithRegistry 提供的注册中心。
+func WithRouter(router NodeRouter) Option {
+	return func(opt *Options) {
+		opt.Router = router
+	}
+}
+
+// WithSessionCleanupDelay 设置会话断开后延迟回收状态路由的时间。
+// 必须为正数，否则沿用默认值（5分钟）。
+func WithSessionCleanupDelay(delay time.Duration) Option {
+	return func(opt *Options) {
+		if delay > 0 {
+			opt.SessionCleanupDelay = delay
+		}
 	}
 }
 

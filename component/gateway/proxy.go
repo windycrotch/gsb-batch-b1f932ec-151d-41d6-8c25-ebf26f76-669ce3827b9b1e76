@@ -56,7 +56,13 @@ type Proxy struct {
 	sessionCount *atomic.Int32
 	stateTable   *stateTable
 	cleanJobs    *gokit.MapOf[string, *time.Timer]
-	done         chan struct{}
+	lifecycle    *sessionLifecycle
+
+	// stopped 标记网关是否已进入关停流程，用于阻止断开回调再安排延迟清理
+	stopped  atomic.Bool
+	stopOnce sync.Once
+
+	done chan struct{}
 }
 
 // NewProxy 构造函数
@@ -68,6 +74,7 @@ func NewProxy(nodeID ulid.ULID, opt ...Option) (*Proxy, error) {
 		sessionCount: &atomic.Int32{},
 		stateTable:   newStateTable(),
 		cleanJobs:    gokit.NewMapOf[string, *time.Timer](),
+		lifecycle:    newSessionLifecycle(),
 		done:         make(chan struct{}),
 	}
 
@@ -125,12 +132,30 @@ func (p *Proxy) Start(ctx context.Context) error {
 
 // Stop 停止服务
 func (p *Proxy) Stop(ctx context.Context) {
-	close(p.done)
-	p.sessions.Close()
+	p.stopOnce.Do(func() {
+		// 先标记关停并关闭 done，使接收循环、僵尸会话清理等后台任务退出，
+		// 同时让会话断开回调不再安排新的延迟清理任务
+		p.stopped.Store(true)
+		close(p.done)
 
-	if err := p.opts.Transporter.Shutdown(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
-		logger.Error("shutdown gateway transporter", "error", err)
-	}
+		// 取消所有待执行的延迟路由清理，避免关停后定时器回调残留
+		p.lifecycle.closeAll()
+		p.cleanJobs.Range(func(id string, timer *time.Timer) bool {
+			timer.Stop()
+			p.cleanJobs.Delete(id)
+			return true
+		})
+
+		// 回收全部状态路由，保证进程内不残留指向任何会话/节点的路由
+		p.stateTable.CleanAll()
+
+		// 关闭并摘除全部客户端会话（SessionHub.Close 自身幂等）
+		p.sessions.Close()
+
+		if err := p.opts.Transporter.Shutdown(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Error("shutdown gateway transporter", "error", err)
+		}
+	})
 }
 
 // NewGRPCService 网关管理服务
@@ -153,18 +178,21 @@ func (p *Proxy) SessionHub() *SessionHub {
 }
 
 func (p *Proxy) init(ctx context.Context) {
-	p.opts.EventBus.Subscribe(ctx, func(ev event.UserConnected, _ time.Time) {
-		if ev.GatewayID != p.nodeID {
-			// 禁止同一个用户同时连接多个网关
-			if sess, ok := p.sessions.Load(ev.UserID); ok {
-				logger.Warn("close duplicate session, user connect to other gateway", "session", sess)
-				_ = sess.Close()
-			}
-
-			// 如果用户已经连接到其它网关，则清除状态路由表中该用户的记录
-			// 防止用户在多个网关之间反复连接后导致的状态混乱
-			p.stateTable.CleanSession(ev.UserID)
+	p.opts.EventBus.Subscribe(ctx, func(ev event.UserConnected, eventAt time.Time) {
+		if ev.GatewayID == p.nodeID {
+			// 本网关自己发布的连接事件，重复注册已在 onConnect 内串行处理
+			return
 		}
+
+		// 优先使用事件携带的纳秒级连接时间戳做新旧判别
+		if ev.ConnectAt > 0 {
+			eventAt = time.Unix(0, ev.ConnectAt)
+		}
+
+		// 账号已在其它网关完成初始化：立即关闭本网关上的同账号旧会话、
+		// 从会话索引摘除（广播不再投递）并回收本网关的状态路由。
+		// eventAt 用于丢弃延迟/重放的过期事件，避免旧事件误关新会话。
+		p.kickAccount(ev.UserID, eventAt)
 	})
 
 	// 处理主动下行消息
@@ -218,9 +246,22 @@ func (p *Proxy) init(ctx context.Context) {
 		wg.Wait()
 	})
 
-	p.opts.Registry.SubscribeDelete(ctx, func(entry cluster.NodeEntry) {
-		p.stateTable.CleanNode(entry.ID)
-	})
+	if p.opts.Registry != nil {
+		// 节点条目被删除（租约过期/主动注销）时，回收指向该节点的路由
+		p.opts.Registry.SubscribeDelete(ctx, func(entry cluster.NodeEntry) {
+			p.stateTable.CleanNode(entry.ID)
+		})
+
+		// 节点状态变更：显式下线（down）时立即回收指向它的路由，
+		// 使 auto 分配的后续请求重新选择健康节点；
+		// lazy 表示不再接受新请求但已建路由仍可完成在途请求，
+		// 因此保留既有路由；节点恢复 ok 后 resolver 会重新纳入分配。
+		p.opts.Registry.SubscribeUpdate(ctx, func(entry cluster.NodeEntry) {
+			if entry.State == cluster.NodeDown {
+				p.stateTable.CleanNode(entry.ID)
+			}
+		})
+	}
 
 	go p.removeZombie()
 }
@@ -334,7 +375,7 @@ func (p *Proxy) handleRequest(ctx context.Context, sess Session, req *nh.Request
 		return
 	}
 
-	desc, ok := p.opts.Registry.GetGRPCDesc(req.GetServiceCode())
+	desc, ok := p.router().GetGRPCDesc(req.GetServiceCode())
 	if !ok {
 		err = status.Errorf(codes.Unimplemented, "unknown service %d", req.GetServiceCode())
 		return
@@ -438,6 +479,10 @@ func (p *Proxy) handleRequestStream(ctx context.Context, sess Session, reqC <-ch
 }
 
 func (p *Proxy) onConnect(ctx context.Context, sess Session) error {
+	if p.stopped.Load() {
+		return errors.New("proxy is stopping")
+	}
+
 	userID, md, err := p.opts.Initializer(ctx, sess)
 	if err != nil {
 		return fmt.Errorf("deny by initializer, %w", err)
@@ -454,36 +499,35 @@ func (p *Proxy) onConnect(ctx context.Context, sess Session) error {
 		return err
 	}
 
-	// 断开同一个用户的其它连接
-	if prev, ok := p.sessions.Load(sess.ID()); ok {
-		logger.Warn("close duplicate session", "session", prev)
-
-		_ = prev.Close()
-	}
-
-	// 放弃之前断线创造的清理任务
-	if timer, ok := p.cleanJobs.Load(sess.ID()); ok {
-		if !timer.Stop() {
-			<-timer.C
-		}
-		p.cleanJobs.Delete(sess.ID())
-	}
-
+	// 先广播账号上线事件，通知集群内其它网关闭掉该账号的旧会话。
+	// 发布失败时本次连接直接失败，且尚未写入会话索引，不会留下脏会话。
+	connectAt := time.Now().UnixNano()
 	if err := p.opts.EventBus.Publish(ctx, event.UserConnected{
 		UserID:     sess.ID(),
 		GatewayID:  p.nodeID,
 		RemoteAddr: sess.RemoteAddr(),
 		Metadata:   md,
+		ConnectAt:  connectAt,
 	}); err != nil {
 		return fmt.Errorf("publish event, %w", err)
 	}
 
-	p.sessions.Store(sess)
+	// 串行登记为该账号在本网关的唯一有效会话：
+	// 并发重连（含 200ms 内的重连风暴）在此排队，每个新会话都会
+	// 顶替并关闭前一个会话，同时取消旧世代的延迟清理任务。
+	prev, _ := p.registerSession(sess)
+	if prev != nil && prev != sess {
+		logger.Warn("close duplicate session", "session", prev, "new", sess)
+		_ = prev.Close()
+	}
+
 	return nil
 }
 
 func (p *Proxy) onDisconnect(ctx context.Context, sess Session) {
 	p.opts.DisconnectInterceptor(ctx, sess)
+
+	// CAS 删除：只有索引中仍是本会话时才删除，避免误删已顶替它的新会话
 	p.sessions.Delete(sess)
 
 	// 即使出错也不中断断开流程
@@ -493,74 +537,85 @@ func (p *Proxy) onDisconnect(ctx context.Context, sess Session) {
 		RemoteAddr: sess.RemoteAddr(),
 	})
 
-	// 延迟5分钟之后，确认session不存在了，则清除相关数据
-	p.cleanJobs.Store(sess.ID(), time.AfterFunc(5*time.Minute, func() {
-		if _, ok := p.sessions.Load(sess.ID()); !ok {
-			p.stateTable.CleanSession(sess.ID())
-		}
-		p.cleanJobs.Delete(sess.ID())
-	}))
+	// 仅当前世代会话的断开会安排世代校验的延迟清理；
+	// 被顶替/被跨网关接管的旧会话断开时不会触碰新会话的路由。
+	p.releaseSession(sess)
 }
 
 func (p *Proxy) getUpstream(sess Session, req *nh.Request, desc cluster.GRPCServiceDesc) (conn *grpc.ClientConn, err error) {
-	var nodeID ulid.ULID
+	router := p.router()
+	serviceCode := req.GetServiceCode()
+	userID := sess.ID()
+
+	// 获取节点连接的统一封装：节点下线/摘除时返回 Aborted
+	getConn := func(nodeID ulid.ULID) (*grpc.ClientConn, error) {
+		c, gerr := router.GetGRPCConn(nodeID)
+		if gerr != nil {
+			return nil, status.Errorf(codes.Aborted, "get grpc conn, %v", gerr)
+		}
+		return c, nil
+	}
+
 	// 无状态服务，根据负载均衡策略选择一个节点发送
 	if !desc.Stateful {
-		nodeID, err = p.opts.Registry.AllocGRPCNode(req.GetServiceCode(), sess)
-		if err != nil {
-			err = status.Errorf(codes.Aborted, "pick grpc node, %v", err)
+		nodeID, allocErr := router.AllocGRPCNode(serviceCode, sess)
+		if allocErr != nil {
+			err = status.Errorf(codes.Aborted, "pick grpc node, %v", allocErr)
 			return
 		}
 
-		goto FINISH
+		return getConn(nodeID)
 	}
 
-	if desc.Allocation == cluster.ClientAllocate {
-		// 每次客户端指定了节点，记录下来，后续使用
-		if v := req.GetNodeId(); v != "" {
-			nodeID, err = ulid.Parse(v)
-			if err != nil {
-				err = status.Errorf(codes.InvalidArgument, "invalid request.NodeId, %s", v)
-				return
-			}
-
-			defer func() {
-				if err == nil {
-					p.stateTable.Store(sess.ID(), req.GetServiceCode(), nodeID)
-				}
-			}()
-			goto FINISH
+	// client 分配：每次客户端显式指定了节点，就以指定节点为准并记录路由，
+	// 后续即使不再指定 node_id，也继续路由到该节点，直到客户端指定其它节点
+	if desc.Allocation == cluster.ClientAllocate && req.GetNodeId() != "" {
+		nodeID, parseErr := ulid.Parse(req.GetNodeId())
+		if parseErr != nil {
+			err = status.Errorf(codes.InvalidArgument, "invalid request.NodeId, %s", req.GetNodeId())
+			return
 		}
+
+		conn, err = getConn(nodeID)
+		if err == nil {
+			p.stateTable.Store(userID, serviceCode, nodeID)
+		}
+		return
 	}
 
-	// 从状态路由表查询节点ID
-	if v, ok := p.stateTable.Find(sess.ID(), req.GetServiceCode()); ok {
-		nodeID = v
-		goto FINISH
-	}
+	// 从状态路由表查询既有节点，保证同一会话的后续请求稳定命中同一节点
+	if nodeID, ok := p.stateTable.Find(userID, serviceCode); ok {
+		conn, err = getConn(nodeID)
+		if err == nil {
+			return
+		}
 
-	// 非自动分配策略，没有找到节点就中断请求
-	if desc.Allocation != cluster.AutoAllocate && nodeID.Time() == 0 {
+		// 路由指向的节点已下线或被摘除。
+		// auto 分配策略下丢弃陈旧路由并重新分配健康节点，避免请求
+		// 被送到已下线节点（“无可用节点/路由到已下线节点”）；
+		// server/client 策略保持显式路由语义，由服务端 ReplaceServiceRoute
+		// 或客户端重新指定 node_id 完成迁移。
+		if desc.Allocation != cluster.AutoAllocate {
+			return
+		}
+		p.stateTable.Remove(userID, serviceCode)
+	} else if desc.Allocation != cluster.AutoAllocate {
+		// 非自动分配策略且没有找到节点，中断请求
 		err = status.Error(codes.Aborted, "no node allocated")
 		return
 	}
 
-	// 自动分配策略，根据负载均衡策略选择一个节点发送
-	nodeID, err = p.opts.Registry.AllocGRPCNode(req.GetServiceCode(), sess)
-	if err != nil {
-		err = status.Errorf(codes.Aborted, "pick grpc node, %v", err)
+	// 自动分配（或 auto 陈旧路由自愈）：根据负载均衡策略在
+	// 状态为 ok 的可用节点中选择一个，并建立路由关系
+	nodeID, allocErr := router.AllocGRPCNode(serviceCode, sess)
+	if allocErr != nil {
+		err = status.Errorf(codes.Aborted, "pick grpc node, %v", allocErr)
 		return
 	}
-	defer func() {
-		if err == nil {
-			p.stateTable.Store(sess.ID(), req.GetServiceCode(), nodeID)
-		}
-	}()
 
-FINISH:
-	conn, err = p.opts.Registry.GetGRPCConn(nodeID)
-	if err != nil {
-		err = status.Errorf(codes.Aborted, "get grpc conn, %v", err)
+	conn, err = getConn(nodeID)
+	if err == nil {
+		p.stateTable.Store(userID, serviceCode, nodeID)
 	}
 	return
 }

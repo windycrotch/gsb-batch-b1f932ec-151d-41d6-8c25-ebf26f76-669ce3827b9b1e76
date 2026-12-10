@@ -68,6 +68,11 @@ type UserConnected struct {
 	UserID     string      `json:"userID"`
 	RemoteAddr string      `json:"remoteAddr"`
 	Metadata   metadata.MD `json:"metadata,omitempty"`
+
+	// ConnectAt 连接初始化完成时的 UnixNano 时间戳，
+	// 用于网关判别延迟/重放的旧连接事件，避免过期事件关闭更新的会话。
+	// 零值表示发布方未提供，接收方回退到事件负载时间。
+	ConnectAt int64 `json:"connectAt,omitempty"`
 }
 
 // UserDisconnected 用户断开连接事件
