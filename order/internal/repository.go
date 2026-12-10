@@ -2,9 +2,13 @@ package internal
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log"
+	"time"
 
 	"github.com/rasadov/EcommerceAPI/order/models"
+	"github.com/rasadov/EcommerceAPI/pkg/reliability"
 	"gorm.io/gorm"
 )
 
@@ -35,6 +39,12 @@ func NewPostgresRepository(db *gorm.DB) (Repository, error) {
 		return nil, err
 	}
 
+	// Durable transactional outbox table (purchase events are written in the
+	// same transaction as the order; see PutOrder).
+	if err = reliability.Migrate(db); err != nil {
+		return nil, err
+	}
+
 	return &postgresRepository{db}, nil
 }
 
@@ -58,6 +68,7 @@ func (repository *postgresRepository) PutOrder(ctx context.Context, order *model
 		return err
 	}
 
+	now := time.Now().UTC()
 	for _, product := range order.Products {
 		orderedProduct := models.ProductsInfo{
 			OrderID:   order.ID,
@@ -66,6 +77,39 @@ func (repository *postgresRepository) PutOrder(ctx context.Context, order *model
 		}
 		err = tx.Create(&orderedProduct).Error
 		if err != nil {
+			tx.Rollback()
+			return err
+		}
+
+		// Transactional outbox: the purchase event is committed atomically
+		// with the order. A background relay (pkg/reliability.OutboxDispatcher)
+		// publishes it to Kafka with retries; the order request never touches
+		// the event channel and an event can never be lost after a committed
+		// order. The payload keeps the historical wire format consumed by
+		// the recommender.
+		eventPayload, marshalErr := json.Marshal(models.Event{
+			Type: "purchase",
+			EventData: models.EventData{
+				AccountId: int(order.AccountID),
+				ProductId: product.ID,
+			},
+		})
+		if marshalErr != nil {
+			tx.Rollback()
+			return marshalErr
+		}
+		outboxEvent := reliability.OutboxRecord{
+			AggregateType: "order",
+			AggregateID:   fmt.Sprintf("%d", order.ID),
+			Topic:         "interaction_events",
+			Key:           fmt.Sprintf("%d:%s", order.ID, product.ID),
+			Payload:       eventPayload,
+			Status:        reliability.OutboxPending,
+			AvailableAt:   now,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		if err = tx.Create(&outboxEvent).Error; err != nil {
 			tx.Rollback()
 			return err
 		}
@@ -93,8 +137,18 @@ func (repository *postgresRepository) GetOrdersForAccount(ctx context.Context, a
 	return orders, nil
 }
 
+// UpdateOrderPaymentStatus performs the guarded one-way state transition.
+// An order may leave the pending/unset state exactly once; once payment_status
+// is a terminal value (PAID/Success/paid/FAILED/Failed/...), later callbacks
+// (including conflicting ones) match zero rows and leave the state untouched.
+// A missing order also yields no error, preserving the historical behaviour.
 func (repository *postgresRepository) UpdateOrderPaymentStatus(ctx context.Context, orderId uint64, status string) error {
-	return repository.db.WithContext(ctx).Model(&models.Order{}).
-		Where("id = ?", orderId).
-		Update("payment_status", status).Error
+	res := repository.db.WithContext(ctx).Model(&models.Order{}).
+		Where("id = ? AND (payment_status = '' OR payment_status IN ?)",
+			orderId, []string{reliability.StatusPending, "pending"}).
+		Update("payment_status", status)
+	if res.Error != nil {
+		return res.Error
+	}
+	return nil
 }

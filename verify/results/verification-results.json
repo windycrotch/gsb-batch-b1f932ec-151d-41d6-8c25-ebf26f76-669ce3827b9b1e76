@@ -1,0 +1,516 @@
+{
+  "generated_at": "2026-12-11T02:53:01+08:00",
+  "go_version": "go1.27.4",
+  "platform": "windows/amd64",
+  "ok": true,
+  "scenarios": [
+    {
+      "id": "01-concurrent-callbacks",
+      "title": "50 identical payment callbacks",
+      "pass": true,
+      "elapsed": "128ms",
+      "summary": "50 concurrent identical POST /webhook/payment calls produced 50 HTTP 200 responses, 1 transaction row(s) for PAY-CONC-0001, 1 distinct transaction id(s) in responses; order #1 is PAID with 1 CAS win(s). 49 losers were arbitrated by the durable inbox and returned the winner's transaction. 10 sequential replays plus a conflicting payment.failed callback changed neither the ledger nor the order.",
+      "checks": [
+        {
+          "name": "all 50 HTTP callbacks returned 200",
+          "pass": true,
+          "detail": "200 responses=50, failures=0"
+        },
+        {
+          "name": "exactly one transaction row for payment_id",
+          "pass": true,
+          "detail": "rows with payment_id=PAY-CONC-0001: 1 (total tx rows=1)"
+        },
+        {
+          "name": "all responses reference the same transaction",
+          "pass": true,
+          "detail": "distinct transaction ids in responses: 1"
+        },
+        {
+          "name": "inbox ledger reached DONE",
+          "pass": true,
+          "detail": "inbox status=DONE result_ref=PAY-CONC-0001"
+        },
+        {
+          "name": "order transitioned PENDING -\u003e PAID exactly once",
+          "pass": true,
+          "detail": "order status=PAID, relay CAS wins=1, relay calls=1"
+        },
+        {
+          "name": "duplicate callbacks counted by metrics",
+          "pass": true,
+          "detail": "metrics duplicates=49 (processed=1)"
+        },
+        {
+          "name": "10 replays + conflicting Failed callback keep one tx and PAID",
+          "pass": true,
+          "detail": "tx=1, order=PAID, relay wins=1, conflict HTTP status=200"
+        },
+        {
+          "name": "graceful shutdown drained workers within 5s",
+          "pass": true,
+          "detail": "drained=true elapsed=0s timedOut=false active=0"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "concurrent_callbacks",
+          "value": 50,
+          "unit": "requests"
+        },
+        {
+          "name": "http_200",
+          "value": 50,
+          "unit": "responses"
+        },
+        {
+          "name": "transaction_rows",
+          "value": 1,
+          "unit": "rows"
+        },
+        {
+          "name": "distinct_response_tx",
+          "value": 1,
+          "unit": "ids"
+        },
+        {
+          "name": "relay_cas_wins",
+          "value": 1,
+          "unit": "transitions"
+        },
+        {
+          "name": "duplicate_counted",
+          "value": 60,
+          "unit": "callbacks"
+        },
+        {
+          "name": "shutdown_elapsed_ms",
+          "value": 0,
+          "unit": "ms"
+        }
+      ],
+      "lines": [
+        "wall scenario duration: 125ms"
+      ]
+    },
+    {
+      "id": "02-concurrent-product-events",
+      "title": "50 identical product events",
+      "pass": true,
+      "elapsed": "54ms",
+      "summary": "50 identical product_created events collapsed to 1 durable task and 1 provider registration (channel id dodo-P-CONC-PROD, price 12995 cents); 50 additional concurrent idempotent replay applies left the channel and local table at exactly one row each with a single provider create call.",
+      "checks": [
+        {
+          "name": "exactly one durable compensation task",
+          "pass": true,
+          "detail": "task rows=1 status=DONE attempts=0"
+        },
+        {
+          "name": "ingress dedup: only one enqueue created a row",
+          "pass": true,
+          "detail": "Enqueue returned created=true 1 times"
+        },
+        {
+          "name": "payment channel has exactly one product",
+          "pass": true,
+          "detail": "channel product present=true id=dodo-P-CONC-PROD price=12995; active channel products=1"
+        },
+        {
+          "name": "local product table has exactly one row",
+          "pass": true,
+          "detail": "local rows for P-CONC-PROD=1"
+        },
+        {
+          "name": "provider create invoked exactly once",
+          "pass": true,
+          "detail": "create calls=1"
+        },
+        {
+          "name": "50 concurrent replay applies all succeed",
+          "pass": true,
+          "detail": "replay errors=0"
+        },
+        {
+          "name": "concurrent replays create no duplicate channel product",
+          "pass": true,
+          "detail": "active channel products=1, create calls=1"
+        },
+        {
+          "name": "concurrent replays leave one local row",
+          "pass": true,
+          "detail": "local rows=1; handler invocations added=50"
+        },
+        {
+          "name": "graceful shutdown within 5s",
+          "pass": true,
+          "detail": "drained=true elapsed=0s"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "concurrent_events",
+          "value": 50,
+          "unit": "events"
+        },
+        {
+          "name": "task_rows",
+          "value": 1,
+          "unit": "rows"
+        },
+        {
+          "name": "channel_products",
+          "value": 1,
+          "unit": "products"
+        },
+        {
+          "name": "local_rows",
+          "value": 1,
+          "unit": "rows"
+        },
+        {
+          "name": "provider_create_calls",
+          "value": 1,
+          "unit": "calls"
+        },
+        {
+          "name": "concurrent_replay_applies",
+          "value": 50,
+          "unit": "applies"
+        },
+        {
+          "name": "shutdown_elapsed_ms",
+          "value": 0,
+          "unit": "ms"
+        }
+      ],
+      "lines": [
+        "wall scenario duration: 48ms"
+      ]
+    },
+    {
+      "id": "03-compensation-replay",
+      "title": "failed product events + replay convergence",
+      "pass": true,
+      "elapsed": "215ms",
+      "summary": "A flaky channel failed the first two create attempts and the durable retry loop converged; a delete against a down channel was persisted as FAILED after 3 attempts instead of being dropped; after the channel was repaired an explicit replay converged channel archive + local deletion, and repeated replays (including DONE tasks) never created duplicate products. Update events converge price state idempotently.",
+      "checks": [
+        {
+          "name": "transient failures retried; task DONE with attempts\u003e=2",
+          "pass": true,
+          "detail": "attempts=2 last_error=\"\""
+        },
+        {
+          "name": "channel + local consistent after auto-retry",
+          "pass": true,
+          "detail": "reconcile=\u0026{InSync:true LocalCount:1 ChannelActive:1 MissingInChannel:[] MissingInLocal:[] PriceMismatch:[]}"
+        },
+        {
+          "name": "delete failure is persisted as FAILED (not dropped)",
+          "pass": true,
+          "detail": "waited_failed=true status=FAILED attempts=3 err=\"channel archive product P-FLAKY: fake payment channel is unavailable\""
+        },
+        {
+          "name": "failed delete left channel and local at last-known-good state",
+          "pass": true,
+          "detail": "channel_active=true local_rows=1 archive_calls_while_down=0"
+        },
+        {
+          "name": "after replay: product archived in channel and removed locally",
+          "pass": true,
+          "detail": "channel_active_present=false local_rows=0 reconcile=\u0026{InSync:true LocalCount:0 ChannelActive:0 MissingInChannel:[] MissingInLocal:[] PriceMismatch:[]} replay_reset=1"
+        },
+        {
+          "name": "repeated replay produces no duplicate product",
+          "pass": true,
+          "detail": "channel entries for P-FLAKY=1 (archived=true), archive calls=2"
+        },
+        {
+          "name": "update converges price=2500 cents in channel and local; replay stable",
+          "pass": true,
+          "detail": "channel before/after=2500/2500 local before/after=2500/2500 rows=1"
+        },
+        {
+          "name": "final reconciliation in sync",
+          "pass": true,
+          "detail": "reconcile=\u0026{InSync:true LocalCount:1 ChannelActive:1 MissingInChannel:[] MissingInLocal:[] PriceMismatch:[]} task_counts=map[DONE:4] metrics={Received:4 Processed:6 Duplicates:0 Failed:5 Retried:4 Replayed:3 Recovered:0 Published:0 DrainWaited:0}"
+        },
+        {
+          "name": "shutdown within 5s",
+          "pass": true,
+          "detail": "drained=true elapsed=0s"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "flaky_create_attempts",
+          "value": 2,
+          "unit": "attempts"
+        },
+        {
+          "name": "tasks_done",
+          "value": 4,
+          "unit": "tasks"
+        },
+        {
+          "name": "tasks_failed_then_replayed",
+          "value": 1,
+          "unit": "tasks"
+        },
+        {
+          "name": "replay_resets",
+          "value": 3,
+          "unit": "tasks"
+        },
+        {
+          "name": "retries",
+          "value": 4,
+          "unit": "attempts"
+        },
+        {
+          "name": "reconcile_in_sync",
+          "value": 1,
+          "unit": "bool"
+        },
+        {
+          "name": "shutdown_elapsed_ms",
+          "value": 0,
+          "unit": "ms"
+        }
+      ],
+      "lines": [
+        "flaky create: 2 attempts, final price=8999, create calls=1",
+        "flaky create attempts=2; delete attempts=3; replay counters={Received:4 Processed:6 Duplicates:0 Failed:5 Retried:4 Replayed:3 Recovered:0 Published:0 DrainWaited:0}",
+        "final task status counts: map[DONE:4]",
+        "final reconciliation: \u0026{InSync:true LocalCount:1 ChannelActive:1 MissingInChannel:[] MissingInLocal:[] PriceMismatch:[]}",
+        "wall scenario duration: 195ms"
+      ]
+    },
+    {
+      "id": "04-order-latency",
+      "title": "order P95 under channel congestion",
+      "pass": true,
+      "elapsed": "6.014s",
+      "summary": "With the event channel stalled, 300 order requests completed with P95=1.02ms (SLA 200ms); up to 276 events sat durably in the outbox. After unstalling, all 350 purchase events were delivered exactly (outbox DONE=350). A direct blocking send to the same kind of congested channel measured P95=221.267ms, confirming why the outbox moves the channel off the request path.",
+      "checks": [
+        {
+          "name": "order API P95 \u003c 200ms under channel congestion",
+          "pass": true,
+          "detail": "P95=1.02ms (P50=505µs P99=30.538ms mean=1.171ms, n=300)"
+        },
+        {
+          "name": "congestion backlog persisted in outbox (API not blocked)",
+          "pass": true,
+          "detail": "peak pending+processing outbox rows=276"
+        },
+        {
+          "name": "all purchase events delivered after congestion clears (no loss)",
+          "pass": true,
+          "detail": "bus interaction deliveries=350 expected=350; outbox DONE=350 counts=map[DONE:350]"
+        },
+        {
+          "name": "blocking-send anti-pattern exceeds 200ms P95 (contrast)",
+          "pass": true,
+          "detail": "legacy blocking-send P95=221.267ms"
+        },
+        {
+          "name": "shutdown within 5s",
+          "pass": true,
+          "detail": "drained=true elapsed=0s"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "new_api_p50_ms",
+          "value": 0.505,
+          "unit": "ms"
+        },
+        {
+          "name": "new_api_p95_ms",
+          "value": 1.019,
+          "unit": "ms"
+        },
+        {
+          "name": "new_api_p99_ms",
+          "value": 30.537,
+          "unit": "ms"
+        },
+        {
+          "name": "new_api_mean_ms",
+          "value": 1.17,
+          "unit": "ms"
+        },
+        {
+          "name": "orders_measured",
+          "value": 300,
+          "unit": "orders"
+        },
+        {
+          "name": "peak_outbox_backlog",
+          "value": 276,
+          "unit": "events"
+        },
+        {
+          "name": "events_delivered_after_recovery",
+          "value": 350,
+          "unit": "events"
+        },
+        {
+          "name": "legacy_blocking_p95_ms",
+          "value": 221.266,
+          "unit": "ms"
+        },
+        {
+          "name": "shutdown_elapsed_ms",
+          "value": 0,
+          "unit": "ms"
+        }
+      ],
+      "lines": [
+        "new order API latency under stall: count=300 p50=505µs p95=1.02ms p99=30.538ms mean=1.171ms max-sample-reservoir",
+        "peak durable outbox backlog while channel stalled: 276",
+        "blocking-send baseline latency: p50=220.407ms p95=221.267ms p99=221.557ms",
+        "wall scenario duration: 5.792s"
+      ]
+    },
+    {
+      "id": "05-shutdown-restart",
+      "title": "graceful shutdown + restart recovery",
+      "pass": true,
+      "elapsed": "1.617s",
+      "summary": "At shutdown 40 product tasks and 20 order outbox rows were all durable; shutdown returned in 252ms with in-flight handlers drained and unfinished rows left PENDING. Restarting on the same files recovered every task/event: 40 products converged identically in channel and local store, and order events were split 4 accepted before exit + 16 redelivered after restart = 20 total with no loss. A hard-crash leftover (RUNNING/PROCESSING with expired lease) was reclaimed at startup and applied exactly once.",
+      "checks": [
+        {
+          "name": "workers claimed in-flight work before shutdown",
+          "pass": true,
+          "detail": "tasks=map[PENDING:24 RUNNING:16] outbox=map[PROCESSING:20]"
+        },
+        {
+          "name": "shutdown returns within the 5s budget",
+          "pass": true,
+          "detail": "measured=252ms report_elapsed=251.5648ms drained=true timed_out=false"
+        },
+        {
+          "name": "all received product events are durable at shutdown",
+          "pass": true,
+          "detail": "task rows=40 expected=40"
+        },
+        {
+          "name": "all order outbox events are durable at shutdown",
+          "pass": true,
+          "detail": "outbox rows=20 expected=20"
+        },
+        {
+          "name": "unfinished work remains persisted (PENDING/RUNNING/PROCESSING)",
+          "pass": true,
+          "detail": "tasks pending/running=36/0; outbox pending/processing=16/0"
+        },
+        {
+          "name": "in-flight handlers drained cleanly (no timeout)",
+          "pass": true,
+          "detail": "drained=true timedOut=false active=0"
+        },
+        {
+          "name": "restart recovers all 40 product tasks to DONE",
+          "pass": true,
+          "detail": "task counts=map[DONE:40]"
+        },
+        {
+          "name": "restart delivers all 20 order outbox events to DONE",
+          "pass": true,
+          "detail": "outbox counts=map[DONE:20]"
+        },
+        {
+          "name": "channel and local product state converge after restart",
+          "pass": true,
+          "detail": "reconcile=\u0026{InSync:true LocalCount:40 ChannelActive:40 MissingInChannel:[] MissingInLocal:[] PriceMismatch:[]} local P-SD rows=40 channel P-SD products=40"
+        },
+        {
+          "name": "no order event lost across restart (v1 accepted + v2 recovered = 20)",
+          "pass": true,
+          "detail": "bus deliveries v1=4 v2=16 (v2 topic count=16)"
+        },
+        {
+          "name": "bulk replay after restart creates no duplicates",
+          "pass": true,
+          "detail": "local=40 channel=40"
+        },
+        {
+          "name": "v2 shutdown within 5s",
+          "pass": true,
+          "detail": "drained=true elapsed=0s"
+        },
+        {
+          "name": "expired RUNNING task recovered and applied once",
+          "pass": true,
+          "detail": "task_done=true local=1 channel_ok=true recovered_counter=2"
+        },
+        {
+          "name": "expired PROCESSING outbox event recovered and delivered once",
+          "pass": true,
+          "detail": "crash outbox deliveries=1"
+        },
+        {
+          "name": "v3 shutdown within 5s",
+          "pass": true,
+          "detail": "drained=true elapsed=0s"
+        }
+      ],
+      "metrics": [
+        {
+          "name": "product_events_durable_at_shutdown",
+          "value": 40,
+          "unit": "events"
+        },
+        {
+          "name": "order_events_durable_at_shutdown",
+          "value": 20,
+          "unit": "events"
+        },
+        {
+          "name": "shutdown_v1_elapsed_ms",
+          "value": 251,
+          "unit": "ms"
+        },
+        {
+          "name": "products_converged_after_restart",
+          "value": 40,
+          "unit": "products"
+        },
+        {
+          "name": "order_events_delivered_v1",
+          "value": 4,
+          "unit": "events"
+        },
+        {
+          "name": "order_events_recovered_v2",
+          "value": 16,
+          "unit": "events"
+        },
+        {
+          "name": "stale_claims_recovered",
+          "value": 2,
+          "unit": "claims"
+        },
+        {
+          "name": "shutdown_v2_elapsed_ms",
+          "value": 0,
+          "unit": "ms"
+        },
+        {
+          "name": "wall_scenario_ms",
+          "value": 1590,
+          "unit": "ms"
+        }
+      ],
+      "lines": [
+        "v1 shutdown report: {Elapsed:251.5648ms Drained:true TimedOut:false ActiveAtReturn:0} (measured wall 252ms)",
+        "v1 tasks at shutdown: map[DONE:4 PENDING:36] (total 40)",
+        "v1 outbox at shutdown: map[DONE:4 PENDING:16] (total 20); bus accepted in v1=4",
+        "restart task counts: map[DONE:40]",
+        "restart outbox counts: map[DONE:20]",
+        "reconcile after restart: \u0026{InSync:true LocalCount:40 ChannelActive:40 MissingInChannel:[] MissingInLocal:[] PriceMismatch:[]}",
+        "wall scenario duration: 1.59s"
+      ]
+    }
+  ]
+}

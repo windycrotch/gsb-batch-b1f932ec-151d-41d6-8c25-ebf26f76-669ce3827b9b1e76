@@ -196,3 +196,10 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+# Reliability verification: local durable runtime state (SQLite DBs and the
+# fake payment-channel JSON snapshot). Generated reports under
+# verify/results/ are kept as reproducible evidence.
+verify/run-data/
+*.db
+*.db-wal
+*.db-shm

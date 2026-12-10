@@ -20,7 +20,7 @@ type Transaction struct {
 	OrderId      uint64 `json:"order_id"`
 	UserId       uint64 `json:"user_id"`
 	CustomerId   string `json:"customer_id"`
-	PaymentId    string `json:"payment_id"`
+	PaymentId    string `json:"payment_id" gorm:"size:191;uniqueIndex:uk_transactions_payment_id"`
 	TotalPrice   int64  `json:"total_price"`
 	SettledPrice int64  `json:"settled_price"`
 	Currency     string `json:"currency"`

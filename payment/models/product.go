@@ -6,7 +6,7 @@ import (
 
 type Product struct {
 	ID            uint64 `json:"id" gorm:"primarykey;autoIncrement"`
-	ProductID     string `json:"productId"`
+	ProductID     string `json:"productId" gorm:"size:191;uniqueIndex:uk_payment_products_product_id"`
 	DodoProductID string `json:"dodoProductId"`
 	Price         int64  `json:"price"`
 	Currency      string `json:"currency"`

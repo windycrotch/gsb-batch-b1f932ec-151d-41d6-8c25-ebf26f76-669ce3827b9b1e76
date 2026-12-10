@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/rasadov/EcommerceAPI/payment/models"
+	"github.com/rasadov/EcommerceAPI/pkg/reliability"
 	"gorm.io/gorm"
 )
 
@@ -42,6 +43,13 @@ func NewPostgresRepository(db *gorm.DB) (Repository, error) {
 
 	err = db.AutoMigrate(&models.Transaction{})
 	if err != nil {
+		return nil, err
+	}
+
+	// Durable reliability tables: webhook inbox/ledger arbitration,
+	// transactional outbox (order status relay) and replayable product
+	// compensation tasks.
+	if err = reliability.Migrate(db); err != nil {
 		return nil, err
 	}
 

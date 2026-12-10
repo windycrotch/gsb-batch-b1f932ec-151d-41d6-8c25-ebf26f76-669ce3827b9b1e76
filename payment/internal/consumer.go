@@ -3,11 +3,13 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 
 	"github.com/IBM/sarama"
 	"github.com/rasadov/EcommerceAPI/payment/models"
 	"github.com/rasadov/EcommerceAPI/pkg/kafka"
+	"github.com/rasadov/EcommerceAPI/pkg/reliability"
 )
 
 type EventConsumer struct {
@@ -28,6 +30,49 @@ func (ec *EventConsumer) GetConsumer() sarama.Consumer {
 
 func (ec *EventConsumer) StartProductEventsConsumer(ctx context.Context) error {
 	return kafka.StartEventsConsumer(ctx, ec, "product_events", ec.handleProductEvent)
+}
+
+// StartDurableProductEventsConsumer consumes product events from the oldest
+// available offset and persists every message as a replayable compensation
+// task keyed by topic/partition/offset. Processing happens asynchronously in
+// the reliability.Compensator with retries and idempotent handlers; a handler
+// failure therefore no longer drops the message, and restart replays are
+// deduplicated by the unique task key.
+func (ec *EventConsumer) StartDurableProductEventsConsumer(ctx context.Context, topic string, comp *reliability.Compensator) error {
+	return kafka.StartEventsConsumerAt(ctx, ec, topic, sarama.OffsetOldest, ec.handleDurableProductEvent(topic, comp))
+}
+
+func (ec *EventConsumer) handleDurableProductEvent(topic string, comp *reliability.Compensator) func(int32, sarama.PartitionConsumer) {
+	return func(partition int32, pc sarama.PartitionConsumer) {
+		for {
+			select {
+			case message := <-pc.Messages():
+				if message == nil {
+					continue
+				}
+
+				var event models.ProductEvent
+				if err := json.Unmarshal(message.Value, &event); err != nil {
+					// Malformed payload: nothing replayable; log and skip.
+					log.Printf("Failed to unmarshal product event at %s p=%d off=%d: %v",
+						topic, partition, message.Offset, err)
+					continue
+				}
+
+				key := fmt.Sprintf("kafka:%s:%d:%d", topic, partition, message.Offset)
+				if _, created, err := comp.Enqueue(context.Background(), key, event.Type, message.Value, 0); err != nil {
+					log.Printf("Failed to persist product event %s: %v", key, err)
+				} else if created {
+					log.Printf("Durable product event enqueued: key=%s type=%s", key, event.Type)
+				}
+
+			case err := <-pc.Errors():
+				if err != nil {
+					log.Printf("Kafka consumer error: %v", err)
+				}
+			}
+		}
+	}
 }
 
 func (ec *EventConsumer) handleProductEvent(partition int32, pc sarama.PartitionConsumer) {

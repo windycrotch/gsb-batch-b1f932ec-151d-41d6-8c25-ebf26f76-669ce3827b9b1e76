@@ -242,5 +242,34 @@ GitHub: [@rasadov](https://github.com/rasadov)
 LinkedIn: [Rauf Asadov](https://www.linkedin.com/in/rauf-asadov/)  
 Email: raufasadov23@gmail.com
 
+## 🛡️ Reliability & Fault Tolerance (order ↔ payment chains)
+
+The order and payment event chains were hardened so they converge under
+failure and concurrency: idempotent payment callbacks (one transaction per
+`payment_id`, one-way `PENDING → PAID/FAILED` order CAS), a transactional
+outbox for purchase events (the order API never blocks on Kafka; P95 stays
+well under 200 ms under channel congestion), durable replayable compensation
+for product create/update/delete events, and bounded graceful shutdown with
+startup recovery. All primitives live in [`pkg/reliability`](pkg/reliability)
+and are wired into the real `order` and `payment` services.
+
+**Local, reproducible verification** (no Docker/Kafka/Postgres/API keys
+needed — file-backed SQLite + in-process fakes):
+
+```bash
+bash scripts/verify-reliability.sh        # gofmt + vet + race tests + observable demo
+# or
+go run ./cmd/verify-reliability           # writes verify/results/verification-report.md
+```
+
+The suite verifies 50 concurrent identical callbacks and 50 concurrent
+identical product events (unique final state, zero races), compensation
+replay convergence, P95 latency under congestion, and shutdown/restart
+recovery with observable counts. See
+[`docs/reliability.md`](docs/reliability.md) for the design and the measured
+results, and [`verify/README.md`](verify/README.md) for the scenario matrix.
+
+---
+
 ## 🪪 License
 This project is licensed under the Apache License 2.0.

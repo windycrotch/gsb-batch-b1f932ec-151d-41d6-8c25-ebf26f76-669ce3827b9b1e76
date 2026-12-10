@@ -2,12 +2,10 @@ package internal
 
 import (
 	"context"
-	"log"
 	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/rasadov/EcommerceAPI/order/models"
-	"github.com/rasadov/EcommerceAPI/pkg/kafka"
 )
 
 type Service interface {
@@ -30,6 +28,11 @@ func (service orderService) GetProducer() sarama.AsyncProducer {
 	return service.producer
 }
 
+// PostOrder persists the order together with its purchase events in one
+// transactional outbox write (see postgresRepository.PutOrder). The event
+// channel is therefore never on the request path: a congested or unavailable
+// Kafka cannot slow the下单接口, and a committed order can never lose its
+// purchase events — the outbox relay retries until delivered.
 func (service orderService) PostOrder(ctx context.Context, accountID uint64, totalPrice float64, products []*models.OrderedProduct) (*models.Order, error) {
 	order := models.Order{
 		AccountID:  accountID,
@@ -37,31 +40,9 @@ func (service orderService) PostOrder(ctx context.Context, accountID uint64, tot
 		Products:   products,
 		CreatedAt:  time.Now().UTC(),
 	}
-	err := service.repository.PutOrder(ctx, &order)
-	if err != nil {
+	if err := service.repository.PutOrder(ctx, &order); err != nil {
 		return nil, err
 	}
-
-	// Send to recommendation service
-	go func() {
-		if err != nil {
-			log.Println("Failed to convert account ID to int:", err)
-			return
-		}
-		for _, product := range products {
-			err = kafka.SendMessageToRecommender(service, models.Event{
-				Type: "purchase",
-				EventData: models.EventData{
-					AccountId: int(accountID),
-					ProductId: product.ID,
-				},
-			}, "interaction_events")
-			if err != nil {
-				log.Println("Failed to send event to recommendation service:", err)
-			}
-		}
-	}()
-
 	return &order, nil
 }
 
