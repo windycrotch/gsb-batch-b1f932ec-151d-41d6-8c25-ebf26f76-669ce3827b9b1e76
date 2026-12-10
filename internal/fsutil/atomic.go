@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // WriteFileAtomic replaces path with data so that readers and a crash
@@ -32,8 +33,33 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	// On Windows a concurrent replace can briefly fail with
+	// ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION while another rename,
+	// antivirus scan or indexer holds the destination. Retry the rename for
+	// a short bounded window instead of surfacing a spurious failure. On
+	// Unix the first attempt normally succeeds.
+	if err := renameWithRetry(tmpName, path); err != nil {
 		return fmt.Errorf("replace %s: %w", filepath.Base(path), err)
 	}
 	return nil
+}
+
+// renameWithRetry retries os.Rename with a capped exponential backoff.
+func renameWithRetry(oldpath, newpath string) error {
+	const attempts = 10
+	backoff := 2 * time.Millisecond
+	var err error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err = os.Rename(oldpath, newpath); err == nil {
+			return nil
+		}
+		if attempt == attempts-1 {
+			break
+		}
+		time.Sleep(backoff)
+		if backoff < 60*time.Millisecond {
+			backoff *= 2
+		}
+	}
+	return err
 }

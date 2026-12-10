@@ -13,6 +13,19 @@ run:
 test:
 	go test -v ./...
 
+# Order convergence acceptance verification: focused Go tests plus the
+# observable cmd/orderverify harness (dispatch count, P95/P99 latency,
+# serialization overlap, shutdown drain). See doc/order-convergence.md.
+verify-orders:
+	go build ./...
+	go test -count=1 -timeout 240s -run 'TestOrder|TestIsOrderMutationRoute' ./internal/server/
+	go run ./cmd/orderverify
+
+verify-orders-race:
+	go build ./...
+	go test -race -count=1 -timeout 300s -run 'TestOrder|TestIsOrderMutationRoute' ./internal/server/
+	go run ./cmd/orderverify
+
 mock:
 	go run github.com/vektra/mockery/v3@v3.6.4 --config .mockery.yml
 

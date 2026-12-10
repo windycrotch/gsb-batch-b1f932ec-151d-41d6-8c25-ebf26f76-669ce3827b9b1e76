@@ -105,6 +105,8 @@ curl -H "X-API-Key: $KRSEC_API_KEY" http://localhost:8080/accounts
 
 `side`는 `buy`/`sell`, `type`은 `limit`/`market`만 받습니다(대소문자 무시). 그 외 값은 증권사로 보내지 않고 400으로 거절합니다. 증권사가 지원하지 않는 주문 옵션(예: KIS·키움의 소수점 수량, 금액 주문, IOC/FOK)도 무시하지 않고 거절합니다.
 
+주문 제출은 `client_order_id`(또는 `Idempotency-Key` 헤더)를 멱등 키로 사용합니다. 같은 계좌·같은 키·같은 파라미터의 동시/재시도 요청은 브로커에 한 번만 전달되고 첫 결과를 그대로 반환하며, 키는 같지만 파라미터가 다르면 `409`로 거절합니다. 같은 주문에 대한 정정/취소는 `(account_id, order_id)` 단위로 직렬화되고, 이미 종료 상태(`filled/cancelled/rejected`)인 주문에 대한 늦은 쓰기는 브로커 호출 없이 `409`로 막습니다. 업스트림 타임아웃 등 결과가 모호한 실패는 클라이언트 주문번호/주문번호로 상태를 조회해 실제 상태로 수렴시키거나 명확한 실패(`504` 등)를 반환합니다. 종료 신호 시 5초 예산 안에서 진행 중 주문을 완료 또는 명확히 실패시키고, 배수 중에는 `/health`가 `503 draining`을, 종료 후에는 `503 unavailable`을 반환하며 신규 주문 변경은 `503`으로 명시적 거부하고 조회 요청은 계속 처리합니다. 상세 설계와 로컬 검증 방법은 [주문 수렴·종료 배출 문서](doc/order-convergence.md)를 참고하세요.
+
 `POST /auth/token`은 설정된 계좌의 증권사 access token을 돌려줍니다. 본문의 `credentials`는 생략할 수 있고, 보내면 설정된 app key/secret과 일치해야 합니다.
 
 KIS 원본 경로 응답은 조회성 엔드포인트에 한해 프로세스 안에서 캐시합니다. 응답 헤더 `X-Krsec-Cache`가 `miss`(증권사 호출), `hit`(캐시), `stale`(증권사 호출 실패로 만료된 캐시 반환)을 알려 줍니다.
@@ -284,6 +286,25 @@ make ls-spec-refresh     # LS 포털 snapshot 갱신 + generated 파일 재생�
 make toss-spec-check     # Toss generated spec 동기화 확인
 make toss-spec-refresh   # Toss OpenAPI snapshot 갱신 + generated 파일 재생성
 ```
+
+### 주문 수렴(멱등·직렬화·종료 배출) 검증
+
+주문 동시성/멱등/종료 배출 요구사항은 전용 검증 harness로 반복 실행할 수 있습니다.
+가짜 브로커가 20ms 지연과 발행 카운터·작업 구간 기록·장애 모드를 제공합니다.
+
+```bash
+make verify-orders          # 집중 Go 테스트 + cmd/orderverify 엔드투엔드 리포트
+make verify-orders-race     # 동일 시나리오를 -race로 실행
+bash scripts/verify-orders.sh            # Git Bash/Linux/macOS
+powershell -ExecutionPolicy Bypass -File scripts\verify-orders.ps1   # Windows
+go run ./cmd/orderverify -samples 200    # P95/P99, 발행 횟수, 배출 시간을 stdout에 출력
+go run ./cmd/orderverify -serve          # curl로 직접 재현하고 SIGTERM 배출을 관찰
+```
+
+리포트는 50 동일 중복 요청 시 브로커 실제 발행 횟수(=1), 각 주문 엔드포인트의
+P50/P95/P99(예산 P95 ≤ 200ms, P99 ≤ 400ms), 동일 주문 정정/취소 구간 최대 겹침(=1),
+종료 배출 소요(≤ 5s)와 health/gate 상태를 검증합니다. 자세한 설계와 관찰 방법은
+[doc/order-convergence.md](doc/order-convergence.md)를 참고하세요.
 
 ### KIS spec 관리
 

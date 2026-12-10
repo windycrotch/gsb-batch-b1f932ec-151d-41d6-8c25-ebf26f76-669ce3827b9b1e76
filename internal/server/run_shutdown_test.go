@@ -4,12 +4,19 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/smallfish06/krsec/pkg/broker"
 )
+
+// sendSelfTerm delivers the termination signal that Server.Run installs its
+// signal handler for. It is split by platform because syscall.Kill is not
+// available on Windows; see run_shutdown_signal_*.go.
+func sendSelfTerm(t *testing.T) {
+	t.Helper()
+	sendSelfTermPlatform(t)
+}
 
 func TestRun_GracefulShutdownOnSIGTERM(t *testing.T) {
 	// Grab a free port so Run can bind it.
@@ -43,9 +50,7 @@ func TestRun_GracefulShutdownOnSIGTERM(t *testing.T) {
 	}
 
 	// Run's signal handler catches this instead of killing the test process.
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatalf("send SIGTERM: %v", err)
-	}
+	sendSelfTerm(t)
 
 	select {
 	case err := <-runErr:

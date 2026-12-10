@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-fuego/fuego"
 
@@ -120,18 +121,43 @@ func (s *Server) handlePlaceOrder(c fuego.ContextWithBody[broker.OrderRequest]) 
 		return respond(c, http.StatusBadRequest, Response{Error: err.Error()})
 	}
 
-	result, err := brk.PlaceOrder(c.Context(), req)
-	if err != nil {
-		status := statusFromBrokerError(err, http.StatusInternalServerError)
-		return respond(c, status, Response{
+	// The client order id is the business idempotency key. Callers that do
+	// not send one may still pass the standard Idempotency-Key header.
+	idemKey := strings.TrimSpace(req.ClientOrderID)
+	if idemKey == "" {
+		idemKey = strings.TrimSpace(c.Header("Idempotency-Key"))
+	}
+	// Send the canonical key downstream too, so broker-side idempotency and
+	// client-order reconciliation use the same identifier as the gateway.
+	req.ClientOrderID = idemKey
+	fingerprint := fingerprintOrderRequest(req)
+
+	outcome := s.orderFlow.Place(
+		c.Context(),
+		accountID,
+		idemKey,
+		fingerprint,
+		func(ctx context.Context) (*broker.OrderResult, error) {
+			return brk.PlaceOrder(ctx, req)
+		},
+		func(ctx context.Context) (*broker.OrderResult, error) {
+			loc, ok := brk.(clientOrderLocator)
+			if !ok || idemKey == "" {
+				return nil, broker.ErrOrderNotFound
+			}
+			return loc.FindOrderByClientOrderID(ctx, idemKey)
+		},
+	)
+	if outcome.Err != nil {
+		return respond(c, outcome.Status, Response{
 			OK:    false,
-			Error: err.Error(),
+			Error: outcome.Err.Error(),
 		})
 	}
 
 	return respond(c, http.StatusOK, Response{
 		OK:     true,
-		Data:   result,
+		Data:   outcome.Result,
 		Broker: brk.Name(),
 	})
 }
@@ -144,7 +170,25 @@ func (s *Server) handleCancelOrder(c fuego.ContextNoBody) (Response, error) {
 		return respond(c, status, Response{OK: false, Error: reason})
 	}
 
-	err := brk.CancelOrder(c.Context(), orderID)
+	// Serialized per (account, order) together with modify: a cancel that
+	// wins the serialization records the terminal state, and a late modify is
+	// refused at the gate instead of overwriting it.
+	_, err := s.orderFlow.Mutate(
+		c.Context(),
+		accountID,
+		orderID,
+		func(ctx context.Context) (*broker.OrderResult, error) {
+			if err := brk.CancelOrder(ctx, orderID); err != nil {
+				return nil, err
+			}
+			return &broker.OrderResult{
+				OrderID:   orderID,
+				Status:    broker.OrderStatusCancelled,
+				Timestamp: time.Now().UTC(),
+			}, nil
+		},
+		orderReconcileFunc(brk, orderID),
+	)
 	if err == nil {
 		return respond(c, http.StatusOK, Response{
 			OK:     true,
@@ -159,7 +203,7 @@ func (s *Server) handleCancelOrder(c fuego.ContextNoBody) (Response, error) {
 		})
 	}
 
-	return respond(c, statusFromBrokerError(err, http.StatusInternalServerError), Response{
+	return respond(c, orderHTTPStatus(err), Response{
 		OK:    false,
 		Error: err.Error(),
 	})
@@ -186,7 +230,15 @@ func (s *Server) handleModifyOrder(c fuego.ContextWithBody[broker.ModifyOrderReq
 		return respond(c, http.StatusBadRequest, Response{Error: "type must be limit or market"})
 	}
 
-	result, err := brk.ModifyOrder(c.Context(), orderID, req)
+	result, err := s.orderFlow.Mutate(
+		c.Context(),
+		accountID,
+		orderID,
+		func(ctx context.Context) (*broker.OrderResult, error) {
+			return brk.ModifyOrder(ctx, orderID, req)
+		},
+		orderReconcileFunc(brk, orderID),
+	)
 	if err == nil {
 		return respond(c, http.StatusOK, Response{
 			OK:     true,
@@ -202,7 +254,7 @@ func (s *Server) handleModifyOrder(c fuego.ContextWithBody[broker.ModifyOrderReq
 		})
 	}
 
-	return respond(c, statusFromBrokerError(err, http.StatusInternalServerError), Response{
+	return respond(c, orderHTTPStatus(err), Response{
 		OK:    false,
 		Error: err.Error(),
 	})

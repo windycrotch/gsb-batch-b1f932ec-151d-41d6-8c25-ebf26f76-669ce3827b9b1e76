@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 	"time"
@@ -73,6 +74,11 @@ type Options struct {
 	APIKey            string
 	KISProxyCache     KISProxyCacheOptions
 	KISProxyRateLimit KISProxyRateLimitOptions
+	// OrderOpTimeout bounds a single downstream order operation (place,
+	// modify, cancel). Zero uses the gateway default (15s). Graceful shutdown
+	// additionally caps in-flight order operations at 4s inside the 5s drain
+	// budget.
+	OrderOpTimeout time.Duration
 }
 
 // Server wraps the internal HTTP server and exposes a stable public API.
@@ -95,6 +101,14 @@ func New(opts Options) *Server {
 // Run serves until SIGTERM/SIGINT, then drains in-flight requests and returns.
 func (s *Server) Run() error {
 	return s.inner.Run()
+}
+
+// Shutdown gracefully drains in-flight order requests within ctx, stops
+// accepting new order requests (health reports draining/unavailable) and
+// shuts the HTTP server down. Run invokes the same path on SIGTERM/SIGINT.
+// If ctx has no deadline the gateway applies its 5s drain budget.
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.inner.Shutdown(ctx)
 }
 
 // App returns the underlying Fuego server for embedding or custom route composition.
@@ -131,8 +145,9 @@ func toInternalOptions(opts Options) internalserver.ServerOptions {
 		})
 	}
 	return internalserver.ServerOptions{
-		Logger: opts.Logger,
-		APIKey: opts.APIKey,
+		Logger:         opts.Logger,
+		APIKey:         opts.APIKey,
+		OrderOpTimeout: opts.OrderOpTimeout,
 		KISProxyCache: internalserver.KISProxyCacheOptions{
 			Policy:         policy,
 			MaxEntries:     opts.KISProxyCache.MaxEntries,

@@ -33,6 +33,10 @@ type Server struct {
 	kisCachePolicy KISProxyCachePolicy
 	kisRateLimiter *kisProxyRateLimiter
 
+	// orderFlow deduplicates placements, serializes same-order modify/cancel
+	// and owns the shutdown drain gate for order mutations.
+	orderFlow *OrderCoordinator
+
 	// lifecycle scopes background work (startup authentication, symbol
 	// reloads) to the server. Close cancels it.
 	lifecycle context.Context
@@ -48,6 +52,12 @@ type ServerOptions struct {
 	APIKey            string
 	KISProxyCache     KISProxyCacheOptions
 	KISProxyRateLimit KISProxyRateLimitOptions
+	// OrderOpTimeout bounds a single downstream order operation (place /
+	// modify / cancel). Zero uses the internal default (15s). The shutdown
+	// drain budget additionally caps in-flight operations at
+	// drainOperationBudget so draining always finishes inside
+	// shutdownDrainTimeout.
+	OrderOpTimeout time.Duration
 }
 
 func newBaseServer(cfg *config.Config) *Server {
@@ -113,9 +123,15 @@ func newBaseServerWithOptions(cfg *config.Config, opts ServerOptions) *Server {
 		kisCache:       newKISProxyCache(opts.KISProxyCache),
 		kisCachePolicy: cachePolicy,
 		kisRateLimiter: newKISProxyRateLimiter(rateLimitOpts),
+		orderFlow:      newOrderCoordinator(logger, opts.OrderOpTimeout),
 		lifecycle:      lifecycle,
 		stop:           stop,
 	}
+
+	// The drain gate is registered before the API-key middleware and before
+	// routes() so it wraps every order mutation as the outermost route
+	// middleware and is also enforced for embedders serving App().Mux.
+	fuego.Use(s.router, s.orderGateMiddleware)
 
 	// Registered as a route middleware rather than a global one: fuego only
 	// installs global middlewares inside Run, which would leave the key
@@ -173,15 +189,14 @@ func NewWithBrokersOptions(
 }
 
 // shutdownDrainTimeout bounds how long in-flight requests may drain after a
-// termination signal. Keep it below Kubernetes' terminationGracePeriodSeconds
-// so draining finishes before SIGKILL.
-const shutdownDrainTimeout = 20 * time.Second
+// termination signal. It is the contract budget for order convergence: the
+// verifier asserts drain finishes inside it. Keep it below Kubernetes'
+// terminationGracePeriodSeconds so draining finishes before SIGKILL.
+const shutdownDrainTimeout = 5 * time.Second
 
 // Run starts the HTTP server and shuts it down gracefully on SIGTERM/SIGINT,
 // draining in-flight requests instead of dropping them mid-rollout.
 func (s *Server) Run() error {
-	defer s.Close()
-
 	if s.apiKey == "" && !isLoopbackAddr(s.router.Addr) {
 		s.logger.Warn("gateway accepts unauthenticated requests on a non-loopback address; set server.api_key",
 			"addr", s.router.Addr)
@@ -199,20 +214,76 @@ func (s *Server) Run() error {
 
 	select {
 	case err := <-errCh:
+		// The embedded HTTP server stopped on its own (for example an embedder
+		// called App().Shutdown). Release background work; Close is idempotent
+		// when Shutdown already ran.
+		s.Close()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
 		return err
 	case sig := <-sigCh:
 		s.logger.Info("shutting down", "signal", sig.String())
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 		defer cancel()
-		if err := s.router.Shutdown(ctx); err != nil {
+		if err := s.Shutdown(ctx); err != nil {
 			return fmt.Errorf("graceful shutdown: %w", err)
-		}
-		// Serve returns http.ErrServerClosed after Shutdown; not an error.
-		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
 		}
 		return nil
 	}
+}
+
+// Shutdown stops accepting new order mutations, drains tracked order
+// operations within ctx (applying the internal 5s budget when ctx has no
+// deadline), shuts the HTTP server down and marks the health gate
+// unavailable. It is safe to call directly (e.g. from embedders or
+// verification harnesses) and is the same path Run uses on SIGTERM/SIGINT.
+func (s *Server) Shutdown(ctx context.Context) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, shutdownDrainTimeout)
+		defer cancel()
+	}
+
+	// Flip the order gate first: new mutations get an explicit 503 and the
+	// health endpoint starts reporting draining. The HTTP listener stays open
+	// so health probes and read-only queries keep being served with definite
+	// answers while order operations drain.
+	s.orderFlow.BeginDrain(ctx)
+
+	// Wait for order mutations that already entered the gate. Their downstream
+	// calls are bounded by the coordinator drain deadline, so this returns
+	// inside the budget in the normal case.
+	if waitErr := s.orderFlow.Wait(ctx); waitErr != nil {
+		s.logger.Warn("order operations exceeded the drain budget; cancelling them and returning explicit failures",
+			"error", waitErr, "active", s.orderFlow.ActiveOrderOps())
+		s.orderFlow.ForceCancel()
+		// Give cancelled handlers a short moment to write their explicit error
+		// responses and release the gate.
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer waitCancel()
+		_ = s.orderFlow.Wait(waitCtx)
+	}
+
+	s.orderFlow.MarkClosed()
+
+	// Order work has settled; now close the listener and drain any remaining
+	// HTTP connections (queries, keep-alive probes, documentation).
+	httpErr := s.router.Shutdown(ctx)
+	s.Close()
+
+	if httpErr != nil &&
+		!errors.Is(httpErr, http.ErrServerClosed) &&
+		!errors.Is(httpErr, context.DeadlineExceeded) &&
+		!errors.Is(httpErr, context.Canceled) {
+		return fmt.Errorf("http server shutdown: %w", httpErr)
+	}
+	if httpErr != nil {
+		s.logger.Warn("http shutdown reached its budget; active connections were left for process exit",
+			"error", httpErr)
+	}
+	s.logger.Info("shutdown complete")
+	return nil
 }
 
 // Close stops the server's background work: startup authentication, KIS
@@ -222,6 +293,9 @@ func (s *Server) Close() {
 	s.closeOnce.Do(func() {
 		s.stop()
 		s.kisCache.stop()
+		if s.orderFlow != nil {
+			s.orderFlow.Close()
+		}
 	})
 }
 
@@ -234,14 +308,30 @@ func (s *Server) App() *fuego.Server {
 type HealthResponse struct {
 	Status   string `json:"status"`
 	Accounts int    `json:"accounts"`
+	// DrainState is "ok" while accepting, "draining" during graceful
+	// shutdown and "unavailable" after drain completed.
+	DrainState string `json:"drain_state,omitempty"`
+	// ActiveOrderOps is the number of order mutations still in flight while
+	// draining.
+	ActiveOrderOps int64 `json:"active_order_operations,omitempty"`
 }
 
 func (s *Server) handleHealth(c fuego.ContextNoBody) (HealthResponse, error) {
-	c.SetStatus(http.StatusOK)
-	return HealthResponse{
-		Status:   "ok",
-		Accounts: len(s.accounts),
-	}, nil
+	phase := s.orderFlow.Phase()
+	resp := HealthResponse{
+		Status:         phase.String(),
+		DrainState:     phase.String(),
+		Accounts:       len(s.accounts),
+		ActiveOrderOps: s.orderFlow.ActiveOrderOps(),
+	}
+	// Readiness must fail as soon as shutdown begins so orchestrators stop
+	// routing new traffic; after drain completes it stays unavailable.
+	if phase != phaseAccepting {
+		c.SetStatus(http.StatusServiceUnavailable)
+	} else {
+		c.SetStatus(http.StatusOK)
+	}
+	return resp, nil
 }
 
 // Response is the envelope every krsec endpoint returns.

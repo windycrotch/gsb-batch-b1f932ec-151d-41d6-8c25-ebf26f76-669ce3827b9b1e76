@@ -3,6 +3,7 @@ package fsutil
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -39,7 +40,17 @@ func TestWriteFileAtomic_ConcurrentWritersLeaveOneWholeFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if runtime.GOOS == "windows" {
+		// Windows has no Unix mode bits: Chmod only toggles the read-only
+		// attribute, and Stat reports 0666. A 0600 request must leave the
+		// file writable (read-only bit clear).
+		if info.Mode()&os.ModeDevice != 0 {
+			t.Fatalf("unexpected non-regular file mode: %v", info.Mode())
+		}
+		if info.Mode().Perm()&0o200 == 0 {
+			t.Fatalf("file is read-only after Chmod(0600): mode = %o", info.Mode().Perm())
+		}
+	} else if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("mode = %o, want 600", perm)
 	}
 	entries, err := os.ReadDir(dir)
