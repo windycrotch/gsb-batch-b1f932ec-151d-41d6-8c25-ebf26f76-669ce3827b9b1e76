@@ -1,0 +1,14 @@
+version: v2
+managed:
+  enabled: true
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.34.2
+    out: .
+    opt: paths=source_relative
+  - local: protoc-gen-go-restate
+    out: .
+    opt:
+      - paths=source_relative
+      - use_go_service_names=false
+inputs:
+  - directory: .
