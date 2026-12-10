@@ -1,0 +1,3002 @@
+:root,
+[data-theme="light"] {
+    /* 291 defacto palette (from LAN Sheriff), mapped onto LAN Orangutan's
+       variable names. Orange stays the product's brand accent; the 291 gold,
+       blue and greens fill the semantic roles. */
+    --bg-primary: #ffffff;
+    --bg-secondary: #eef2f8;
+    --bg-tertiary: #e4ecf6;
+    --text-primary: #16202e;
+    --text-secondary: #56637a;
+    --text-muted: #8592a6;
+    --border-color: rgba(16, 24, 40, 0.09);
+    --accent-primary: #e0842c;
+    --accent-secondary: #2f7fd4;
+    --accent-hover: #c9721f;
+    --success: #2c9e6b;
+    --success-bg: rgba(44, 158, 107, 0.12);
+    --warning: #d9a227;
+    --warning-bg: rgba(217, 162, 39, 0.14);
+    --danger: #d9483f;
+    --danger-bg: rgba(217, 72, 63, 0.10);
+    --card-shadow: 0 2px 10px rgba(16, 24, 40, 0.06);
+    --card-shadow-lg: 0 8px 32px rgba(16, 24, 40, 0.09);
+    --glass: rgba(255, 255, 255, 0.66);
+    --glass-strong: rgba(255, 255, 255, 0.82);
+    --blur: saturate(180%) blur(20px);
+    --header-bg: linear-gradient(135deg, #16202e 0%, #0e141f 100%);
+    --header-text: #ffffff;
+    --radius-sm: 9px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --transition: all 0.2s ease;
+}
+
+[data-theme="dark"],
+html[data-theme="dark"] {
+    --bg-primary: #0e141f;
+    --bg-secondary: #1a222f;
+    --bg-tertiary: #26313f;
+    --text-primary: #e4ebf5;
+    --text-secondary: #97a5ba;
+    --text-muted: #6c7b91;
+    --border-color: rgba(255, 255, 255, 0.09);
+    --accent-primary: #d98a3a;
+    --accent-secondary: #4a9eda;
+    --accent-hover: #c47a2c;
+    --success: #4cc38a;
+    --success-bg: rgba(76, 195, 138, 0.14);
+    --warning: #e8b64c;
+    --warning-bg: rgba(232, 182, 76, 0.16);
+    --danger: #e05c5c;
+    --danger-bg: rgba(224, 92, 92, 0.14);
+    --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+    --card-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.45);
+    --glass: rgba(26, 34, 47, 0.58);
+    --glass-strong: rgba(26, 34, 47, 0.82);
+    --blur: saturate(180%) blur(20px);
+    --header-bg: linear-gradient(135deg, #0a0f17 0%, #141019 100%);
+}
+
+@media (prefers-color-scheme: dark) {
+    [data-theme="auto"] {
+        --bg-primary: #0e141f;
+        --bg-secondary: #1a222f;
+        --bg-tertiary: #26313f;
+        --text-primary: #e4ebf5;
+        --text-secondary: #97a5ba;
+        --text-muted: #6c7b91;
+        --border-color: rgba(255, 255, 255, 0.09);
+        --accent-primary: #d98a3a;
+        --accent-secondary: #4a9eda;
+        --accent-hover: #c47a2c;
+        --success: #4cc38a;
+        --success-bg: rgba(76, 195, 138, 0.14);
+        --warning: #e8b64c;
+        --warning-bg: rgba(232, 182, 76, 0.16);
+        --danger: #e05c5c;
+        --danger-bg: rgba(224, 92, 92, 0.14);
+        --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
+        --card-shadow-lg: 0 8px 32px rgba(0, 0, 0, 0.45);
+        --glass: rgba(26, 34, 47, 0.58);
+        --glass-strong: rgba(26, 34, 47, 0.82);
+        --blur: saturate(180%) blur(20px);
+        --header-bg: linear-gradient(135deg, #0a0f17 0%, #141019 100%);
+    }
+}
+
+/* ---- Selectable accent themes ---------------------------------------------
+   The 291 palette carries several accents. Orange is the default (set in the
+   base blocks above and used when no data-accent is present). Each alternative
+   overrides the accent in BOTH light and dark, so whichever accent is chosen,
+   light and dark both keep working. Set data-accent on the root to switch. */
+
+[data-accent="gold"]   { --accent-primary: #d9a227; --accent-hover: #bd8b18; }
+[data-accent="blue"]   { --accent-primary: #2f7fd4; --accent-hover: #2569b3; }
+[data-accent="green"]  { --accent-primary: #2c9e6b; --accent-hover: #248257; }
+[data-accent="purple"] { --accent-primary: #8b6fc4; --accent-hover: #7458b0; }
+
+[data-theme="dark"][data-accent="gold"]   { --accent-primary: #e8b64c; --accent-hover: #d9a227; }
+[data-theme="dark"][data-accent="blue"]   { --accent-primary: #4a9eda; --accent-hover: #3f8ac5; }
+[data-theme="dark"][data-accent="green"]  { --accent-primary: #4cc38a; --accent-hover: #3faa76; }
+[data-theme="dark"][data-accent="purple"] { --accent-primary: #9b82d4; --accent-hover: #8a6fc9; }
+
+@media (prefers-color-scheme: dark) {
+    [data-theme="auto"][data-accent="gold"]   { --accent-primary: #e8b64c; --accent-hover: #d9a227; }
+    [data-theme="auto"][data-accent="blue"]   { --accent-primary: #4a9eda; --accent-hover: #3f8ac5; }
+    [data-theme="auto"][data-accent="green"]  { --accent-primary: #4cc38a; --accent-hover: #3faa76; }
+    [data-theme="auto"][data-accent="purple"] { --accent-primary: #9b82d4; --accent-hover: #8a6fc9; }
+}
+
+/* Accent picker swatches on the settings page. */
+.accent-swatches { display: flex; gap: 0.65rem; margin-top: 0.5rem; }
+.accent-swatch {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    border: 2px solid var(--border-color);
+    cursor: pointer;
+    padding: 0;
+    transition: var(--transition);
+}
+.accent-swatch:hover { transform: scale(1.1); }
+.accent-swatch.active {
+    box-shadow: 0 0 0 2px var(--bg-primary), 0 0 0 4px var(--accent-primary);
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+/* While the theme is switching, turn transitions off so the whole page changes
+   in one step instead of some elements fading while others snap. Applied for a
+   single frame by applyTheme(), so hover transitions are unaffected. */
+.theme-switching, .theme-switching *, .theme-switching *::before, .theme-switching *::after {
+    transition: none !important;
+}
+
+/* The header is sticky and 64px tall, so a programmatic scroll to a target
+   ("N moved" / "N flagged" jumps to the table, an anchor) would otherwise land
+   with the target's top tucked under the header. Padding the scroll root by the
+   header height plus a little breathing room stops every such scroll just below
+   it. */
+html {
+    scroll-padding-top: 76px;
+}
+
+body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Inter', sans-serif;
+    /* 291 style: a soft three-stop gradient across the page rather than a flat
+       fill, giving cards something to sit against. Fixed so it does not scroll. */
+    background: linear-gradient(160deg, var(--bg-secondary) 0%, var(--bg-tertiary) 55%, var(--bg-secondary) 100%);
+    background-attachment: fixed;
+    color: var(--text-primary);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+}
+
+a { color: var(--accent-primary); text-decoration: none; transition: var(--transition); }
+a:hover { color: var(--accent-hover); }
+
+/* Header */
+.header {
+    background: var(--header-bg);
+    color: var(--header-text);
+    padding: 0 2rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    height: 64px;
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1);
+}
+
+.header-brand {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    color: inherit;
+    text-decoration: none;
+}
+
+.header-brand:hover {
+    color: inherit;
+    opacity: 0.9;
+}
+
+.logo {
+    font-size: 2rem;
+    filter: drop-shadow(0 2px 4px rgba(0,0,0,0.2));
+    /* Optical alignment: geometric centering leaves the mark reading a touch
+       high next to the wordmark, so nudge it down 1px. */
+    position: relative;
+    top: 1px;
+}
+
+/* Back-to-top button: the orangutan under a single upward chevron, in a soft
+   round button. Appears once the page is scrolled (.visible, toggled from JS)
+   and returns to the top when clicked; hidden and click-through until then. JS
+   sets its right offset so it always clears the scrollbar. */
+.scroll-top {
+    position: fixed;
+    right: 1.5rem;
+    bottom: 1.5rem;
+    z-index: 200;
+    width: 54px;
+    height: 54px;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    border: 1px solid var(--border-color);
+    border-radius: 50%;
+    /* Soft, theme-aware fill: a touch of accent over the surface, so it reads as
+       a gentle button rather than a loud block. */
+    background: color-mix(in srgb, var(--accent-primary) 15%, var(--bg-secondary));
+    box-shadow: 0 6px 16px -4px rgba(0, 0, 0, 0.35);
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(14px) scale(0.95);
+    transition: opacity 0.25s ease, transform 0.25s ease, box-shadow 0.2s ease, border-color 0.2s ease, background 0.2s ease;
+    pointer-events: none;
+}
+
+.scroll-top.visible {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    pointer-events: auto;
+}
+
+.scroll-top:hover {
+    border-color: var(--accent-primary);
+    background: color-mix(in srgb, var(--accent-primary) 24%, var(--bg-secondary));
+    box-shadow: 0 9px 20px -5px rgba(0, 0, 0, 0.42);
+    transform: translateY(-2px) scale(1.03);
+}
+
+/* A single upward chevron above the mascot: a clean "up" cue, not a rank patch. */
+.scroll-top-chevron {
+    color: var(--accent-primary);
+    margin-bottom: -1px;
+    transition: transform 0.2s ease;
+}
+
+.scroll-top:hover .scroll-top-chevron {
+    transform: translateY(-2px);
+}
+
+/* The mascot has no animation of its own; it just rides the button's hover
+   lift so the whole button moves as one piece. */
+.scroll-top-logo {
+    display: block;
+    filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.25));
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .scroll-top,
+    .scroll-top-chevron {
+        transition: opacity 0.2s ease;
+    }
+    .scroll-top:hover .scroll-top-chevron {
+        transform: none;
+    }
+    .scroll-top.visible {
+        transform: none;
+    }
+}
+
+.header h1 {
+    font-size: 1.25rem;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+}
+
+.header-nav {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.nav-link {
+    color: var(--header-text);
+    opacity: 0.8;
+    padding: 0.5rem 1rem;
+    border-radius: var(--radius-md);
+    transition: var(--transition);
+    font-weight: 500;
+    font-size: 0.9rem;
+}
+
+.nav-link:hover, .nav-link.active {
+    opacity: 1;
+    background: rgba(255,255,255,0.15);
+    color: var(--header-text);
+}
+
+.theme-toggle {
+    background: rgba(255,255,255,0.1);
+    border: none;
+    color: var(--header-text);
+    font-size: 1.1rem;
+    cursor: pointer;
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--radius-sm);
+    transition: var(--transition);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+/* The header theme button carries all three icons; data-theme (set before the
+   first paint) decides which one shows, so the icon never changes on load.
+   No data-theme counts as auto. */
+.theme-toggle .theme-icon { display: none; }
+[data-theme="light"] .theme-toggle .theme-icon-light,
+[data-theme="dark"] .theme-toggle .theme-icon-dark,
+html:not([data-theme="light"]):not([data-theme="dark"]) .theme-toggle .theme-icon-auto { display: inline-block; vertical-align: middle; }
+
+.theme-toggle:hover {
+    background: rgba(255,255,255,0.2);
+}
+
+/* Small icon link in the header (Thanks). Deliberately quieter than the text
+   nav links: it is there to be found, not to compete with Dashboard. */
+.nav-icon {
+    color: var(--header-text);
+    opacity: 0.6;
+    display: inline-flex;
+    align-items: center;
+    padding: 0.5rem;
+    border-radius: var(--radius-sm);
+    transition: var(--transition);
+}
+
+.nav-icon:hover,
+.nav-icon.active {
+    opacity: 1;
+}
+
+/* Main Content */
+.main {
+    max-width: 1600px;
+    margin: 0 auto;
+    padding: 2rem;
+}
+
+.section {
+    margin-bottom: 2rem;
+    animation: fadeIn 0.3s ease;
+}
+
+@keyframes fadeIn {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+.section-title {
+    font-size: 1.25rem;
+    font-weight: 700;
+    margin-bottom: 1rem;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.section-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+}
+
+.section-actions {
+    display: flex;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+/* Cards */
+.card {
+    background: var(--glass);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border-radius: var(--radius-lg);
+    padding: 1.5rem;
+    box-shadow: var(--card-shadow);
+    border: 1px solid var(--border-color);
+    transition: var(--transition);
+}
+
+/* The last element's own bottom margin would otherwise stack on top of the
+   card's padding, so cards ending in a form group sat lower than cards ending
+   in a plain row. Let the padding alone define the bottom gap. */
+.card > *:last-child {
+    margin-bottom: 0;
+}
+
+/* No hover-lift on .card: it is used only for the Settings page's form cards,
+   which contain text fields and toggles. Lifting the whole card (and its fields)
+   2px whenever the cursor entered its area read as a glitchy "something triggers
+   in the field" jump. The dashboard's network cards keep their own .net-card
+   hover effect, which is unaffected. */
+
+.card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 1rem;
+}
+
+.card-footer {
+    margin-top: 1.25rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--border-color);
+}
+
+/* Network Cards */
+.network-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 1rem;
+    /* Cards in the same row stretch to a shared height so their bottoms line
+       up instead of sitting at ragged levels. Each card then pushes its action
+       button to that shared bottom edge (see .net-scan / .tailscale-actions),
+       so a shorter card reads as intentional rather than half-empty. */
+    align-items: stretch;
+}
+
+.net-card {
+    background: var(--glass);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    padding: 1.1rem 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    transition: var(--transition);
+}
+
+.net-card:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--card-shadow-lg);
+    border-color: color-mix(in srgb, var(--accent-primary) 40%, var(--border-color));
+}
+
+.net-card-top {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+}
+
+/* Accent-tinted icon chip replaces the old full-width stripe on top of the
+   card: it carries the same colour cue with far less visual weight. */
+.net-icon {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+    color: var(--accent-primary);
+}
+
+.net-card.tailscale .net-icon {
+    background: color-mix(in srgb, var(--accent-secondary) 14%, transparent);
+    color: var(--accent-secondary);
+}
+
+.net-name {
+    font-weight: 600;
+    font-size: 1rem;
+    flex: 1 1 auto;
+    min-width: 0;
+    /* Network names are short, meaningful labels (e.g. "Tailscale VPN", which
+       we feature as native), so wrap to a second line rather than truncating.
+       A featured name must never be cut down to "Tailscal...". */
+    overflow-wrap: anywhere;
+    line-height: 1.25;
+}
+
+/* Keep the status badge at its natural size so it never steals room from the
+   name or gets squeezed itself. */
+.net-card-top .status-badge {
+    flex: 0 0 auto;
+}
+
+/* The old label/value rows became a single inline meta line: less vertical
+   space, no dashed spec-sheet look. */
+.net-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.net-meta-muted {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+}
+
+/* Marks a network that is discovered rather than swept (IPv6). */
+.net-tag {
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding: 0.1rem 0.35rem;
+    border-radius: 3px;
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    background: var(--surface-2, transparent);
+}
+
+.net-sep {
+    color: var(--text-muted);
+    opacity: 0.7;
+}
+
+.net-mono {
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 0.82rem;
+    /* An IPv6 address has no spaces to wrap at; let it break wherever it must
+       rather than run out of the card. */
+    overflow-wrap: anywhere;
+    min-width: 0;
+}
+
+.net-scan {
+    align-self: flex-start;
+}
+
+/* On a plain network card the scan button is the footer: push it to the card's
+   bottom edge so buttons line up across cards of differing content height. */
+.net-card > .net-scan {
+    margin-top: auto;
+}
+
+/* Stat strip: one slim summary row that replaces the four boxed stat cards,
+   freeing the vertical space they used to eat for four numbers. The counts sit
+   on the left; a security summary and last-scan time fill the right so the bar
+   never reads as a half-empty pill. */
+.stat-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.5rem;
+    padding: 0.7rem 1.2rem;
+    background: var(--glass);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--card-shadow);
+}
+
+/* The holder wraps the strip and carries its spacing, so that when the strip is
+   lifted out (position: fixed) to dock into the header, the holder can hold the
+   vacated height and the page never jumps. */
+.stat-strip-holder {
+    margin-bottom: 2rem;
+}
+
+/* Scroll-dock: on wide screens the summary strip pins up into the header's
+   empty middle as the page scrolls. app.js adds .docked once it reaches the
+   header; it pops into a compact, transparent, light-text state so the dark
+   header band stays one unbroken colour. The glass AND its blur are dropped
+   entirely while docked, otherwise the blur would frost the header and read as
+   a pale bar over it. */
+/* Scroll-dock (wide screens): when the strip scrolls up and its top touches the
+   header, app.js adds .strip-docked to <body>. The strip then lifts to
+   position: fixed in the header band, transparent and light, so it reads as
+   part of the header. It snaps in the instant it touches, so the glass bar is
+   never drawn over the header on the way in. Everything is driven by the body
+   class and matched by selector, so the strip is never moved or referenced and
+   an auto-refresh that swaps it out cannot break the effect. The holder holds
+   the vacated height so the page does not jump. */
+@media (min-width: 1100px) {
+    body.strip-docked .stat-strip-holder {
+        height: var(--strip-h, 52px);
+    }
+
+    body.strip-docked .stat-strip {
+        position: fixed;
+        top: 8px;
+        /* Bounded between the logo and the nav (set from JS) so the docked
+           strip never slides under either, whatever the monitor width or
+           whether a "Sign out" link widens the nav. */
+        left: var(--dock-left, 0);
+        right: var(--dock-right, 0);
+        width: auto;
+        margin: 0;
+        z-index: 101; /* above the header (100) */
+        transform: scale(0.92);
+        transform-origin: top center;
+        background: transparent;
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+        border-color: transparent;
+        box-shadow: none;
+        justify-content: center;
+        color: var(--header-text);
+        /* Transparent display over the header, so clicks reach the nav under it. */
+        pointer-events: none;
+        /* Stay on a single line inside the header band, never wrap to two rows. */
+        flex-wrap: nowrap;
+        gap: 0.9rem;
+    }
+    body.strip-docked .stat-strip-main,
+    body.strip-docked .stat-strip-meta {
+        flex-wrap: nowrap;
+    }
+    /* A caption must not wrap inside its tile either ("デバ/イス"): the strip
+       drops whole pieces (fitDock) when it is short of room, not letters. */
+    body.strip-docked .stat-item,
+    body.strip-docked .stat-cap {
+        white-space: nowrap;
+    }
+    /* When the docked strip is short of room beside the nav, drop the least
+       important pieces first: the scanned/Live line (also shown at the table
+       toolbar and footer), then the status chips. app.js measures the actual
+       fit and toggles these, so there is no arbitrary width breakpoint. */
+    body.strip-docked.dock-hide-scan .stat-scan {
+        display: none;
+    }
+    body.strip-docked.dock-hide-meta .stat-strip-meta {
+        display: none;
+    }
+    body.strip-docked .stat-strip .stat-num { color: var(--header-text); }
+    body.strip-docked .stat-strip .stat-num.online { color: var(--success); }
+    body.strip-docked .stat-strip .stat-cap,
+    body.strip-docked .stat-strip .stat-scan {
+        color: color-mix(in srgb, var(--header-text) 62%, transparent);
+    }
+    body.strip-docked .stat-strip .stat-sep {
+        background: color-mix(in srgb, var(--header-text) 30%, transparent);
+    }
+    body.strip-docked .stat-strip .stat-chip {
+        background: transparent;
+        border-color: color-mix(in srgb, currentColor 42%, transparent);
+    }
+}
+
+.stat-strip-main,
+.stat-strip-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+.stat-strip-main { gap: 0.5rem 1.25rem; }
+.stat-strip-meta { gap: 0.5rem 0.75rem; }
+
+/* Small pill summarising a class of finding (security, moved). Coloured by
+   severity, and calm green when there is nothing to flag. */
+.stat-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    /* Less padding on the left than the right: the leading icon's SVG box
+       carries its own transparent space, so equal padding makes the left read
+       roomier and the text sit tight against the right. */
+    padding: 0.2rem 0.6rem 0.2rem 0.5rem;
+    border-radius: 9999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    border: 1px solid var(--border-color);
+    white-space: nowrap;
+}
+
+.stat-chip svg { flex: 0 0 auto; }
+
+.stat-chip-ok {
+    color: var(--success);
+    background: color-mix(in srgb, var(--success) 12%, transparent);
+    border-color: color-mix(in srgb, var(--success) 30%, transparent);
+}
+
+.stat-chip-danger {
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.stat-chip-warn {
+    color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 12%, transparent);
+    border-color: color-mix(in srgb, var(--warning) 30%, transparent);
+}
+
+/* Flagged / moved chips are clickable: they filter the device list to just
+   those devices, so the number is not a dead end. */
+.stat-chip-filter {
+    cursor: pointer;
+    user-select: none;
+}
+
+.stat-chip-filter:hover {
+    filter: brightness(0.97);
+}
+
+.stat-chip-filter.active {
+    box-shadow: 0 0 0 2px currentColor;
+}
+
+.stat-chip-filter:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px currentColor;
+}
+
+/* The docked strip is click-through (pointer-events: none) so the header nav
+   stays reachable, but the filter chips must still be clickable up there. */
+body.strip-docked .stat-strip .stat-chip-filter {
+    pointer-events: auto;
+}
+
+/* "Live" cue shown wherever the last-scan time appears when the server is
+   re-scanning on its own, so the timestamp does not read as stale. */
+.live-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    color: var(--success);
+    font-weight: 600;
+}
+
+.live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--success);
+    animation: livePulse 2.2s ease-out infinite;
+}
+
+@keyframes livePulse {
+    0%   { box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 55%, transparent); }
+    70%  { box-shadow: 0 0 0 6px color-mix(in srgb, var(--success) 0%, transparent); }
+    100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 0%, transparent); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .live-dot { animation: none; }
+}
+
+.live-sep {
+    color: var(--text-muted);
+    opacity: 0.7;
+}
+
+/* Lay out the "Live" pill, its separator, and the scan time in a row so hiding
+   the pill leaves no orphan separator. */
+.stat-scan,
+.table-scanned,
+.table-footer-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+/* The "Live" cue only means anything while the view is actually auto-refreshing.
+   app.js toggles .live-view on <html> from the Auto-refresh switch; with it off,
+   the pill and its separator hide, leaving just the last-scan time. */
+:root:not(.live-view) .live-indicator,
+:root:not(.live-view) .live-sep {
+    display: none;
+}
+
+.stat-scan {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    white-space: nowrap;
+}
+
+.stat-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.4rem;
+}
+
+.stat-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    align-self: center;
+    background: var(--text-muted);
+}
+
+.stat-dot.dot-online { background: var(--success); }
+
+.stat-dot.dot-offline {
+    background: transparent;
+    border: 1.5px solid var(--text-muted);
+    width: 7px;
+    height: 7px;
+}
+
+.stat-num {
+    font-size: 1.35rem;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: -0.01em;
+}
+
+.stat-num.online { color: var(--success); }
+
+.stat-cap {
+    font-size: 0.82rem;
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.stat-sep {
+    width: 1px;
+    height: 20px;
+    background: var(--border-color);
+}
+
+/* Status Badges */
+.status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.25rem 0.75rem;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+}
+
+/* Device type pill in the device list. Neutral by default so it reads as a
+   quiet label rather than competing with the status colours. */
+.type-cell {
+    white-space: nowrap;
+}
+
+.type-badge {
+    display: inline-flex;
+    align-items: center;
+    /* Align the badge to the same middle line the web/moved/risk indicators use,
+       so an icon and anything beside it in the cell sit on one centre line rather
+       than the badge dropping to the text baseline. */
+    vertical-align: middle;
+    gap: 0.3rem;
+    padding: 0.15rem 0.55rem;
+    border-radius: 9999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-color);
+    /* The column is narrow; a long translated type name ends in an ellipsis
+       (the badge carries a title with the full name) rather than being cut. */
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+}
+
+.type-badge-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.type-icon {
+    flex: 0 0 auto;
+    opacity: 0.85;
+}
+
+.web-indicator {
+    display: inline-flex;
+    vertical-align: middle;
+    margin-inline-start: 0.35rem;
+    color: var(--text-muted);
+}
+
+/* A device that has changed IP: worth a subtle nudge, so it uses the warning
+   colour and a tooltip listing where it used to be. */
+.moved-indicator {
+    display: inline-flex;
+    vertical-align: middle;
+    margin-inline-start: 0.35rem;
+    color: var(--warning);
+}
+
+/* A device exposing an insecure service: the strongest cue in the list, in the
+   danger colour, with the specific concern in the tooltip. */
+.risk-indicator {
+    display: inline-flex;
+    vertical-align: middle;
+    margin-inline-start: 0.35rem;
+    color: var(--danger);
+}
+
+.status-badge.online {
+    background: var(--success-bg);
+    color: var(--success);
+}
+
+.status-badge.recent {
+    background: var(--warning-bg);
+    color: var(--warning);
+}
+
+.status-badge.offline {
+    background: var(--bg-tertiary);
+    color: var(--text-muted);
+}
+
+/* Table */
+.table-container {
+    background: var(--glass);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border-radius: var(--radius-lg);
+    /* Safety net only: the fixed table layout and the responsive column-hiding
+       below keep the table within this panel at every width, so this never
+       actually scrolls in normal use. The page body never scrolls sideways. */
+    overflow-x: auto;
+    box-shadow: var(--card-shadow);
+    border: 1px solid var(--border-color);
+}
+
+.table-toolbar {
+    padding: 1rem 1.25rem;
+    background: var(--bg-tertiary);
+    border-bottom: 1px solid var(--border-color);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+}
+
+/* Mirrors the toolbar above the table, closing the panel and stating how
+   current the data is. */
+.table-footer {
+    padding: 0.85rem 1.25rem;
+    background: var(--bg-tertiary);
+    border-top: 1px solid var(--border-color);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+    font-size: 0.85rem;
+}
+
+.table-footer-label {
+    color: var(--text-secondary);
+    font-weight: 500;
+}
+
+.table-footer-detail {
+    color: var(--text-muted);
+}
+
+.table-info {
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+}
+
+/* Data-freshness note in the top toolbar, mirroring the one in the footer, so
+   the "last scanned" time is visible without scrolling to the bottom. */
+.table-scanned {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+/* Key for the Status column colours. Kept quiet (footer, muted) so it explains
+   the dots without competing with the data. */
+.status-legend {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem 1rem;
+    color: var(--text-muted);
+}
+
+.legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+.legend-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+}
+
+.legend-dot.online { background: var(--success); }
+.legend-dot.seen { background: var(--warning); }
+.legend-dot.offline {
+    background: transparent;
+    border: 1.5px solid var(--text-muted);
+    width: 7px;
+    height: 7px;
+}
+
+/* Value cells you can click to copy get a pointer. Empty ones carry
+   data-copy="" (a placeholder like "Unknown") and stay a normal cursor. */
+td[data-copy]:not([data-copy=""]) {
+    cursor: pointer;
+}
+
+/* In-place reveal for a truncated table cell (hostname, vendor, label). Rather
+   than a floating bubble, it sits exactly over the cell's own text and grows to
+   the right, so the "..." appears to expand in place into the full value. One
+   element at the body level driven by app.js (which copies the cell's font,
+   colour and left padding so the overlap is seamless); it shows instantly on
+   hover (no native `title` delay) and is not clipped by the cell's overflow.
+   The row-coloured background and a soft shadow lift the overflow so it stays
+   readable over the neighbouring columns. */
+#cell-tip {
+    position: fixed;
+    z-index: 300;
+    display: none;
+    align-items: center;
+    box-sizing: border-box;
+    white-space: nowrap;
+    max-width: 92vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background: var(--bg-secondary);
+    border-radius: 5px;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.16);
+    pointer-events: none;
+}
+
+#cell-tip.show {
+    display: inline-flex;
+}
+
+/* Instant tooltip for small indicators (moved, risk, web interface, notes).
+   One element at the body level driven by app.js off a data-tip attribute, so
+   these show immediately on hover instead of waiting out the native title
+   delay, and are positioned above the icon. */
+#hint-tip {
+    position: fixed;
+    z-index: 400;
+    max-width: 300px;
+    padding: 0.4rem 0.6rem;
+    font-size: 0.8rem;
+    line-height: 1.4;
+    font-weight: 400;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--card-shadow-lg);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    pointer-events: none;
+    display: none;
+}
+
+#hint-tip.show {
+    display: block;
+}
+
+.table {
+    width: 100%;
+    border-collapse: collapse;
+    /* Fixed layout makes the columns share the panel width and hold their
+       place, so no combination of long hostnames, vendors or MAC strings can
+       push the table wider than its container. Overlong values truncate within
+       their own column. */
+    table-layout: fixed;
+}
+
+.table th, .table td {
+    padding: 0.7rem 0.65rem;
+    text-align: start;
+    border-bottom: 1px solid var(--border-color);
+    /* With fixed layout, keep every cell's content inside its column: nothing
+       may spill out and widen the row. */
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Column widths for the fixed layout (they sum to 100%). When the responsive
+   rules further down hide a column, its share is redistributed across the
+   rest, so the table always fills its panel exactly. */
+/* Status holds only a dot, but its HEADER is the word plus a sort arrow, and
+   5% cut that to "STATU...". Sized for the header, not the cell. The 3% came
+   from Hostname and MAC on the reporter's own advice: once a device is
+   labelled, the hostname and the MAC are the first things he stops reading. */
+.table th:nth-child(1),  .table td:nth-child(1)  { width: 8%; }   /* Status (dot; header needs the room) */
+.table th:nth-child(2),  .table td:nth-child(2)  { width: 12%; }  /* IP       */
+.table th:nth-child(3),  .table td:nth-child(3)  { width: 8%; }   /* Hostname (first on the reporter's narrow-first list) */
+.table th:nth-child(4),  .table td:nth-child(4)  { width: 8%; }   /* Type     */
+.table th:nth-child(5),  .table td:nth-child(5)  { width: 9%; }   /* MAC (second on that list) */
+.table th:nth-child(6),  .table td:nth-child(6)  { width: 7%; }   /* Vendor (third on that list; truncates by design) */
+.table th:nth-child(7),  .table td:nth-child(7)  { width: 12%; }  /* Label (free text, the widest user-set value) */
+.table th:nth-child(8),  .table td:nth-child(8)  { width: 10%; }  /* Group (dropdown) */
+.table th:nth-child(9),  .table td:nth-child(9)  { width: 9%; }   /* Location (#47; its 9% came from Hostname, MAC and Vendor, in the order he gave) */
+.table th:nth-child(10), .table td:nth-child(10) { width: 10%; }  /* Last Seen (header "LAST SEEN" + arrow did not fit at 8%) */
+.table th:nth-child(11), .table td:nth-child(11) { width: 7%; }   /* Actions (two icons) */
+
+/* Single-line cells that should truncate rather than wrap. The group select
+   fills its column so it never forces the row wider. */
+.ip-cell, .mac-cell, .time-cell { white-space: nowrap; }
+.group-select { width: 100%; max-width: 100%; }
+
+/* The Actions cell holds icon buttons, not text: it must never show a text
+   ellipsis in place of the delete button. The `.table td` selector above is
+   more specific than a lone class, so this qualifies with `.table td` to win
+   and turns the ellipsis off, letting both buttons show. */
+.table td.actions-cell { white-space: nowrap; text-overflow: clip; overflow: visible; }
+
+/* Keep the table inside its panel with no horizontal scroll: the two free-text
+   columns truncate with an ellipsis rather than forcing the table wider. */
+/* A value that does not fit its column fades out at the right edge instead of
+   ending in an ellipsis. The fade is the signal that there is more and that
+   hovering shows it; a value that fits gets no fade at all. The class is set
+   by JS from a real overflow measurement, so it is never applied by guess. The
+   fade ends before the cell's right padding so the last visible glyphs are not
+   swallowed by it. */
+.table td.is-clipped {
+    text-overflow: clip;
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 2.4rem), transparent calc(100% - 0.65rem));
+    mask-image: linear-gradient(90deg, #000 calc(100% - 2.4rem), transparent calc(100% - 0.65rem));
+}
+
+/* The footer hint that pairs with the fade; JS shows it only while at least
+   one cell on the page is clipped. */
+.clip-hint {
+    font-style: italic;
+}
+
+.hostname-cell, .vendor-cell, .location-cell {
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.table th {
+    background: var(--bg-tertiary);
+    font-weight: 600;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    /* Headers wrap rather than truncate. Eleven columns in sixteen languages
+       cannot all fit "MAC ADDRESS" or "VU POUR LA DERNIÈRE FOIS" on one line,
+       and a clipped header is worse than a two-line one (#47 was exactly that
+       complaint). They break between words only: a word split across lines
+       ("ПРОИЗ-ВОДИ-ТЕЛЬ") reads as damage, so a single word too long for its
+       column is shrunk by initHeaderFit in app.js instead, and only allowed
+       to break (.th-break) once it is at the smallest readable size. Headers
+       sit on the bottom line so a wrapped one does not push its neighbours'
+       text up. */
+    white-space: normal;
+    hyphens: manual;
+    overflow-wrap: normal;
+    word-break: normal;
+    vertical-align: bottom;
+    line-height: 1.3;
+    cursor: pointer;
+    user-select: none;
+    transition: var(--transition);
+}
+
+.table th.th-break {
+    overflow-wrap: anywhere;
+}
+
+/* Keep the sort arrow with the last word of its header. */
+.table th .sort-icon {
+    white-space: nowrap;
+}
+
+.table th:hover {
+    background: var(--bg-secondary);
+}
+
+.table th .sort-icon {
+    margin-inline-start: 0.3rem;
+    opacity: 0.5;
+}
+
+.table th.sorted .sort-icon {
+    opacity: 1;
+}
+
+.table tbody tr {
+    transition: var(--transition);
+}
+
+.table tbody tr:hover {
+    background: var(--bg-secondary);
+}
+
+.table tbody tr:last-child td {
+    border-bottom: none;
+}
+
+.ip-cell {
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 0.9rem;
+    font-weight: 600;
+}
+
+/* A device's routable IPv6 address, shown on its own muted line under the IPv4
+   in the IP cell for dual-stack devices. Inherits the cell's monospace font and
+   is independently click-to-copy (data-copy on the span itself). In the narrow
+   desktop column it truncates with an ellipsis, with the full address in the
+   tooltip and on copy; the wider mobile card shows more of it. */
+.ipv6-addr {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.78rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    margin-top: 0.15rem;
+}
+
+.ipv6-addr:hover {
+    color: var(--text-secondary);
+}
+
+.mac-cell {
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.time-cell {
+    color: var(--text-muted);
+    font-size: 0.85rem;
+}
+
+.status-indicator {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+    margin-inline-end: 0.5rem;
+}
+
+/* These class names must match the StatusClass values produced in
+   internal/web/handler.go: status-online, status-seen, status-offline. */
+.status-indicator.status-online {
+    background: var(--success);
+    box-shadow: 0 0 0 3px var(--success-bg);
+}
+
+.status-indicator.status-seen {
+    background: var(--warning);
+    box-shadow: 0 0 0 3px var(--warning-bg);
+}
+
+.status-indicator.status-offline {
+    background: var(--text-muted);
+}
+
+/* The status stripe is drawn inside the first cell rather than as a border on
+   the row. The table uses border-collapse, which merges a row's border with its
+   neighbours: the stripes fused into one unbroken bar down the table and bled
+   up against the header instead of marking each row. An inset shadow is not
+   part of border collapsing, so each row keeps its own mark. */
+.device-row.status-online td:first-child {
+    box-shadow: inset 3px 0 0 var(--success);
+}
+
+.device-row.status-seen td:first-child {
+    box-shadow: inset 3px 0 0 var(--warning);
+}
+
+.device-row.status-offline td:first-child {
+    box-shadow: none;
+}
+
+.hostname-cell {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.vendor-cell {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+}
+
+.label-cell {
+    font-weight: 500;
+    color: var(--accent-primary);
+    /* Labels are free text, so cap and truncate them like hostname and vendor
+       so a long one can never stretch the table past its panel. The column
+       percentage above is the real constraint at normal widths; this only binds
+       on a very wide screen. */
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.notes-indicator {
+    margin-inline-start: 0.5rem;
+    cursor: help;
+    opacity: 0.7;
+}
+
+.notes-indicator:hover {
+    opacity: 1;
+}
+
+.custom-hostname-indicator {
+    margin-inline-start: 0.35rem;
+    cursor: help;
+    opacity: 0.55;
+    vertical-align: -1px;
+}
+
+.custom-hostname-indicator:hover {
+    opacity: 1;
+}
+
+/* Action Buttons */
+.actions-cell {
+    white-space: nowrap;
+}
+
+.btn-icon {
+    background: none;
+    border: none;
+    padding: 0.5rem;
+    cursor: pointer;
+    color: var(--text-muted);
+    font-size: 1rem;
+    border-radius: var(--radius-sm);
+    transition: var(--transition);
+    line-height: 1;
+}
+
+.btn-icon:hover {
+    color: var(--text-primary);
+    background: var(--bg-tertiary);
+}
+
+.btn-icon.danger:hover {
+    color: var(--danger);
+    background: var(--danger-bg);
+}
+
+.btn-icon.success:hover {
+    color: var(--success);
+    background: var(--success-bg);
+}
+
+/* Forms */
+.input, .select {
+    padding: 0.65rem 1rem;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 0.95rem;
+    width: 100%;
+    transition: var(--transition);
+}
+
+/* Draw our own chevron. The native one is positioned by the operating system,
+   which leaves the label looking off-centre and renders differently on macOS,
+   Windows and Linux. */
+.select {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-inline-end: 2.75rem;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2394a3b8'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2.5' d='M19 9l-7 7-7-7'%3E%3C/path%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.9rem center;
+    background-size: 1rem;
+    cursor: pointer;
+}
+
+.input:focus, .select:focus {
+    outline: none;
+    border-color: var(--accent-primary);
+    /* Tinted to the active accent rather than a fixed colour, so the focus ring
+       follows whichever accent theme is chosen. */
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 22%, transparent);
+}
+
+.input::placeholder {
+    color: var(--text-muted);
+}
+
+.search-input {
+    width: 250px;
+    padding-inline-start: 2.5rem;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2394a3b8'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z'%3E%3C/path%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: 0.75rem center;
+    background-size: 1.25rem;
+}
+
+/* The Notes field in the edit-device dialog is the only textarea. Allow it to
+   grow taller but not wider: a horizontal drag would blow out the dialog
+   layout. */
+textarea.input {
+    resize: vertical;
+}
+
+/* The CIDR list editor on the Settings > Networks card: each entry is a small
+   monospace chip with a remove (x) button. */
+.cidr-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    align-items: center;
+    min-height: 1.6rem;
+}
+
+.cidr-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.2rem 0.3rem 0.2rem 0.6rem;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 0.82rem;
+}
+
+.cidr-chip button {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 1.1rem;
+    line-height: 1;
+    padding: 0 0.15rem;
+    border-radius: 4px;
+}
+
+.cidr-chip button:hover {
+    color: var(--danger);
+}
+
+/* Device-group editor on the Settings page. One row per group: the name, how
+   many devices carry it, and the rename/delete actions. The row doubles as the
+   inline rename and delete-confirm surface, so nothing shifts when either
+   opens. */
+.group-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    margin-top: 0.5rem;
+}
+
+.group-row {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.45rem 0.6rem;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    min-height: 2.35rem;
+}
+
+.group-name {
+    font-weight: 500;
+}
+
+.group-count {
+    color: var(--text-muted);
+    font-size: 0.82rem;
+}
+
+/* Push the buttons to the right edge, leaving the name and count on the left. */
+.group-actions {
+    display: flex;
+    gap: 0.4rem;
+    margin-inline-start: auto;
+}
+
+/* Webhook rows (Settings > Notifications) are group rows with more in them: a
+   name and masked URL, the events it listens for, and the last delivery. The
+   row doubles as the inline editor and the delete confirm, like a group row. */
+.webhook-row {
+    align-items: flex-start;
+    flex-wrap: wrap;
+}
+.webhook-row.confirming {
+    align-items: center;
+}
+.webhook-info {
+    min-width: 0;
+    flex: 1 1 260px;
+}
+.webhook-title,
+.webhook-last,
+.webhook-row .confirm-text {
+    overflow-wrap: anywhere;
+}
+.webhook-last.ok { color: var(--success); }
+.webhook-last.failed { color: var(--danger); }
+.webhook-actions {
+    align-items: center;
+}
+.webhook-toggle {
+    border: 1px solid var(--border-color);
+}
+.webhook-edit {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    flex: 1 1 100%;
+    min-width: 0;
+}
+.webhook-edit .input {
+    width: 100%;
+    max-width: 520px;
+}
+.webhook-edit label {
+    font-weight: 600;
+    font-size: 0.85rem;
+}
+.webhook-edit-events {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 1.2rem;
+}
+.webhook-edit-events label {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    cursor: pointer;
+    font-weight: normal;
+}
+.webhook-edit-actions {
+    display: flex;
+    gap: 0.4rem;
+    align-items: center;
+}
+
+@media (max-width: 600px) {
+    .group-row {
+        flex-wrap: wrap;
+    }
+    .group-actions {
+        margin-inline-start: 0;
+        width: 100%;
+    }
+}
+
+.form-group {
+    margin-bottom: 1.25rem;
+}
+
+.form-hint {
+    display: block;
+    margin-top: 0.4rem;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+.form-group label {
+    display: block;
+    margin-bottom: 0.5rem;
+    font-weight: 600;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+}
+
+/* Radio labels are ordinary labels, so the rule above gives each one a bottom
+   margin to stack them. The last one would otherwise push the card's bottom
+   padding out of line with the other cards. */
+.radio-group .radio-label:last-child {
+    margin-bottom: 0;
+}
+
+/* Buttons */
+.btn {
+    padding: 0.65rem 1.25rem;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 0.95rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: var(--transition);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.btn:hover {
+    background: var(--bg-tertiary);
+    transform: translateY(-1px);
+    /* A button styled as a link (<a class="btn">) otherwise inherits the
+       global a:hover colour, which turns its text the same shade as the
+       hovered background. Keep the button's own text colour. */
+    color: var(--text-primary);
+}
+
+.btn-primary {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+    color: white;
+}
+
+.btn-primary:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    /* Stay white on hover. Without this the text follows the global a:hover
+       colour and disappears into the orange background. */
+    color: white;
+}
+
+/* Help text under a button or field. The global reset zeroes margins, so
+   without this it sits flush against the control above it.
+   line-height is kept tight: a taller line box leaves invisible leading below
+   the text, which makes a card ending in help text look bottom-heavy next to
+   the card padding. */
+.form-help {
+    margin-top: 0.5rem;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+    line-height: 1.2;
+}
+
+.btn-sm {
+    padding: 0.4rem 0.85rem;
+    font-size: 0.85rem;
+}
+
+.btn-lg {
+    padding: 0.85rem 2rem;
+    font-size: 1rem;
+}
+
+.btn-ghost {
+    background: transparent;
+    border-color: transparent;
+}
+
+.btn-ghost:hover {
+    background: var(--bg-tertiary);
+}
+
+/* Group Select */
+.group-select {
+    appearance: none;
+    -webkit-appearance: none;
+    padding: 0.35rem 2rem 0.35rem 0.75rem;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-primary);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2394a3b8'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2.5' d='M19 9l-7 7-7-7'%3E%3C/path%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.6rem center;
+    background-size: 0.8rem;
+    color: var(--text-primary);
+    font-size: 0.85rem;
+    cursor: pointer;
+    transition: var(--transition);
+}
+
+.group-select:focus {
+    border-color: var(--accent-primary);
+    outline: none;
+}
+
+/* Modal */
+.modal {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.6);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+    animation: fadeIn 0.2s ease;
+}
+
+.modal-content {
+    background: var(--glass-strong);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    width: 90%;
+    max-width: 480px;
+    max-height: 90vh;
+    overflow: auto;
+    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25);
+    animation: slideUp 0.3s ease;
+}
+
+/* The snapshots modal holds lists and a diff, so it gets more room. */
+.modal-content.modal-wide {
+    max-width: 640px;
+}
+
+/* Snapshots modal: one row per saved snapshot, and a colour-coded diff. */
+.snapshot-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.5rem 0;
+    border-bottom: 1px solid var(--border-color);
+    font-size: 0.88rem;
+}
+
+.snapshot-row:last-child {
+    border-bottom: none;
+}
+
+/* Buttons inside a dense row list (snapshots, device groups) sit tighter than
+   the page-level .btn-sm defined above, so a row stays one line tall. Scoped to
+   the rows on purpose: an unscoped second .btn-sm here once overrode the
+   original for every small button on the site, silently shrinking the released
+   "Scan network", Tailscale and scan-cancel buttons. */
+.snapshot-row .btn-sm,
+.group-row .btn-sm {
+    padding: 0.25rem 0.6rem;
+    font-size: 0.8rem;
+}
+
+.diff-group-head {
+    font-weight: 700;
+    font-size: 0.85rem;
+    margin: 0.85rem 0 0.35rem;
+}
+
+.diff-added {
+    color: var(--success);
+}
+
+.diff-removed {
+    color: var(--danger);
+}
+
+.diff-changed {
+    color: var(--warning);
+}
+
+.diff-line {
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 0.82rem;
+    padding: 0.15rem 0;
+    color: var(--text-secondary);
+    word-break: break-word;
+}
+
+@keyframes slideUp {
+    from { opacity: 0; transform: translateY(20px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+.modal-header {
+    padding: 1.25rem 1.5rem;
+    border-bottom: 1px solid var(--border-color);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.modal-header h3 {
+    font-size: 1.15rem;
+    font-weight: 700;
+}
+
+.modal-close {
+    background: none;
+    border: none;
+    font-size: 1.5rem;
+    cursor: pointer;
+    color: var(--text-muted);
+    padding: 0.25rem;
+    line-height: 1;
+    transition: var(--transition);
+}
+
+.modal-close:hover {
+    color: var(--text-primary);
+}
+
+.modal-body {
+    padding: 1.5rem;
+}
+
+.modal-footer {
+    padding: 1rem 1.5rem;
+    border-top: 1px solid var(--border-color);
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.75rem;
+    background: var(--bg-secondary);
+}
+
+/* Toast */
+.toast {
+    position: fixed;
+    bottom: 2rem;
+    inset-inline-end: 2rem;
+    padding: 1rem 1.5rem;
+    background: var(--text-primary);
+    color: var(--bg-primary);
+    border-radius: var(--radius-md);
+    transform: translateY(100px);
+    opacity: 0;
+    transition: all 0.3s ease;
+    z-index: 1100;
+    font-weight: 500;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.2);
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+}
+
+.toast.show {
+    transform: translateY(0);
+    opacity: 1;
+}
+
+.toast.success {
+    background: var(--success);
+    color: white;
+}
+
+.toast.error {
+    background: var(--danger);
+    color: white;
+}
+
+/* Scan Progress */
+.scan-progress {
+    position: fixed;
+    top: 80px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--glass-strong);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    padding: 1rem 1.75rem;
+    border-radius: var(--radius-lg);
+    box-shadow: 0 10px 40px rgba(0,0,0,0.15);
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    z-index: 200;
+    border: 1px solid var(--border-color);
+    width: min(420px, calc(100vw - 2rem));
+}
+
+.scan-spinner {
+    width: 24px;
+    height: 24px;
+    border: 3px solid var(--border-color);
+    border-top-color: var(--accent-primary);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+    to { transform: rotate(360deg); }
+}
+
+.scan-progress-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1.5rem;
+}
+
+#scan-title {
+    font-weight: 600;
+}
+
+.scan-cancel {
+    background: transparent;
+    border: 1px solid var(--border-color);
+    color: var(--text-secondary);
+}
+
+.scan-cancel:hover {
+    border-color: var(--accent-primary);
+    color: var(--accent-primary);
+}
+
+.scan-bar {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--border-color);
+    overflow: hidden;
+}
+
+.scan-bar-fill {
+    height: 100%;
+    width: 0;
+    border-radius: 999px;
+    background: var(--accent-primary);
+    transition: width 0.4s ease;
+}
+
+/* A network that has never been scanned has no timing history, so there is no
+   honest percentage to show. Sweep the bar instead of inventing a number. */
+.scan-bar.indeterminate .scan-bar-fill {
+    width: 35%;
+    transition: none;
+    animation: scan-sweep 1.4s ease-in-out infinite;
+}
+
+@keyframes scan-sweep {
+    0%   { transform: translateX(-100%); }
+    100% { transform: translateX(340%); }
+}
+
+.scan-progress-hint {
+    margin-top: 0.5rem;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    line-height: 1.4;
+}
+
+.scan-progress-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1.5rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .scan-bar.indeterminate .scan-bar-fill { animation-duration: 3s; }
+    .scan-spinner { animation-duration: 2s; }
+}
+
+/* Empty State */
+.empty-state {
+    text-align: center;
+    padding: 4rem 2rem;
+    color: var(--text-muted);
+}
+
+.empty-state-icon {
+    font-size: 4rem;
+    margin-bottom: 1rem;
+    opacity: 0.5;
+}
+
+.empty-state h3 {
+    font-size: 1.25rem;
+    color: var(--text-secondary);
+    margin-bottom: 0.5rem;
+}
+
+/* Auto Refresh Toggle */
+.auto-refresh {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+}
+
+.toggle-switch {
+    position: relative;
+    width: 44px;
+    height: 24px;
+    background: var(--bg-tertiary);
+    border-radius: 12px;
+    cursor: pointer;
+    transition: var(--transition);
+}
+
+.toggle-switch.active {
+    background: var(--success);
+}
+
+/* Visible keyboard focus for the switch (it is a div role="switch"). */
+.toggle-switch:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+}
+
+.toggle-switch::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    inset-inline-start: 2px;
+    width: 20px;
+    height: 20px;
+    background: white;
+    border-radius: 50%;
+    transition: var(--transition);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+}
+
+.toggle-switch.active::after {
+    inset-inline-start: 22px;
+}
+
+/* Export Dropdown */
+.dropdown {
+    position: relative;
+}
+
+.dropdown-menu {
+    position: absolute;
+    top: 100%;
+    inset-inline-end: 0;
+    margin-top: 0.5rem;
+    background: var(--glass-strong);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    box-shadow: var(--card-shadow-lg);
+    min-width: 160px;
+    z-index: 50;
+    display: none;
+}
+
+.dropdown-menu.show {
+    display: block;
+    animation: fadeIn 0.15s ease;
+}
+
+.dropdown-item {
+    display: block;
+    padding: 0.65rem 1rem;
+    color: var(--text-primary);
+    font-size: 0.9rem;
+    transition: var(--transition);
+    cursor: pointer;
+}
+
+.dropdown-item:hover {
+    background: var(--bg-secondary);
+}
+
+/* Footer */
+.footer {
+    text-align: center;
+    padding: 2rem;
+    color: var(--text-muted);
+    font-size: 0.9rem;
+    border-top: 1px solid var(--border-color);
+    margin-top: 2rem;
+}
+
+/* Keyboard Hint */
+.kbd {
+    display: inline-block;
+    padding: 0.2rem 0.5rem;
+    font-size: 0.75rem;
+    font-family: monospace;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    color: var(--text-secondary);
+}
+
+/* Responsive */
+@media (max-width: 1024px) {
+    .main { padding: 1.5rem; }
+}
+
+/* Tablets only (phones switch to the card layout below): drop the optional
+   columns (MAC, Vendor, Label) so the rest keep room without cramming. MAC
+   went when Location arrived, on #47's narrow-first order. */
+@media (min-width: 769px) and (max-width: 1024px) {
+    .table th:nth-child(5), .table td:nth-child(5),
+    .table th:nth-child(6), .table td:nth-child(6),
+    .table th:nth-child(7), .table td:nth-child(7) { display: none; }
+}
+
+/* Discovered-devices toolbar: on a full desktop the section title sits on one
+   line with its controls (continuous-scan toggle, search, the two filters,
+   Export, Scan All) beside it. Below ~1150px those controls no longer fit next
+   to the title and wrap into three or four ragged rows. Instead, drop them onto
+   their own full-width row under the title and let the search field flex to
+   absorb the slack, so the controls stay on one tidy line down to phone widths.
+   The desktop layout above this width is left untouched. */
+@media (max-width: 1150px) {
+    .section-header {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    .section-actions {
+        flex-wrap: wrap;
+    }
+    .search-input {
+        flex: 1 1 240px;
+        width: auto;
+        min-width: 200px;
+    }
+}
+
+/* Summary strip: below full desktop width the horizontal bar's stats and status
+   chips can wrap onto two ragged rows, and where exactly depends on the content
+   (how many chips, how big the numbers), so any single "it wraps here" value is
+   fragile. Instead, well above the worst-case wrap (~1024px), the strip becomes
+   a tidy grid of bordered stat tiles with the chips and scan line beneath. On a
+   tablet the four stats sit in one clean row; on a phone they drop to the 2x2
+   grid. The horizontal bar is then only ever shown at desktop width, where it
+   always fits on one line. Kept on its own breakpoint, separate from the 768px
+   table-card one, so the strip restyles without dragging the device table into
+   card mode with it. */
+@media (max-width: 1024px) {
+    .stat-strip {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0.85rem;
+        padding: 1rem;
+    }
+    .stat-strip-main {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 0.6rem;
+        width: 100%;
+    }
+    .stat-item {
+        gap: 0.45rem;
+        padding: 0.7rem 0.85rem;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-md);
+        /* A two-word caption ("غير متصل") may take a second line inside its
+           tile on a narrow phone, but never spill out of it. */
+        flex-wrap: wrap;
+        min-width: 0;
+    }
+    .stat-item .stat-cap {
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+    .stat-sep { display: none; }
+    .stat-strip-meta {
+        justify-content: flex-start;
+        gap: 0.5rem;
+    }
+    /* Keep the status chips on the left but push the "Live / scanned X ago"
+       status to the right edge of the card. */
+    .stat-scan { margin-inline-start: auto; }
+}
+
+/* Narrow enough that four tiles in a row would be too cramped: fall back to the
+   2x2 grid. */
+@media (max-width: 600px) {
+    .stat-strip-main {
+        grid-template-columns: 1fr 1fr;
+    }
+    .stat-item {
+        padding: 0.6rem 0.65rem;
+    }
+}
+
+@media (max-width: 768px) {
+    .header { padding: 0 1rem; }
+    .header h1 { display: none; }
+    /* Room for longer words than "Dashboard" and "Settings" once translated. */
+    .header-nav { gap: 0.15rem; }
+    .nav-link { padding: 0.45rem 0.6rem; font-size: 0.85rem; white-space: nowrap; }
+    .nav-icon { padding: 0.45rem 0.35rem; }
+    .main { padding: 1rem; }
+    /* Let the toolbar controls wrap onto more lines instead of squeezing, and
+       give the search field its own full-width row above them. */
+    .section-actions { gap: 0.5rem; }
+    .search-input { flex-basis: 100%; }
+    .toast { left: 1rem; right: 1rem; bottom: 1rem; }
+
+    /* A ten-column table cannot be read on a phone, so each device becomes its
+       own card: the header row is dropped and every cell shows its field name
+       (from data-label) beside its value. No horizontal scroll, every field
+       stays visible. */
+    .table, .table tbody { display: block; }
+    .table thead { display: none; }
+    .table .device-row {
+        display: block;
+        margin-bottom: 0.75rem;
+        padding: 0.1rem 0;
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-md);
+        background: var(--bg-secondary);
+        overflow: hidden;
+    }
+    .table .device-row td {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        width: auto;
+        /* Lift the desktop truncation caps (hostname/vendor/label have a fixed
+           max-width) so every cell fills the card and its value aligns to the
+           right edge, consistently with IP, MAC and Last Seen. */
+        max-width: none;
+        padding: 0.5rem 0.9rem;
+        border-bottom: 1px solid var(--border-color);
+        text-align: end;
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
+        /* Values wrap in full here, so the desktop clipped-cell fade must never
+           apply, even if a resize races the JS that clears the class. */
+        -webkit-mask-image: none;
+        mask-image: none;
+    }
+    .clip-hint { display: none; }
+    /* A card lists only the fields the device has: a blank "Type" or
+       "Location" row says nothing. */
+    .table .device-row td.cell-empty { display: none; }
+    .table .device-row td:last-child { border-bottom: none; }
+    .table .device-row td::before {
+        content: attr(data-label);
+        flex: 0 0 auto;
+        margin-inline-end: auto;
+        font-size: 0.7rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--text-muted);
+    }
+    /* On a card the IP cell is a flex row, so let the IPv6 line wrap onto its own
+       full-width row under the IPv4 and align right with the other values,
+       instead of sitting inline beside it. The card is wide enough to show the
+       whole address. */
+    .table .device-row td.ip-cell { flex-wrap: wrap; }
+    .table .device-row td.ip-cell .ipv6-addr {
+        flex-basis: 100%;
+        max-width: 100%;
+        text-align: end;
+    }
+
+    /* The group dropdown and the action buttons sit to the right of the label. */
+    .table .device-row .group-select { width: auto; min-width: 130px; }
+    .table .device-row .actions-cell { gap: 0.5rem; }
+
+    /* Each card carries its own surface, so drop the panel's glass background,
+       border and shadow and let the cards sit directly on the page. The toolbar
+       ("Showing N devices") and the footer legend lose their fills too, so they
+       read as page content rather than a boxed panel. */
+    .table-container {
+        background: transparent;
+        -webkit-backdrop-filter: none;
+        backdrop-filter: none;
+        border: none;
+        box-shadow: none;
+        border-radius: 0;
+        overflow: visible;
+    }
+    .table-toolbar {
+        background: transparent;
+        border-bottom: none;
+        padding: 0.25rem 0.15rem 0.85rem;
+    }
+    .table-footer {
+        background: transparent;
+        border-top: none;
+        padding: 0.85rem 0.15rem;
+    }
+}
+
+/* Copy Animation */
+.copy-feedback {
+    position: fixed;
+    background: var(--text-primary);
+    color: var(--bg-primary);
+    padding: 0.5rem 1rem;
+    border-radius: var(--radius-sm);
+    font-size: 0.85rem;
+    z-index: 1200;
+    animation: copyPop 0.8s ease forwards;
+}
+
+@keyframes copyPop {
+    0% { opacity: 0; transform: translateY(10px); }
+    20% { opacity: 1; transform: translateY(0); }
+    80% { opacity: 1; }
+    100% { opacity: 0; transform: translateY(-10px); }
+}
+
+/* Alerts */
+.alert {
+    padding: 0.75rem 1rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    font-size: 0.9rem;
+    line-height: 1.45;
+}
+
+.alert-error {
+    color: var(--danger);
+    background: var(--danger-bg);
+    border-color: var(--danger);
+}
+
+.alert-warning {
+    color: var(--warning);
+    background: var(--warning-bg);
+    border-color: var(--warning);
+}
+
+.alert-success {
+    color: var(--success);
+    background: var(--success-bg);
+    border-color: var(--success);
+}
+
+/* Login Page */
+.login-body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    background: var(--bg-secondary);
+    padding: 1.5rem;
+}
+
+.login-main {
+    width: 100%;
+    max-width: 380px;
+}
+
+.login-card {
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--card-shadow-lg);
+    padding: 2.5rem 2rem;
+}
+
+.login-brand {
+    text-align: center;
+    margin-bottom: 2rem;
+}
+
+.login-logo {
+    display: block;
+    font-size: 3rem;
+    line-height: 1;
+    margin-bottom: 0.75rem;
+}
+
+.login-brand h1 {
+    font-size: 1.35rem;
+    color: var(--text-primary);
+}
+
+.login-form .form-group {
+    margin-bottom: 1.25rem;
+}
+
+.login-submit {
+    width: 100%;
+    justify-content: center;
+    padding: 0.7rem;
+    font-size: 1rem;
+}
+
+.login-card .alert {
+    margin-bottom: 1.25rem;
+}
+
+/* Setup Page */
+.setup-welcome {
+    color: var(--text-primary);
+    text-align: center;
+    font-size: 1.1rem;
+    font-weight: 600;
+    margin-bottom: 0.35rem;
+}
+
+.setup-intro {
+    color: var(--text-secondary);
+    text-align: center;
+    margin-bottom: 1.5rem;
+    line-height: 1.5;
+}
+
+.setup-note {
+    margin-top: 1.5rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--border-color);
+    color: var(--text-muted);
+    font-size: 0.85rem;
+    line-height: 1.5;
+    text-align: center;
+}
+
+/* Shown when the app has no route to a real network, so scan results cannot
+   be trusted. Deliberately prominent: the alternative is a user believing a
+   list of devices that were never there. */
+.network-warning {
+    margin-bottom: 1.5rem;
+    line-height: 1.5;
+}
+
+/* Inline icons
+ *
+ * These replaced emoji. Several emoji, including the orangutan itself and the
+ * delete icon, have no glyph in the fonts shipped with a minimal Debian or
+ * Raspberry Pi OS install, so they rendered as empty boxes on exactly the
+ * platform this app is most often installed on. */
+.icon {
+    display: inline-block;
+    vertical-align: middle;
+    flex-shrink: 0;
+}
+
+.btn-icon .icon {
+    color: var(--text-secondary);
+    transition: var(--transition);
+}
+
+.btn-icon:hover .icon {
+    color: var(--accent-primary);
+}
+
+.btn-icon.danger:hover .icon {
+    color: var(--danger);
+}
+
+.notes-indicator .icon {
+    color: var(--text-muted);
+    margin-inline-start: 0.35rem;
+}
+
+.empty-state-icon .icon {
+    color: var(--text-muted);
+}
+
+img.logo {
+    display: block;
+}
+
+img.login-logo {
+    display: block;
+    margin: 0 auto 0.75rem;
+}
+
+/* Running device total during a scan.
+ *
+ * On its own line rather than appended to the network line: with more than one
+ * network that line grew past the width of the panel and wrapped mid-sentence. */
+.scan-progress-count {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.scan-progress-count:empty {
+    display: none;
+}
+
+.scan-progress-hint:empty {
+    display: none;
+}
+
+/* Scan panel meta row.
+ *
+ * The elapsed time and estimate must never wrap: a wrapped second line is
+ * shorter than the first, which reads as stray padding on the right rather
+ * than as wrapped text. Keep it on one line and let the network name on the
+ * left give up space instead. */
+#scan-eta {
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+#scan-detail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Tailscale connect/disconnect */
+.tailscale-actions {
+    /* Same footer treatment as a plain card's scan button: sink the Tailscale
+       action group (with its message line just below) to the card's bottom. */
+    margin-top: auto;
+    display: flex;
+    gap: 0.5rem;
+}
+
+/* Feedback line under the Tailscale buttons: the sign-in link, or an error. */
+.tailscale-message {
+    margin-top: 0.75rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    line-height: 1.4;
+}
+
+.tailscale-message:empty {
+    display: none;
+}
+
+/* ---- Scrollbar: slim and unobtrusive, tinted to the theme (291 style) ---- */
+* {
+    scrollbar-width: thin;
+    scrollbar-color: var(--text-muted) transparent;
+}
+::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+}
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+::-webkit-scrollbar-thumb {
+    background: var(--text-muted);
+    border-radius: 9999px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+    background: var(--text-secondary);
+    background-clip: content-box;
+}
+
+/* No-JavaScript fallback: a full-screen, on-brand panel shown only when
+   scripting is disabled (the markup lives in a <noscript> block, so it never
+   appears when JS is on). It covers the otherwise non-functional dashboard with
+   a clear explanation and a safety note. Uses theme tokens so it matches light
+   and dark, and loads with the stylesheet regardless of JS. */
+.noscript-screen {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem;
+    background: var(--bg-primary);
+    overflow: auto;
+}
+
+.noscript-card {
+    max-width: 780px;
+    width: 100%;
+    padding: 2rem 2.25rem;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--card-shadow-lg);
+    color: var(--text-secondary);
+    text-align: start;
+}
+
+/* Header: logo beside the title/intro, so the page does not open as one tall
+   centred column. */
+.noscript-head {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+}
+
+.noscript-logo {
+    flex: 0 0 auto;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.25));
+}
+
+.noscript-card h1 {
+    margin-bottom: 0.3rem;
+    font-size: 1.4rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+}
+
+.noscript-sub {
+    line-height: 1.5;
+}
+
+.noscript-card p {
+    line-height: 1.55;
+}
+
+/* Two side-by-side choices (dashboard vs CLI); stacks on narrow screens. */
+.noscript-cols {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1rem;
+    margin-bottom: 1.25rem;
+}
+
+@media (max-width: 640px) {
+    .noscript-cols {
+        grid-template-columns: 1fr;
+    }
+}
+
+.noscript-panel {
+    padding: 1.1rem 1.2rem;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+}
+
+.noscript-panel h2 {
+    margin-bottom: 0.6rem;
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.noscript-panel p {
+    margin-bottom: 0.6rem;
+}
+
+.noscript-panel ul {
+    margin: 0 0 0.7rem 1.1rem;
+    line-height: 1.55;
+}
+
+.noscript-panel li {
+    margin-bottom: 0.2rem;
+}
+
+.noscript-action {
+    margin-bottom: 0 !important;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.noscript-action-muted {
+    margin-bottom: 0 !important;
+    font-size: 0.9em;
+}
+
+.noscript-cli {
+    margin: 0 0 0.7rem;
+    padding: 0.75rem 0.85rem;
+    background: var(--bg-tertiary);
+    border-radius: var(--radius-sm);
+    overflow-x: auto;
+}
+
+.noscript-cli code {
+    display: block;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 0.82rem;
+    line-height: 1.7;
+    color: var(--text-primary);
+    white-space: pre;
+    background: none;
+    padding: 0;
+}
+
+.noscript-safety {
+    padding: 0.8rem 1rem;
+    background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-primary));
+    border-inline-start: 3px solid var(--accent-primary);
+    border-radius: var(--radius-md);
+}
+
+.noscript-safety strong {
+    color: var(--text-primary);
+}
+
+.noscript-card code {
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    font-size: 0.85em;
+    background: var(--bg-tertiary);
+    padding: 0.1rem 0.35rem;
+    border-radius: 4px;
+}
+
+.noscript-footer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 1.25rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--border-color);
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.noscript-footer-logo {
+    flex: 0 0 auto;
+    opacity: 0.9;
+}
+
+.noscript-footer-name {
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.noscript-footer-sep {
+    color: var(--text-muted);
+    opacity: 0.6;
+}
+
+.noscript-footer a {
+    color: var(--accent-primary);
+}
+
+.noscript-footer a:hover {
+    color: var(--accent-hover);
+}
+
+/* Thanks page */
+.credits .card p {
+    line-height: 1.6;
+}
+
+.credits-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.credits-names {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.25rem;
+}
+
+.credits-code li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.75rem;
+    padding: 0.5rem 0;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.credits-code li:last-child {
+    border-bottom: none;
+}
+
+.credits-for {
+    color: var(--text-muted);
+    font-size: 0.9rem;
+}
+
+.credits-join {
+    text-align: center;
+}
+
+/* Language picker */
+.langpicker {
+    position: relative;
+    display: inline-flex;
+}
+
+.lang-glyph {
+    white-space: nowrap;
+    font-size: 0.85rem;
+    font-weight: 600;
+    line-height: 1;
+}
+
+.lang-btn {
+    background: none;
+    border: none;
+    cursor: pointer;
+    font: inherit;
+}
+
+.lang-menu {
+    position: absolute;
+    inset-inline-end: 0;
+    top: calc(100% + 0.4rem);
+    z-index: 200;
+    min-width: 13rem;
+    /* Sixteen one-line options fit a laptop screen whole; on anything shorter
+       the menu scrolls inside itself rather than running off the screen. */
+    max-height: min(80vh, 40rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0.35rem;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.lang-menu[hidden] {
+    display: none;
+}
+
+.lang-option {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    width: 100%;
+    padding: 0.4rem 0.6rem;
+    background: none;
+    border: none;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    color: var(--text-primary);
+    font: inherit;
+    text-align: start;
+}
+
+.lang-option:hover,
+.lang-option.on {
+    background: var(--bg-secondary);
+}
+
+.lang-native {
+    font-size: 0.95rem;
+}
+
+.lang-english {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+/* On the sign in and setup pages the picker is a plain link under the card. */
+.langpicker.compact {
+    display: flex;
+    justify-content: center;
+    margin-top: 1.25rem;
+}
+
+.lang-link {
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 0.85rem;
+    text-decoration: underline;
+}
+
+/* Opens downwards, centred under its link: the sign in card sits mid-screen,
+   so opening upwards could run off the top of a short screen, while below it
+   the page simply scrolls. */
+.langpicker.compact .lang-menu {
+    inset-inline-end: auto;
+    inset-inline-start: 50%;
+    transform: translateX(-50%);
+}
+
+[dir="rtl"] .langpicker.compact .lang-menu {
+    transform: translateX(50%);
+}
+
+/* Right-to-left (Arabic, Hebrew). Layout uses logical properties throughout, so
+   it mirrors on its own; these are the few things drawn at a fixed physical
+   position: the chevron in selects and the magnifier in the search box. */
+[dir="rtl"] .select {
+    background-position: left 0.9rem center;
+}
+
+[dir="rtl"] .group-select {
+    padding: 0.35rem 0.75rem 0.35rem 2rem;
+    background-position: left 0.6rem center;
+}
+
+[dir="rtl"] .search-input {
+    background-position: right 0.75rem center;
+}
+
+/* Commands and code read left to right in every language; keep them that way
+   inside a right-to-left page. */
+[dir="rtl"] .mono,
+[dir="rtl"] code,
+[dir="rtl"] pre,
+[dir="rtl"] kbd {
+    direction: ltr;
+    unicode-bidi: isolate;
+}
+
+/* Addresses, MACs, hostnames and vendor names are Latin values; in a
+   right-to-left table they are laid out left to right and clipped at their
+   own end, not their start, while still lining up with the column's right
+   edge. Labels and locations may be typed in either script, so they follow
+   their own first strong character. The card layout on a phone keeps the
+   page direction so the field names and values stay on consistent sides. */
+@media (min-width: 769px) {
+    [dir="rtl"] .table .ip-cell,
+    [dir="rtl"] .table .mac-cell,
+    [dir="rtl"] .table .hostname-cell,
+    [dir="rtl"] .table .vendor-cell {
+        direction: ltr;
+        text-align: right;
+    }
+    [dir="rtl"] .table .label-cell,
+    [dir="rtl"] .table .location-cell {
+        unicode-bidi: plaintext;
+    }
+}
+
+/* The narrowest phones: French "Tableau de bord" and German "Einstellungen"
+   need the header to give up a little more padding. */
+@media (max-width: 480px) {
+    .nav-link { padding: 0.4rem 0.45rem; font-size: 0.8rem; }
+    .theme-toggle { padding: 0.4rem 0.5rem; }
+}
+
+@media (max-width: 400px) {
+    .header { padding: 0 0.6rem; }
+    .nav-link { padding: 0.4rem 0.35rem; }
+    .nav-icon { padding: 0.4rem 0.25rem; }
+    /* Arabic "Sign out" and "Dashboard" alone fill the bar; the Thanks page
+       is linked from the footer too, so its icon is the one to give up. */
+    .nav-icon[href="/credits"] { display: none; }
+}
+
+/* Settings page: a row of links to the groups, kept in view under the header,
+   and each group's heading as a quiet divider above its sections. */
+.settings-nav {
+    /* Full window width, like the header, sticking just under it. */
+    position: sticky;
+    top: 64px;
+    z-index: 50;
+    background: var(--glass-strong);
+    backdrop-filter: var(--blur);
+    -webkit-backdrop-filter: var(--blur);
+    border-bottom: 1px solid var(--border-color);
+}
+.settings-nav-inner {
+    /* Same width and side padding as .main, so the links line up with the
+       content below. */
+    max-width: 1600px;
+    margin: 0 auto;
+    padding: 0.6rem 2rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+@media (max-width: 1024px) {
+    .settings-nav-inner { padding: 0.6rem 1.5rem; }
+}
+@media (max-width: 768px) {
+    .settings-nav-inner { padding: 0.6rem 1rem; }
+}
+.settings-nav a {
+    padding: 0.35rem 0.8rem;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background: var(--bg-primary);
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.settings-nav a:hover {
+    color: var(--accent-primary);
+    border-color: var(--accent-primary);
+}
+
+.settings-group {
+    /* Where a jump from the link row lands is set by the page script, which
+       measures the header and link row (the row wraps on narrow screens) and
+       sets the page's scroll-padding-top to just below them. */
+    margin-bottom: 2.5rem;
+}
+
+.settings-group-title {
+    font-size: 0.8rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    padding-bottom: 0.5rem;
+    margin-bottom: 1.25rem;
+    border-bottom: 1px solid var(--border-color);
+}
+
+/* Long values in help text (a webhook URL, a path) wrap anywhere rather than
+   push a phone-width page sideways. */
+.form-help code,
+.form-help .mono {
+    overflow-wrap: anywhere;
+}

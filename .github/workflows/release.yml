@@ -1,0 +1,832 @@
+name: Release
+
+on:
+  # Publishing a release on the GitHub Releases page builds and attaches
+  # everything. This is the only automatic trigger: a tag push used to start a
+  # second, identical run, which with code signing meant two signing requests
+  # (and two approvals) per release and two runs uploading the same files.
+  release:
+    types: [published]
+  # Manual rebuild for an existing tag, from the Actions tab, without deleting
+  # or recreating the release.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach (e.g. v3.1.3)'
+        required: true
+      # Builds every binary from the tag and signs the Windows exe with
+      # SignPath's test certificate, then stops: no Docker images, nothing
+      # attached to a release, no tap or bucket update. For checking the
+      # signing setup without publishing anything.
+      sign_test:
+        description: 'Test signing only (publishes nothing)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+  # The SignPath action reads the Windows build artifact and this run's details.
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            suffix: linux-amd64
+          - goos: linux
+            goarch: arm64
+            suffix: linux-arm64
+          - goos: linux
+            goarch: arm
+            goarm: "7"
+            suffix: linux-arm
+          - goos: darwin
+            goarch: amd64
+            suffix: darwin-amd64
+          - goos: darwin
+            goarch: arm64
+            suffix: darwin-arm64
+          - goos: windows
+            goarch: amd64
+            suffix: windows-amd64
+            ext: .exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # For a manual run, check out the tag that was entered; otherwise the
+          # tag that triggered the workflow.
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+
+      - name: Get version from tag
+        id: version
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF#refs/tags/}"; fi
+          echo "VERSION=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      # Windows shows these on the file's Properties > Details tab, and code
+      # signing checks the product name and version against them. Go embeds
+      # nothing by default, so build a resource file next to main.go for the
+      # Windows build only; go build picks it up from there. A pre-release tag
+      # (4.0.1-beta.1) is fine as the product version, but the file version
+      # must be four numbers, so it drops the suffix.
+      - name: Embed Windows version info
+        if: matrix.goos == 'windows'
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          go run github.com/tc-hib/go-winres@v0.3.3 simply \
+            --arch ${{ matrix.goarch }} \
+            --manifest none \
+            --out cmd/orangutan/rsrc \
+            --product-name "LAN Orangutan" \
+            --product-version "${VERSION}" \
+            --file-version "${VERSION%%-*}.0" \
+            --file-description "Network discovery and device tracking tool" \
+            --copyright "Copyright (c) 2024 291 Group" \
+            --original-filename "orangutan-${{ matrix.suffix }}${{ matrix.ext }}"
+
+      - name: Build binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          COMMIT=$(git rev-parse --short HEAD)
+          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          LDFLAGS="-s -w \
+            -X 'github.com/291-Group/LAN-Orangutan/internal/cli.Version=${VERSION}' \
+            -X 'github.com/291-Group/LAN-Orangutan/internal/cli.Commit=${COMMIT}' \
+            -X 'github.com/291-Group/LAN-Orangutan/internal/cli.BuildDate=${BUILD_DATE}'"
+
+          go build -trimpath -ldflags "${LDFLAGS}" -o orangutan-${{ matrix.suffix }}${{ matrix.ext }} ./cmd/orangutan
+
+      - name: Upload artifact
+        if: matrix.goos != 'windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: orangutan-${{ matrix.suffix }}
+          path: orangutan-${{ matrix.suffix }}${{ matrix.ext }}
+
+      # Windows: the exe is signed through SignPath before it reaches the
+      # release, so the zip, SHA256SUMS.txt and the Scoop hash are all made from
+      # the signed file. The unsigned build goes up under a name the release job
+      # does not download (it takes only orangutan-*), SignPath signs it, and the
+      # signed exe goes up under the usual name.
+      #
+      # A pre-release tag (4.0.1-beta.1) or a manual test-signing run uses the
+      # test certificate and needs no approval. A release tag uses the release certificate and waits for an
+      # approval in SignPath, so the timeout is long enough to approve it; if it
+      # is not approved, the build fails rather than shipping an unsigned exe.
+      - name: Upload unsigned Windows binary for signing
+        id: upload-unsigned
+        if: matrix.goos == 'windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-${{ matrix.suffix }}
+          path: orangutan-${{ matrix.suffix }}${{ matrix.ext }}
+
+      - name: Sign Windows binary (SignPath)
+        if: matrix.goos == 'windows'
+        uses: SignPath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: d353e231-a598-4939-beda-31d904f3aa87
+          project-slug: LAN-Orangutan
+          signing-policy-slug: ${{ (inputs.sign_test || contains(steps.version.outputs.VERSION, '-')) && 'test-signing' || 'release-signing' }}
+          artifact-configuration-slug: initial
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+          # Must match the version built into the exe; SignPath checks it.
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.VERSION) }}
+
+      - name: Check the Windows binary is signed
+        if: matrix.goos == 'windows'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osslsigncode
+          osslsigncode extract-signature -in signed/orangutan-${{ matrix.suffix }}${{ matrix.ext }} -out signature.der
+          echo "Signature present ($(stat -c %s signature.der) bytes)"
+
+      - name: Upload signed Windows binary
+        if: matrix.goos == 'windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: orangutan-${{ matrix.suffix }}
+          path: signed/orangutan-${{ matrix.suffix }}${{ matrix.ext }}
+
+  docker:
+    if: ${{ !inputs.sign_test }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # For a manual run, check out the tag that was entered; otherwise the
+          # tag that triggered the workflow.
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Get version from tag
+        id: version
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF#refs/tags/}"; fi
+          echo "VERSION=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # A pre-release (4.0.1-beta.1) gets only its own version tag. Tagging it
+      # latest would hand the beta to everyone pulling latest, including
+      # auto-updaters, the same way the tap and bucket step holds it back.
+      - name: Prepare image tags
+        id: image
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          GHCR="ghcr.io/${GITHUB_REPOSITORY,,}"
+          HUB="docker.io/291group/lan-orangutan"
+          {
+            echo "tags<<EOF"
+            echo "${GHCR}:${VERSION}"
+            echo "${HUB}:${VERSION}"
+            case "$VERSION" in
+              *-*) ;;
+              *) echo "${GHCR}:latest"; echo "${HUB}:latest" ;;
+            esac
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.VERSION }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ github.event.repository.updated_at }}
+          tags: ${{ steps.image.outputs.tags }}
+
+  release:
+    needs: build
+    if: ${{ !inputs.sign_test }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # For a manual run, check out the tag that was entered; otherwise the
+          # tag that triggered the workflow.
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Get version from tag
+        id: version
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF#refs/tags/}"; fi
+          echo "VERSION=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          # Only the release binaries; skips unsigned-* (the Windows build
+          # before signing).
+          pattern: orangutan-*
+
+      - name: Debug - Show downloaded artifacts
+        run: |
+          echo "=== Contents of dist/ ==="
+          ls -la dist/
+          echo "=== Contents of each artifact directory ==="
+          for dir in dist/orangutan-*/; do
+            echo "--- $dir ---"
+            ls -la "$dir"
+          done
+
+      - name: Prepare release files
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          cd dist
+
+          # Process each artifact directory
+          for dir in orangutan-*/; do
+            [ -d "$dir" ] || continue
+
+            dir_name="${dir%/}"
+            echo "Processing: $dir_name"
+
+            # Get the binary file (should be only one file in the directory)
+            binary_path=$(find "$dir" -type f | head -1)
+            binary_name=$(basename "$binary_path")
+
+            echo "  Found binary: $binary_name"
+
+            # Move binary to temp location first to avoid path conflicts
+            mv "$binary_path" "../${binary_name}.tmp"
+            rm -rf "$dir"
+            mv "../${binary_name}.tmp" "./$binary_name"
+
+            # Create archive
+            if [[ "$binary_name" == *.exe ]]; then
+              echo "  Creating zip: ${binary_name%.exe}.zip"
+              zip "${binary_name%.exe}.zip" "$binary_name"
+            else
+              echo "  Creating tar.gz: ${binary_name}.tar.gz"
+              # The artifact upload and download drop the execute bit, so set
+              # it again; without it the extracted binary will not run.
+              chmod +x "$binary_name"
+              tar -czvf "${binary_name}.tar.gz" "$binary_name"
+            fi
+          done
+
+          echo "=== Final dist/ contents ==="
+          ls -la
+
+      # Bundle for the install.sh route: the binaries for each Linux
+      # architecture, the service unit and the installer. Previous releases also
+      # shipped a separate Python and PHP implementation here; that has been
+      # removed, and install.sh now installs the binary.
+      - name: Create install archive
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          ARCHIVE_NAME="lan-orangutan-${VERSION}"
+
+          mkdir -p "dist/${ARCHIVE_NAME}"
+
+          cp -r systemd "dist/${ARCHIVE_NAME}/"
+          cp install.sh "dist/${ARCHIVE_NAME}/"
+          cp uninstall.sh "dist/${ARCHIVE_NAME}/"
+          cp config.example.ini "dist/${ARCHIVE_NAME}/"
+          cp README.md "dist/${ARCHIVE_NAME}/"
+          cp SECURITY.md "dist/${ARCHIVE_NAME}/"
+          cp LICENSE "dist/${ARCHIVE_NAME}/" 2>/dev/null || true
+          chmod +x "dist/${ARCHIVE_NAME}/install.sh" "dist/${ARCHIVE_NAME}/uninstall.sh"
+
+          # install.sh picks the one matching the machine it runs on.
+          for arch in amd64 arm64 arm; do
+            cp "dist/orangutan-linux-${arch}" "dist/${ARCHIVE_NAME}/"
+          done
+
+          cd dist
+          tar -czf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
+          rm -rf "${ARCHIVE_NAME}"
+
+      - name: Build .deb package
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          PKG_NAME="lan-orangutan"
+
+          # Build for each architecture
+          for arch_info in "amd64:linux-amd64" "arm64:linux-arm64" "armhf:linux-arm"; do
+            DEB_ARCH="${arch_info%%:*}"
+            BIN_SUFFIX="${arch_info##*:}"
+            PKG_DIR="dist/${PKG_NAME}_${VERSION}_${DEB_ARCH}"
+
+            # Create package structure
+            mkdir -p "${PKG_DIR}/DEBIAN"
+            mkdir -p "${PKG_DIR}/usr/local/bin"
+            mkdir -p "${PKG_DIR}/etc/lan-orangutan"
+            mkdir -p "${PKG_DIR}/var/lib/lan-orangutan"
+            mkdir -p "${PKG_DIR}/lib/systemd/system"
+
+            # Copy binary
+            cp "dist/orangutan-${BIN_SUFFIX}" "${PKG_DIR}/usr/local/bin/orangutan"
+            chmod 755 "${PKG_DIR}/usr/local/bin/orangutan"
+
+            # Copy config
+            cp config.example.ini "${PKG_DIR}/etc/lan-orangutan/config.ini"
+
+            # Create systemd service for Go version
+            cat > "${PKG_DIR}/lib/systemd/system/lan-orangutan.service" << EOF
+          [Unit]
+          Description=LAN Orangutan Network Discovery
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/orangutan serve
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+            # Create control file
+            cat > "${PKG_DIR}/DEBIAN/control" << EOF
+          Package: lan-orangutan
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Depends: nmap
+          Maintainer: 291 Group <info@291group.com>
+          Description: LAN Orangutan - Network Discovery Tool
+           A lightweight network discovery and device tracking tool
+           with a web dashboard and CLI. Discover devices on your
+           local network, track online/offline status, and organize
+           with labels and groups.
+          Homepage: https://github.com/291-Group/LAN-Orangutan
+          EOF
+
+            # Create postinst script
+            cat > "${PKG_DIR}/DEBIAN/postinst" << 'POSTINST'
+          #!/bin/bash
+          set -e
+          systemctl daemon-reload
+          systemctl enable lan-orangutan
+          echo ""
+          echo "LAN Orangutan installed successfully!"
+          echo ""
+          echo "Start the service with: sudo systemctl start lan-orangutan"
+          echo "Access the web UI at: http://localhost:291"
+          echo ""
+          POSTINST
+            chmod 755 "${PKG_DIR}/DEBIAN/postinst"
+
+            # Create prerm script
+            cat > "${PKG_DIR}/DEBIAN/prerm" << 'PRERM'
+          #!/bin/bash
+          set -e
+          systemctl stop lan-orangutan 2>/dev/null || true
+          systemctl disable lan-orangutan 2>/dev/null || true
+          PRERM
+            chmod 755 "${PKG_DIR}/DEBIAN/prerm"
+
+            # Create postrm script
+            cat > "${PKG_DIR}/DEBIAN/postrm" << 'POSTRM'
+          #!/bin/bash
+          set -e
+          systemctl daemon-reload
+          POSTRM
+            chmod 755 "${PKG_DIR}/DEBIAN/postrm"
+
+            # Create conffiles
+            echo "/etc/lan-orangutan/config.ini" > "${PKG_DIR}/DEBIAN/conffiles"
+
+            # Build the package
+            dpkg-deb --build "${PKG_DIR}"
+          done
+
+      - name: Build .rpm package
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          sudo apt-get update && sudo apt-get install -y rpm
+
+          # Build for each architecture
+          for arch_info in "x86_64:linux-amd64" "aarch64:linux-arm64"; do
+            RPM_ARCH="${arch_info%%:*}"
+            BIN_SUFFIX="${arch_info##*:}"
+
+            # Create RPM build structure
+            mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+            mkdir -p "rpmbuild/BUILDROOT/lan-orangutan-${VERSION}-1.${RPM_ARCH}"
+
+            BUILDROOT="rpmbuild/BUILDROOT/lan-orangutan-${VERSION}-1.${RPM_ARCH}"
+            mkdir -p "${BUILDROOT}/usr/local/bin"
+            mkdir -p "${BUILDROOT}/etc/lan-orangutan"
+            mkdir -p "${BUILDROOT}/var/lib/lan-orangutan"
+            mkdir -p "${BUILDROOT}/usr/lib/systemd/system"
+
+            # Copy binary
+            cp "dist/orangutan-${BIN_SUFFIX}" "${BUILDROOT}/usr/local/bin/orangutan"
+            chmod 755 "${BUILDROOT}/usr/local/bin/orangutan"
+
+            # Copy config
+            cp config.example.ini "${BUILDROOT}/etc/lan-orangutan/config.ini"
+
+            # Create systemd service
+            cat > "${BUILDROOT}/usr/lib/systemd/system/lan-orangutan.service" << EOF
+          [Unit]
+          Description=LAN Orangutan Network Discovery
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/orangutan serve
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+            # Create spec file
+            cat > "rpmbuild/SPECS/lan-orangutan.spec" << EOF
+          Name:           lan-orangutan
+          Version:        ${VERSION}
+          Release:        1
+          Summary:        Network Discovery Tool
+          License:        MIT
+          URL:            https://github.com/291-Group/LAN-Orangutan
+          Requires:       nmap
+
+          %description
+          A lightweight network discovery and device tracking tool
+          with a web dashboard and CLI.
+
+          %files
+          /usr/local/bin/orangutan
+          %config(noreplace) /etc/lan-orangutan/config.ini
+          /usr/lib/systemd/system/lan-orangutan.service
+          %dir /var/lib/lan-orangutan
+          %dir /etc/lan-orangutan
+
+          %post
+          systemctl daemon-reload
+          systemctl enable lan-orangutan
+
+          %preun
+          systemctl stop lan-orangutan 2>/dev/null || true
+          systemctl disable lan-orangutan 2>/dev/null || true
+
+          %postun
+          systemctl daemon-reload
+          EOF
+
+            # Build RPM
+            rpmbuild --define "_topdir $(pwd)/rpmbuild" \
+                     --define "_arch ${RPM_ARCH}" \
+                     --target "${RPM_ARCH}" \
+                     -bb "rpmbuild/SPECS/lan-orangutan.spec"
+
+            # Move to dist
+            cp rpmbuild/RPMS/${RPM_ARCH}/*.rpm dist/ 2>/dev/null || true
+
+            # Clean up for next iteration
+            rm -rf rpmbuild
+          done
+
+      - name: Build Alpine .apk package
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+
+          # Build for x86_64 only (most common Alpine use case)
+          mkdir -p apk-build
+          cd apk-build
+
+          # Create package directory structure
+          mkdir -p pkg/usr/local/bin
+          mkdir -p pkg/etc/lan-orangutan
+          mkdir -p pkg/var/lib/lan-orangutan
+          mkdir -p pkg/etc/init.d
+
+          # Copy binary
+          cp "../dist/orangutan-linux-amd64" "pkg/usr/local/bin/orangutan"
+          chmod 755 "pkg/usr/local/bin/orangutan"
+
+          # Copy config
+          cp ../config.example.ini "pkg/etc/lan-orangutan/config.ini"
+
+          # Create OpenRC init script (Alpine uses OpenRC, not systemd)
+          cat > "pkg/etc/init.d/lan-orangutan" << 'INITSCRIPT'
+          #!/sbin/openrc-run
+
+          name="lan-orangutan"
+          description="LAN Orangutan Network Discovery"
+          command="/usr/local/bin/orangutan"
+          command_args="serve"
+          command_background="yes"
+          pidfile="/run/${RC_SVCNAME}.pid"
+
+          depend() {
+              need net
+              after firewall
+          }
+          INITSCRIPT
+          chmod 755 "pkg/etc/init.d/lan-orangutan"
+
+          # Create APKBUILD info file (note: .PKGINFO is a file, not a directory)
+          cat > "pkg/.PKGINFO" << EOF
+          pkgname = lan-orangutan
+          pkgver = ${VERSION}-r0
+          pkgdesc = Network Discovery Tool
+          url = https://github.com/291-Group/LAN-Orangutan
+          size = $(du -sb pkg | cut -f1)
+          arch = x86_64
+          license = MIT
+          depend = nmap
+          EOF
+
+          # Create the package (simple tar.gz with specific structure)
+          cd pkg
+          tar -czvf "../../dist/lan-orangutan-${VERSION}-r0.apk" .
+          cd ../..
+          rm -rf apk-build
+
+      - name: Create Homebrew formula
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+
+          # Calculate SHA256 for macOS binaries
+          SHA_AMD64=$(sha256sum dist/orangutan-darwin-amd64.tar.gz | cut -d' ' -f1)
+          SHA_ARM64=$(sha256sum dist/orangutan-darwin-arm64.tar.gz | cut -d' ' -f1)
+
+          cat > dist/lan-orangutan.rb << EOF
+          class LanOrangutan < Formula
+            desc "Network discovery and device tracking tool"
+            homepage "https://github.com/291-Group/LAN-Orangutan"
+            license "MIT"
+
+            depends_on "nmap"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/291-Group/LAN-Orangutan/releases/download/v${VERSION}/orangutan-darwin-arm64.tar.gz"
+                sha256 "${SHA_ARM64}"
+              else
+                url "https://github.com/291-Group/LAN-Orangutan/releases/download/v${VERSION}/orangutan-darwin-amd64.tar.gz"
+                sha256 "${SHA_AMD64}"
+              end
+            end
+
+            def install
+              bin.install "orangutan-darwin-arm64" => "orangutan" if Hardware::CPU.arm?
+              bin.install "orangutan-darwin-amd64" => "orangutan" unless Hardware::CPU.arm?
+
+              # Create config directory
+              (etc/"lan-orangutan").mkpath
+              (var/"lib/lan-orangutan").mkpath
+            end
+
+            service do
+              run [opt_bin/"orangutan", "serve"]
+              keep_alive true
+              working_dir var/"lib/lan-orangutan"
+              log_path var/"log/lan-orangutan.log"
+              error_log_path var/"log/lan-orangutan.log"
+            end
+
+            test do
+              system "#{bin}/orangutan", "version"
+            end
+          end
+          EOF
+
+      - name: Create Scoop manifest (Windows)
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          SHA_WIN=$(sha256sum dist/orangutan-windows-amd64.zip | cut -d' ' -f1)
+
+          cat > dist/lan-orangutan.json << EOF
+          {
+              "version": "${VERSION}",
+              "description": "Network discovery and device tracking tool",
+              "homepage": "https://github.com/291-Group/LAN-Orangutan",
+              "license": "MIT",
+              "architecture": {
+                  "64bit": {
+                      "url": "https://github.com/291-Group/LAN-Orangutan/releases/download/v${VERSION}/orangutan-windows-amd64.zip",
+                      "hash": "${SHA_WIN}"
+                  }
+              },
+              "bin": "orangutan-windows-amd64.exe",
+              "checkver": "github",
+              "autoupdate": {
+                  "architecture": {
+                      "64bit": {
+                          "url": "https://github.com/291-Group/LAN-Orangutan/releases/download/v\$version/orangutan-windows-amd64.zip"
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Create AUR PKGBUILD (Arch Linux)
+        run: |
+          VERSION=${{ steps.version.outputs.VERSION }}
+          SHA_AMD64=$(sha256sum dist/orangutan-linux-amd64.tar.gz | cut -d' ' -f1)
+
+          cat > dist/PKGBUILD << EOF
+          # Maintainer: 291 Group <info@291group.com>
+          pkgname=lan-orangutan
+          pkgver=${VERSION}
+          pkgrel=1
+          pkgdesc="Network discovery and device tracking tool"
+          arch=('x86_64')
+          url="https://github.com/291-Group/LAN-Orangutan"
+          license=('MIT')
+          depends=('nmap')
+          source=("https://github.com/291-Group/LAN-Orangutan/releases/download/v\${pkgver}/orangutan-linux-amd64.tar.gz")
+          sha256sums=('${SHA_AMD64}')
+
+          package() {
+              install -Dm755 orangutan-linux-amd64 "\${pkgdir}/usr/bin/orangutan"
+              install -Dm644 /dev/stdin "\${pkgdir}/usr/lib/systemd/system/lan-orangutan.service" << SYSTEMD
+          [Unit]
+          Description=LAN Orangutan Network Discovery
+          After=network.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/bin/orangutan serve
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          SYSTEMD
+              install -dm755 "\${pkgdir}/etc/lan-orangutan"
+              install -dm755 "\${pkgdir}/var/lib/lan-orangutan"
+          }
+          EOF
+
+      - name: Debug - List all release files
+        run: |
+          echo "=== All files in dist/ before release ==="
+          ls -la dist/
+          echo ""
+          echo "=== tar.gz files ==="
+          ls -la dist/*.tar.gz 2>/dev/null || echo "No tar.gz files"
+          echo ""
+          echo "=== zip files ==="
+          ls -la dist/*.zip 2>/dev/null || echo "No zip files"
+          echo ""
+          echo "=== deb files ==="
+          ls -la dist/*.deb 2>/dev/null || echo "No deb files"
+          echo ""
+          echo "=== rpm files ==="
+          ls -la dist/*.rpm 2>/dev/null || echo "No rpm files"
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.zip *.deb *.rpm *.apk 2>/dev/null > SHA256SUMS.txt || true
+          echo "=== SHA256SUMS.txt contents ==="
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          # Attach to the right release whether triggered by a tag, a release,
+          # or a manual run.
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.deb
+            dist/*.rpm
+            dist/*.apk
+            dist/*.rb
+            dist/*.json
+            dist/PKGBUILD
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          draft: false
+          # A tag with a hyphen (v3.4.2-beta.1) is a pre-release. Without this
+          # it would publish as a normal release and GitHub would mark it
+          # "Latest" on the repository front page, above the real one. Evaluates
+          # to false for an ordinary tag, so release behaviour is unchanged.
+          prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Publish the Homebrew formula and Scoop manifest into the org's shared
+      # tap and bucket, so `brew install 291-group/tap/lan-orangutan` and
+      # `scoop install lan-orangutan` pick up this release. Both repositories
+      # are shared with LAN Sheriff. Each product owns one file by name
+      # (Sheriff a cask, this a formula), so the only thing that can collide is
+      # the push itself, which is handled below.
+      #
+      # Deliberately after the release exists: the formula and manifest point at
+      # this release's download URLs, which must resolve before anyone installs.
+      # Deliberately unable to block the release: with no TAP_TOKEN secret the
+      # step says so and stops, and a failure here leaves the release already
+      # published, so the fix is to re-run this job, not to re-release.
+      - name: Publish to Homebrew tap and Scoop bucket
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION=${{ steps.version.outputs.VERSION }}
+
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "TAP_TOKEN secret is not set; skipping the tap and bucket update."
+            echo "Add it under Settings > Secrets and variables > Actions to enable this step."
+            exit 0
+          fi
+
+          # A pre-release tag (v3.4.2-beta.1) must not reach the channels people
+          # install from. Report what would change and stop short of committing.
+          case "$TAG" in
+            *-*) PUBLIC=false ;;
+            *)   PUBLIC=true ;;
+          esac
+
+          git config --global user.name "291 Group release"
+          git config --global user.email "info@291group.com"
+
+          publish() {   # repo, source file, destination path
+            local repo=$1 src=$2 dst=$3
+            local dir="$RUNNER_TEMP/$repo"
+            # The clone is the real test of the token: wrong scope, wrong
+            # repository or an expired token all fail here, plainly.
+            git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/291-Group/${repo}.git" "$dir"
+            mkdir -p "$dir/$(dirname "$dst")"
+            cp "$src" "$dir/$dst"
+            ( cd "$dir"
+              git add "$dst"
+              if git diff --cached --quiet; then
+                echo "  $repo already has $VERSION"
+                return
+              fi
+              if [ "$PUBLIC" != "true" ]; then
+                echo "  $repo would be updated to $VERSION; not committing, this is a pre-release"
+                git --no-pager diff --cached --stat | sed 's/^/    /'
+                return
+              fi
+              git commit -m "lan-orangutan $VERSION"
+              # These repositories are shared, so the push can lose a race: if
+              # the other product commits between our clone and our push, the
+              # push is rejected as non-fast-forward. Our change is a single
+              # file nobody else touches, so a rebase is never a merge decision.
+              pushed=0
+              for attempt in 1 2 3; do
+                if git push; then pushed=1; break; fi
+                echo "  $repo: push rejected on attempt $attempt, rebasing onto what landed first"
+                git pull --rebase --quiet || true
+              done
+              if [ "$pushed" -ne 1 ]; then
+                echo "::error::$repo: could not push after three attempts"
+                exit 1
+              fi
+              echo "  $repo updated to $VERSION"
+            )
+          }
+
+          publish homebrew-tap dist/lan-orangutan.rb   Formula/lan-orangutan.rb
+          publish scoop-bucket dist/lan-orangutan.json bucket/lan-orangutan.json
