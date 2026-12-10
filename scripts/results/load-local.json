@@ -1,0 +1,25 @@
+{
+  "base_url": "http://127.0.0.1:8080/api/v1",
+  "devices": 200,
+  "rounds": 20,
+  "wall_seconds": 1.054,
+  "refresh_status": {
+    "200": 4000
+  },
+  "login_status": {
+    "200": 200
+  },
+  "latency_ms": {
+    "avg": 46.25,
+    "p50": 38.227,
+    "p95": 120.757,
+    "p99": 206.11,
+    "p999": 313.122,
+    "max": 383.301
+  },
+  "session_count": 200,
+  "redis_error": null,
+  "errors": [],
+  "passed": true,
+  "failures": []
+}

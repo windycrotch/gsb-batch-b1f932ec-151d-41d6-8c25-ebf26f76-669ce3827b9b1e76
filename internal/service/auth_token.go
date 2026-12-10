@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 
 	"lauth/internal/model"
 	"lauth/internal/repository"
@@ -12,34 +11,52 @@ import (
 type authTokenService struct {
 	userRepo     repository.UserRepository
 	tokenService TokenService
+	profileCache *userProfileCache
 }
 
 // newAuthTokenService 创建令牌管理服务实例
 func newAuthTokenService(
 	userRepo repository.UserRepository,
 	tokenService TokenService,
+	profileCache *userProfileCache,
 ) *authTokenService {
 	return &authTokenService{
 		userRepo:     userRepo,
 		tokenService: tokenService,
+		profileCache: profileCache,
 	}
+}
+
+// loadUserForRefresh 优先读登录预热的短 TTL 档案缓存，未命中回源数据库并回填。
+func (s *authTokenService) loadUserForRefresh(ctx context.Context, userID string) (*model.User, error) {
+	if u := s.profileCache.Get(userID); u != nil {
+		return u, nil
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if user != nil {
+		s.profileCache.Set(user)
+	}
+	return user, nil
 }
 
 // RefreshToken 刷新访问令牌
 func (s *authTokenService) RefreshToken(ctx context.Context, refreshToken string) (*model.ExtendedLoginResponse, error) {
-	// 使用TokenService刷新令牌
+	// 使用TokenService刷新令牌（原子轮换 + 设备会话 CAS）
 	tokenPair, err := s.tokenService.RefreshToken(ctx, refreshToken)
 	if err != nil {
 		return nil, err
 	}
 
-	// 获取用户信息
+	// 获取用户信息（用新刷新令牌的声明，其设备维度与原会话一致）
 	claims, err := s.tokenService.ValidateToken(ctx, tokenPair.RefreshToken, model.RefreshToken)
 	if err != nil {
 		return nil, err
 	}
 
-	user, err := s.userRepo.GetByID(ctx, claims.UserID)
+	user, err := s.loadUserForRefresh(ctx, claims.UserID)
 	if err != nil {
 		return nil, err
 	}
@@ -72,25 +89,8 @@ func (s *authTokenService) RefreshToken(ctx context.Context, refreshToken string
 	}, nil
 }
 
-// Logout 用户登出
+// Logout 用户登出：按访问令牌中的“应用+用户+设备”定位会话，
+// 原子作废该设备的访问令牌与刷新令牌，并收敛刷新/登出并发状态。
 func (s *authTokenService) Logout(ctx context.Context, accessToken string) error {
-	// 验证并吊销访问令牌
-	claims, err := s.tokenService.ValidateToken(ctx, accessToken, model.AccessToken)
-	if err != nil {
-		return err
-	}
-
-	// 吊销访问令牌
-	if err := s.tokenService.RevokeToken(ctx, accessToken, model.AccessToken); err != nil {
-		return err
-	}
-
-	// 获取并吊销关联的刷新令牌
-	refreshKey := fmt.Sprintf("refresh_token:%s", claims.UserID)
-	refreshToken, err := s.tokenService.(*tokenService).redis.Get(ctx, refreshKey)
-	if err == nil && refreshToken != "" {
-		_ = s.tokenService.RevokeToken(ctx, refreshToken, model.RefreshToken)
-	}
-
-	return nil
+	return s.tokenService.LogoutDevice(ctx, accessToken)
 }

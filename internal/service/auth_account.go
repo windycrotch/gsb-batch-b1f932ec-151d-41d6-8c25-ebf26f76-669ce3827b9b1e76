@@ -23,6 +23,11 @@ type authAccountService struct {
 	locationSvc       LoginLocationService
 	superAdminService SuperAdminService
 	db                *gorm.DB
+	// verifyLocks 串行化同一 应用+用户+动作 的验证会话编排，
+	// 避免同账号并发登录时验证会话“删除-重建”相互踩踏。
+	verifyLocks *KeyedMutex
+	// profileCache 登录时预热用户档案，供刷新热路径短 TTL 读取。
+	profileCache *userProfileCache
 }
 
 // newAuthAccountService 创建认证账号服务实例
@@ -35,6 +40,7 @@ func newAuthAccountService(
 	locationSvc LoginLocationService,
 	superAdminService SuperAdminService,
 	db *gorm.DB,
+	profileCache *userProfileCache,
 ) *authAccountService {
 	return &authAccountService{
 		userRepo:          userRepo,
@@ -45,6 +51,8 @@ func newAuthAccountService(
 		locationSvc:       locationSvc,
 		superAdminService: superAdminService,
 		db:                db,
+		verifyLocks:       NewKeyedMutex(),
+		profileCache:      profileCache,
 	}
 }
 
@@ -249,8 +257,9 @@ func (s *authAccountService) Register(ctx context.Context, appID string, req *mo
 		}
 	}
 
-	// 验证完成，生成token
-	tokenPair, err := s.tokenService.GenerateTokenPair(ctx, user, "read")
+	// 验证完成，生成token（按注册请求中的设备标识建立独立设备会话）
+	s.profileCache.Set(user)
+	tokenPair, err := s.tokenService.GenerateTokenPair(ctx, user, "read", req.DeviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -317,34 +326,62 @@ func (s *authAccountService) Login(ctx context.Context, appID string, req *model
 	log.Printf("[DEBUG] 是否跳过验证: %v (IsSuperAdmin=%v, IsFirstLogin=%v)",
 		skipVerification, user.IsSuperAdmin, user.IsFirstLogin)
 
+	// 没有任何启用且适用于 login 的插件时（默认部署/压测场景），
+	// 不创建验证会话、不做会话清理——该子系统的“删旧会话+建新会话”
+	// 模型在同账号高并发登录时会相互踩踏，且空流程本就无副作用。
 	if !skipVerification {
-		vCtx := s.buildVerificationContext(appID, user.ID, "login", req)
-		session, plugins, verifyStatus, err := s.handleVerification(ctx, vCtx)
+		contextMap := map[string]interface{}{
+			"ip":          req.ClientIP,
+			"device_id":   req.DeviceID,
+			"device_type": req.DeviceType,
+			"user_agent":  req.UserAgent,
+		}
+
+		// 只读地先判断是否真的需要插件验证（不创建会话）。
+		requiredPlugins, err := s.verificationSvc.GetRequiredPlugins(ctx, appID, "login", contextMap, user.ID)
 		if err != nil {
-			log.Printf("[ERROR] 处理验证失败: %v", err)
+			log.Printf("[ERROR] 获取验证插件失败: %v", err)
 			return nil, err
 		}
 
-		// 如果需要验证，返回验证状态
-		if len(plugins) > 0 && !verifyStatus.Completed {
-			log.Printf("[DEBUG] 需要额外验证，插件数量: %d", len(plugins))
-			return s.buildUserResponse(user, nil, plugins, verifyStatus, session.ID), ErrPluginRequired
+		if len(requiredPlugins) > 0 {
+			// 同一账号并发登录时，验证会话按 应用+用户+动作 维度只有一个活动会话，
+			// 用进程内键锁把“创建会话->校验状态”串行化，避免相互删除导致 500。
+			unlockVerify := s.verifyLocks.Lock(appID + "|login|" + user.ID)
+			vCtx := s.buildVerificationContext(appID, user.ID, "login", req)
+			session, plugins, verifyStatus, err := s.handleVerification(ctx, vCtx)
+			unlockVerify()
+			if err != nil {
+				log.Printf("[ERROR] 处理验证失败: %v", err)
+				return nil, err
+			}
+
+			// 如果需要验证，返回验证状态
+			if len(plugins) > 0 && !verifyStatus.Completed {
+				log.Printf("[DEBUG] 需要额外验证，插件数量: %d", len(plugins))
+				return s.buildUserResponse(user, nil, plugins, verifyStatus, session.ID), ErrPluginRequired
+			}
+
+			// 插件验证流程已走完，清理本次验证状态（与编排使用同一把键锁，
+			// 避免删掉并发登录正在校验的会话）。
+			unlockClear := s.verifyLocks.Lock(appID + "|login|" + user.ID)
+			if err := s.verificationSvc.ClearVerification(ctx, appID, user.ID, "login"); err != nil {
+				log.Printf("Failed to clear verification: %v", err)
+			}
+			unlockClear()
 		}
 	}
 
-	// 验证完成，生成token
-	log.Printf("[DEBUG] 验证完成，正在生成token")
-	tokenPair, err := s.tokenService.GenerateTokenPair(ctx, user, "read")
+	// 验证完成，生成token（按登录请求的 X-Device-ID 建立“应用+用户+设备”会话；
+	// 同一设备重复登录会原子替换旧会话，不同设备互不影响）
+	log.Printf("[DEBUG] 验证完成，正在生成token, deviceID=%s", req.DeviceID)
+	// 用登录加载到的完整用户行预热刷新链路的短 TTL 档案缓存，
+	// 使后续高频刷新不再同步查询数据库。
+	s.profileCache.Set(user)
+	tokenPair, err := s.tokenService.GenerateTokenPair(ctx, user, "read", req.DeviceID)
 	if err != nil {
 		log.Printf("[ERROR] 生成token失败: %v", err)
 		return nil, err
-	}
-
-	// 清理验证状态
-	if !skipVerification {
-		if err := s.verificationSvc.ClearVerification(ctx, appID, user.ID, "login"); err != nil {
-			log.Printf("Failed to clear verification: %v", err)
-		}
 	}
 
 	// 记录登录位置

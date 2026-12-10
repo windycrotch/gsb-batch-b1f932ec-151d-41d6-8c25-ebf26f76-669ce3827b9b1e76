@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"time"
 
 	"lauth/internal/model"
 	"lauth/internal/repository"
@@ -58,8 +59,10 @@ func NewAuthService(
 	db *gorm.DB,
 ) AuthService {
 	// 创建子服务实例
-	accountService := newAuthAccountService(userRepo, appRepo, tokenService, verificationSvc, profileSvc, locationSvc, superAdminSvc, db)
-	tokenSvc := newAuthTokenService(userRepo, tokenService)
+	// 登录与刷新共享同一个短 TTL 用户档案缓存：登录预热，刷新热路径只读缓存。
+	profileCache := newUserProfileCache(10 * time.Minute)
+	accountService := newAuthAccountService(userRepo, appRepo, tokenService, verificationSvc, profileSvc, locationSvc, superAdminSvc, db, profileCache)
+	tokenSvc := newAuthTokenService(userRepo, tokenService, profileCache)
 	validationService := newAuthValidationService(userRepo, tokenService, ruleService)
 
 	return &authService{

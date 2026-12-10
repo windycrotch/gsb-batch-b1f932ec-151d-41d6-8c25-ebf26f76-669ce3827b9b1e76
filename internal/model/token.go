@@ -18,6 +18,10 @@ type TokenClaims struct {
 	Type      TokenType `json:"type"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Scope     string    `json:"scope,omitempty"`
+	// JTI 是令牌的唯一标识（JWT ID），用于服务端按令牌粒度即时作废。
+	JTI string `json:"jti,omitempty"`
+	// DeviceID 标识会话所属设备，会话状态按“应用+用户+设备”隔离。
+	DeviceID string `json:"did,omitempty"`
 }
 
 // GetExpiresAt 获取过期时间

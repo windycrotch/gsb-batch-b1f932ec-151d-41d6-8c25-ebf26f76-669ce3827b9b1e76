@@ -37,3 +37,5 @@ dist/
 .env.local 
 
 logs/
+# Generated local OIDC private key
+config/keys/oidc.key

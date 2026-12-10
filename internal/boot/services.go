@@ -49,11 +49,13 @@ func InitServices(cfg *config.Config, repos *Repositories, redisClient *redis.Cl
 	loginLocationService := service.NewLoginLocationService(repos.LoginLocationRepo, ipLocationService)
 
 	// 初始化Token服务
+	// 配置中的 access_token_expire / refresh_token_expire 单位均为小时
+	// （与 config.example.yaml 注释一致）。
 	tokenService := service.NewTokenService(
 		redisClient,
 		cfg.JWT.Secret,
 		time.Duration(cfg.JWT.AccessTokenExpire)*time.Hour,
-		time.Duration(cfg.JWT.RefreshTokenExpire)*time.Second,
+		time.Duration(cfg.JWT.RefreshTokenExpire)*time.Hour,
 	)
 
 	// 初始化认证中间件

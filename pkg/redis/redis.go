@@ -27,6 +27,20 @@ func NewClient(config *Config) (*Client, error) {
 		Addr:     fmt.Sprintf("%s:%d", config.Host, config.Port),
 		Password: config.Password,
 		DB:       config.DB,
+		// 连接池与生命周期参数：避免 Redis 重启/网络中间件回收后
+		// 长期复用半开连接；命令级网络错误由 go-redis 丢弃坏连接并重拨，
+		// 会话层另有有限重试，保证 Redis 短暂不可用恢复后自愈。
+		PoolSize:        100,
+		MinIdleConns:    5,
+		MaxIdleConns:    20,
+		ConnMaxIdleTime: 60 * time.Second,
+		ConnMaxLifetime: 10 * time.Minute,
+		MaxRetries:      3,
+		MinRetryBackoff: 10 * time.Millisecond,
+		MaxRetryBackoff: 200 * time.Millisecond,
+		DialTimeout:     5 * time.Second,
+		ReadTimeout:     3 * time.Second,
+		WriteTimeout:    3 * time.Second,
 	})
 
 	// 测试连接

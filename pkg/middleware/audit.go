@@ -3,7 +3,10 @@ package middleware
 import (
 	"bytes"
 	"io"
+	"log"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"lauth/internal/audit"
@@ -12,6 +15,69 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
+
+// auditQueueSize 是审计异步队列容量。压测/正常流量下审计事件为每秒数百条量级，
+// 队列足够吸收突发；队列满时丢弃审计事件并计数，绝不阻塞认证请求本身。
+const auditQueueSize = 10000
+
+// AuditSink 把审计日志的落盘（含全局互斥 + 索引重写）与 WebSocket 广播
+// 从 HTTP 请求关键路径上剥离：请求中间件只做一次非阻塞入队，
+// 由单个后台 worker 按入队顺序串行写入，哈希链顺序因此保持一致。
+type AuditSink struct {
+	writer  *audit.Writer
+	ws      *audit.WebSocketServer
+	ch      chan *audit.AuditLog
+	dropped atomic.Int64
+	wg      sync.WaitGroup
+}
+
+// NewAuditSink 创建并启动异步审计 sink。
+func NewAuditSink(writer *audit.Writer, ws *audit.WebSocketServer) *AuditSink {
+	s := &AuditSink{
+		writer: writer,
+		ws:     ws,
+		ch:     make(chan *audit.AuditLog, auditQueueSize),
+	}
+	s.wg.Add(1)
+	go s.run()
+	return s
+}
+
+// Submit 非阻塞提交一条审计日志；队列满时丢弃并累加计数。
+func (s *AuditSink) Submit(logEntry *audit.AuditLog) {
+	if s == nil {
+		return
+	}
+	select {
+	case s.ch <- logEntry:
+	default:
+		s.dropped.Add(1)
+	}
+}
+
+// Dropped 返回因队列满而丢弃的审计日志数。
+func (s *AuditSink) Dropped() int64 { return s.dropped.Load() }
+
+func (s *AuditSink) run() {
+	defer s.wg.Done()
+	for logEntry := range s.ch {
+		if err := s.writer.Write(logEntry); err != nil {
+			log.Printf("audit sink write failed: %v", err)
+		}
+		if s.ws != nil {
+			s.ws.Broadcast(logEntry)
+		}
+	}
+}
+
+// Close 关闭队列并等待 worker 排空已入队事件（主要用于测试/优雅停机）。
+func (s *AuditSink) Close() {
+	if s == nil {
+		return
+	}
+	close(s.ch)
+	s.wg.Wait()
+}
 
 // responseWriter 自定义响应写入器，用于捕获响应内容
 type responseWriter struct {
@@ -84,6 +150,7 @@ func (s *PathMethodStrategy) generateKey(path string, method string) string {
 type AuditMiddleware struct {
 	writer        *audit.Writer
 	wsServer      *audit.WebSocketServer
+	sink          *AuditSink
 	eventStrategy EventTypeStrategy
 	ipService     service.IPLocationService
 }
@@ -93,6 +160,7 @@ func NewAuditMiddleware(writer *audit.Writer, wsServer *audit.WebSocketServer, i
 	return &AuditMiddleware{
 		writer:        writer,
 		wsServer:      wsServer,
+		sink:          NewAuditSink(writer, wsServer),
 		eventStrategy: NewPathMethodStrategy(),
 		ipService:     ipService,
 	}
@@ -147,15 +215,8 @@ func (m *AuditMiddleware) Handle() gin.HandlerFunc {
 			},
 		}
 
-		// 写入审计日志
-		if err := m.writer.Write(log); err != nil {
-			c.Error(err)
-		}
-
-		// 通过WebSocket广播日志
-		if m.wsServer != nil {
-			m.wsServer.Broadcast(log)
-		}
+		// 异步写入审计日志并广播：磁盘 I/O 与 WS 广播不得阻塞认证请求响应。
+		m.sink.Submit(log)
 
 		// 如果是登录事件，异步查询位置信息
 		if log.EventType == audit.EventLogin {

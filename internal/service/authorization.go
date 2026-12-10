@@ -299,7 +299,7 @@ func (s *authorizationService) generateTokenResponse(ctx context.Context, authCo
 		ID:    authCode.UserID,
 		AppID: client.AppID,
 	}
-	tokenPair, err := s.tokenService.GenerateTokenPair(ctx, user, authCode.Scope)
+	tokenPair, err := s.tokenService.GenerateTokenPair(ctx, user, authCode.Scope, "")
 	if err != nil {
 		log.Printf("Failed to generate token pair: %v", err)
 		return nil, fmt.Errorf("failed to generate token pair: %w", err)

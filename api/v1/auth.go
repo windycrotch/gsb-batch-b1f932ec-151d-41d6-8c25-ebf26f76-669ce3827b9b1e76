@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -9,6 +10,24 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+// authErrorResponse 把认证服务错误归一化为 HTTP 状态码与提示。
+// 使用 errors.Is 而非 ==，因为令牌校验错误可能被 fmt.Errorf("%w", ...) 包装。
+// 令牌类问题一律 401；用户被禁用 403；其余（如 Redis/数据库不可用）才是 5xx。
+func authErrorResponse(err error) (int, string) {
+	switch {
+	case errors.Is(err, service.ErrTokenRevoked):
+		return http.StatusUnauthorized, "token revoked"
+	case errors.Is(err, service.ErrTokenExpired):
+		return http.StatusUnauthorized, "token expired"
+	case errors.Is(err, service.ErrInvalidToken):
+		return http.StatusUnauthorized, "invalid token"
+	case errors.Is(err, service.ErrUserDisabled):
+		return http.StatusForbidden, "user is disabled"
+	default:
+		return http.StatusInternalServerError, "authentication service error"
+	}
+}
 
 // AuthHandler 认证处理器
 type AuthHandler struct {
@@ -125,15 +144,11 @@ func (h *AuthHandler) RefreshToken(c *gin.Context) {
 	// 刷新令牌
 	resp, err := h.authService.RefreshToken(c.Request.Context(), refreshToken)
 	if err != nil {
-		switch err {
-		case service.ErrInvalidToken:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
-		case service.ErrTokenExpired:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "token expired"})
-		case service.ErrTokenRevoked:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "token revoked"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to refresh token"})
+		status, msg := authErrorResponse(err)
+		if status == http.StatusInternalServerError {
+			c.JSON(status, gin.H{"error": "failed to refresh token"})
+		} else {
+			c.JSON(status, gin.H{"error": msg})
 		}
 		return
 	}
@@ -178,15 +193,11 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 
 	// 执行登出
 	if err := h.authService.Logout(c.Request.Context(), accessToken); err != nil {
-		switch err {
-		case service.ErrInvalidToken:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
-		case service.ErrTokenExpired:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "token expired"})
-		case service.ErrTokenRevoked:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "token revoked"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to logout"})
+		status, msg := authErrorResponse(err)
+		if status == http.StatusInternalServerError {
+			c.JSON(status, gin.H{"error": "failed to logout"})
+		} else {
+			c.JSON(status, gin.H{"error": msg})
 		}
 		return
 	}
@@ -223,15 +234,11 @@ func (h *AuthHandler) ValidateToken(c *gin.Context) {
 	// 验证Token并获取用户信息
 	userInfo, err := h.authService.ValidateTokenAndGetUser(c.Request.Context(), accessToken)
 	if err != nil {
-		switch err {
-		case service.ErrInvalidToken:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
-		case service.ErrTokenExpired:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "token expired"})
-		case service.ErrTokenRevoked:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "token revoked"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to validate token"})
+		status, msg := authErrorResponse(err)
+		if status == http.StatusInternalServerError {
+			c.JSON(status, gin.H{"error": "failed to validate token"})
+		} else {
+			c.JSON(status, gin.H{"error": msg})
 		}
 		return
 	}
@@ -276,15 +283,11 @@ func (h *AuthHandler) ValidateTokenAndRule(c *gin.Context) {
 	// 验证Token并获取用户信息
 	userInfo, err := h.authService.ValidateTokenAndRuleWithUser(c.Request.Context(), accessToken, req.Data)
 	if err != nil {
-		switch err {
-		case service.ErrInvalidToken:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
-		case service.ErrTokenExpired:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "token expired"})
-		case service.ErrTokenRevoked:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "token revoked"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to validate"})
+		status, msg := authErrorResponse(err)
+		if status == http.StatusInternalServerError {
+			c.JSON(status, gin.H{"error": "failed to validate"})
+		} else {
+			c.JSON(status, gin.H{"error": msg})
 		}
 		return
 	}

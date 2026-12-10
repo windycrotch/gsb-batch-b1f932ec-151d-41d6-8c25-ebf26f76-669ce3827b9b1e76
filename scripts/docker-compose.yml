@@ -1,0 +1,70 @@
+# 统一认证平台本地依赖栈：Redis（会话/轮换）、PostgreSQL（业务库）、MongoDB（文件/审计等）。
+# 仅用于本地压测与并发验证；服务本体在宿主机运行（scripts/run_local.sh 负责构建与启动）。
+#
+# 用法：
+#   docker compose -f scripts/docker-compose.yml up -d
+#   docker compose -f scripts/docker-compose.yml ps
+#   docker compose -f scripts/docker-compose.yml stop redis     # 模拟 Redis 短暂不可用
+#   docker compose -f scripts/docker-compose.yml start redis    # 恢复
+#   docker compose -f scripts/docker-compose.yml down -v        # 清理数据卷
+#
+# 端口可用环境变量覆盖，例如 REDIS_PORT=6400 docker compose -f ... up -d
+name: lauth-local
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lauth-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lauth-local-pwd}
+      POSTGRES_DB: lauth
+    ports:
+      - "127.0.0.1:${PG_PORT:-5432}:5432"
+    volumes:
+      - lauth-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d lauth"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: "no"
+
+  redis:
+    image: redis:7-alpine
+    container_name: lauth-redis
+    # 显式开启 AOF + RDB，使 stop/start（优雅停机）后会话数据可恢复，
+    # 用于“Redis 短暂不可用后自愈”验证。
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec",
+              "--save", "60", "1000"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - lauth-redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: "no"
+
+  mongo:
+    image: mongo:7
+    container_name: lauth-mongo
+    environment:
+      MONGO_INITDB_DATABASE: lauth
+    ports:
+      - "127.0.0.1:${MONGO_PORT:-27017}:27017"
+    volumes:
+      - lauth-mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ping:1}).ok"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    restart: "no"
+
+volumes:
+  lauth-pgdata:
+  lauth-redisdata:
+  lauth-mongodata:

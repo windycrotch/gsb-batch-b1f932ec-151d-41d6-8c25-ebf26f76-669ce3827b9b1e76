@@ -184,6 +184,24 @@ go run main.go
 - `GET /api/v1/auth/validate` - 验证令牌
 - `POST /api/v1/auth/validate-rule` - 结合用户信息的令牌和规则验证
 
+### 多设备会话与并发验证
+
+认证会话按 **应用 + 用户 + 设备**（登录请求头 `X-Device-ID`）隔离：同设备重复登录替换旧会话，
+不同设备并存；刷新采用 Redis Lua 原子轮换（旧刷新令牌立即作废、并发同令牌仅一个成功）；
+登出原子吊销该设备全部访问/刷新令牌，刷新与登出并发最终收敛为登出。
+
+完整设计、根因分析、多设备 curl 样例与可重复压测/并发验证方式见
+[`docs/auth-session-verification.zh-CN.md`](docs/auth-session-verification.zh-CN.md)。
+
+快速开始：
+
+```bash
+bash scripts/run_local.sh            # Docker 依赖 + 构建 + 39 项并发断言 + 200x20 压测
+bash scripts/run_go_tests.sh         # Go 会话/竞态测试（默认 miniredis，无需外部依赖）
+python scripts/concurrency_check.py  # 仅跑端到端并发语义验证
+python scripts/load_test.py          # 仅跑 200 设备 x 20 次刷新压测（P95<=150ms, P99<=300ms）
+```
+
 ### 应用管理
 
 - `POST /api/v1/apps` - 创建应用

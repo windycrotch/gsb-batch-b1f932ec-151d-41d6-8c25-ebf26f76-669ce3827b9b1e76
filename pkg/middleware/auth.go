@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -58,13 +59,13 @@ func (m *AuthMiddleware) HandleAuth() gin.HandlerFunc {
 		claims, err := m.tokenService.ValidateToken(c.Request.Context(), token, model.AccessToken)
 		if err != nil {
 			log.Printf("Token validation failed: %v", err)
-			switch err {
-			case service.ErrInvalidToken:
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
-			case service.ErrTokenExpired:
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "token expired"})
-			case service.ErrTokenRevoked:
+			switch {
+			case errors.Is(err, service.ErrTokenRevoked):
 				c.JSON(http.StatusUnauthorized, gin.H{"error": "token revoked"})
+			case errors.Is(err, service.ErrTokenExpired):
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "token expired"})
+			case errors.Is(err, service.ErrInvalidToken):
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to validate token"})
 			}
