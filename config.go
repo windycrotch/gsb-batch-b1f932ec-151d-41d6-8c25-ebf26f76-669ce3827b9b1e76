@@ -83,6 +83,13 @@ type ClientConfig struct {
 	// Defaults to DefaultCleanupInterval (1 minute).
 	CleanupInterval time.Duration
 
+	// ShutdownTimeout is the maximum time Stop waits for in-flight worker loops
+	// and tool executions to drain before force-converging owned runs to the
+	// failed terminal state and unregistering the instance. It is also bounded
+	// by the context passed to Stop. Defaults to DefaultShutdownTimeout (10s),
+	// matching the shutdown convergence budget.
+	ShutdownTimeout time.Duration
+
 	// Logger for structured logging.
 	// If nil, logs are discarded.
 	Logger Logger
@@ -120,6 +127,7 @@ const (
 	DefaultStuckRunTimeout            = 5 * time.Minute
 	DefaultInstanceTTL                = 2 * time.Minute
 	DefaultCleanupInterval            = 1 * time.Minute
+	DefaultShutdownTimeout            = 10 * time.Second
 	DefaultMaxToolRetries             = 3
 
 	// Default tool retry configuration
@@ -202,6 +210,10 @@ func (c *ClientConfig) validate() error {
 		c.CleanupInterval = DefaultCleanupInterval
 	}
 
+	if c.ShutdownTimeout <= 0 {
+		c.ShutdownTimeout = DefaultShutdownTimeout
+	}
+
 	return nil
 }
 
@@ -220,6 +232,7 @@ func DefaultConfig() *ClientConfig {
 		StuckRunTimeout:            DefaultStuckRunTimeout,
 		InstanceTTL:                DefaultInstanceTTL,
 		CleanupInterval:            DefaultCleanupInterval,
+		ShutdownTimeout:            DefaultShutdownTimeout,
 	}
 }
 

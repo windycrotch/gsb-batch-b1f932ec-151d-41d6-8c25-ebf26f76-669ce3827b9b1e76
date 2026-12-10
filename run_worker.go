@@ -410,7 +410,11 @@ func (w *runWorker[TTx]) failRun(ctx context.Context, runID uuid.UUID, errorType
 			"run_id", runID,
 			"error", err,
 		)
+		return
 	}
+	// Wake local WaitForRun callers immediately; the Postgres NOTIFY path covers
+	// waiters on other instances and the waiter poll is the final fallback.
+	w.client.broadcastRun(runID)
 }
 
 // schemaPropertiesToMap converts tool schema properties to the format expected by Anthropic API

@@ -47,6 +47,15 @@ type Client[TTx any] struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	// execWG tracks detached per-tool-execution goroutines so Stop can drain
+	// in-flight tool work before the instance is unregistered and its runs are
+	// converged. Worker loop goroutines are tracked by wg.
+	execWG sync.WaitGroup
+
+	// Shutdown drain timeout (config.ShutdownTimeout; default DefaultShutdownTimeout).
+	// stopMu guards the one-time shutdown sequence.
+	stopMu   sync.Mutex
+	stopping bool
 
 	// Waiters for run completion
 	runWaiters   map[uuid.UUID][]chan *Run
@@ -401,36 +410,80 @@ func (c *Client[TTx]) Start(ctx context.Context) error {
 }
 
 // Stop gracefully shuts down the client.
+//
+// Shutdown converges every run this instance owns:
+//  1. The lifecycle context is cancelled, so workers stop claiming new work and
+//     in-flight model/tool/DB calls are interrupted.
+//  2. Loop goroutines and detached tool executions are drained for up to the
+//     configured ShutdownTimeout (default 10s, the convergence budget), bounded
+//     by the caller-provided context.
+//  3. Runs still claimed by this instance are explicitly finalized as failed
+//     (shutdown) via compare-and-swap state writes; unregistering the instance
+//     then fires the database orphan-cleanup trigger which atomically
+//     terminalizes any remaining owned runs and running tool executions.
+//
+// Because terminal states are sticky at the SQL boundary and the rescuer never
+// reactivates terminal runs, a restarted instance cannot advance the same run
+// concurrently or produce duplicate execution records.
 func (c *Client[TTx]) Stop(ctx context.Context) error {
+	c.stopMu.Lock()
+	if c.stopping {
+		c.stopMu.Unlock()
+		// Stop is idempotent: a concurrent or repeated shutdown is a no-op.
+		return nil
+	}
 	c.mu.Lock()
 	if !c.started {
 		c.mu.Unlock()
+		c.stopMu.Unlock()
 		return ErrClientNotStarted
 	}
 	c.started = false
+	c.stopping = true
 	c.mu.Unlock()
+	c.stopMu.Unlock()
 
 	c.log().Info("stopping client", "instance_id", c.instanceID)
 
-	// Cancel background tasks
+	// Cancel background tasks and interrupt in-flight context-bound work.
 	c.cancel()
 
-	// Wait for workers with timeout
+	// Wait for worker loops and detached tool executions, bounded by the caller
+	// deadline and the shutdown drain budget.
+	drainTimeout := c.config.ShutdownTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = DefaultShutdownTimeout
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, drainTimeout)
+	defer cancelWait()
+
 	done := make(chan struct{})
 	go func() {
 		c.wg.Wait()
+		c.execWG.Wait()
 		close(done)
 	}()
 
 	select {
 	case <-done:
-		// Clean shutdown
-	case <-ctx.Done():
-		c.log().Warn("shutdown timeout, some workers may not have completed")
+		c.log().Info("all background workers and tool executions drained",
+			"instance_id", c.instanceID)
+	case <-waitCtx.Done():
+		if ctx.Err() != nil {
+			c.log().Warn("shutdown caller deadline reached before drain completed; converging remaining runs",
+				"instance_id", c.instanceID)
+		} else {
+			c.log().Warn("shutdown drain timeout reached; converging remaining in-flight runs",
+				"instance_id", c.instanceID, "timeout", drainTimeout)
+		}
 	}
 
-	// Release leadership if we were the leader
-	// Use background context since c.ctx is cancelled
+	// Explicit convergence of runs still claimed by this instance. Uses a
+	// detached context so it is not aborted by the cancelled lifecycle context.
+	c.convergeOwnedRunsForShutdown()
+
+	// Release leadership if we were the leader. Use background context since
+	// c.ctx is cancelled.
 	if c.isLeaderInstance() {
 		if err := c.driver.Store().ReleaseLeader(context.Background(), c.instanceID); err != nil {
 			c.log().Error("failed to release leadership", "error", err)
@@ -439,18 +492,66 @@ func (c *Client[TTx]) Stop(ctx context.Context) error {
 		}
 	}
 
-	// Unregister instance (this triggers agentpg_cleanup_orphaned_work)
+	// Unregister instance. This triggers agentpg_cleanup_orphaned_work, which
+	// atomically marks every run/tool still claimed by this instance as terminal
+	// (failed) — the backstop convergence for anything the sweep or drain missed.
 	if err := c.driver.Store().UnregisterInstance(context.Background(), c.instanceID); err != nil {
 		c.log().Error("failed to unregister instance", "error", err)
 	}
 
-	// Close driver listener
+	// Close driver listener.
 	if listener := c.driver.Listener(); listener != nil {
 		_ = listener.Close()
 	}
 
 	c.log().Info("client stopped", "instance_id", c.instanceID)
 	return nil
+}
+
+// convergeOwnedRunsForShutdown finalizes every non-terminal run currently
+// claimed by this instance as failed with error_type "shutdown". The state
+// write is compare-and-swap protected by the database terminal-stickiness
+// guard, so it can never overwrite a cancel/completion that won the race.
+// Local WaitForRun callers are broadcast the terminal result directly because
+// the notification loop has already exited during shutdown.
+func (c *Client[TTx]) convergeOwnedRunsForShutdown() {
+	store := c.driver.Store()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// The test/workload scale is at most a few hundred concurrent runs; a large
+	// page is enough to enumerate every owned run in one query.
+	runs, _, err := store.ListRuns(ctx, driver.ListRunsParams{Limit: 10000})
+	if err != nil {
+		c.log().Error("failed to list runs for shutdown convergence", "error", err)
+		return
+	}
+
+	now := time.Now()
+	converged := 0
+	for _, run := range runs {
+		if run.ClaimedByInstanceID == nil || *run.ClaimedByInstanceID != c.instanceID {
+			continue
+		}
+		if isTerminalState(RunState(run.State)) {
+			continue
+		}
+		if err := store.UpdateRunState(ctx, run.ID, driver.RunState(RunStateFailed), map[string]any{
+			"error_type":    "shutdown",
+			"error_message": "instance shutting down",
+			"finalized_at":  now,
+		}); err != nil {
+			c.log().Error("failed to converge run during shutdown",
+				"run_id", run.ID, "error", err)
+			continue
+		}
+		c.broadcastRun(run.ID)
+		converged++
+	}
+	if converged > 0 {
+		c.log().Info("converged owned runs during shutdown",
+			"instance_id", c.instanceID, "count", converged)
+	}
 }
 
 // NewSession creates a new conversation session.
@@ -863,9 +964,12 @@ func (c *Client[TTx]) GetRun(ctx context.Context, id uuid.UUID) (*Run, error) {
 }
 
 // CancelRun cancels a running or pending run and all its child runs.
-// If the run is already in a terminal state, this is a no-op (idempotent).
+// If the run is already in a terminal state, this is a no-op (idempotent):
+// it returns nil and never changes the finalized state.
 // Any in-progress batch API requests will be cancelled asynchronously.
-// WaitForRun callers will be unblocked with a cancelled error.
+// WaitForRun callers on this client are unblocked promptly with the terminal
+// result; waiters on other instances are woken by the Postgres NOTIFY trigger
+// with the 500ms polling loop as a fallback.
 func (c *Client[TTx]) CancelRun(ctx context.Context, runID uuid.UUID) error {
 	c.mu.RLock()
 	started := c.started
@@ -877,19 +981,17 @@ func (c *Client[TTx]) CancelRun(ctx context.Context, runID uuid.UUID) error {
 
 	store := c.driver.Store()
 
-	// Atomically cancel the run in the database
+	// Atomically cancel the run in the database. The stored procedure locks the
+	// row and returns cancelled=false when the run is already terminal, so
+	// concurrent cancel/completion/cancel calls converge on one winner.
 	cancelled, batchID, _, err := store.CancelRun(ctx, runID)
 	if err != nil {
 		return fmt.Errorf("failed to cancel run: %w", err)
 	}
 
-	// Already terminal — idempotent no-op
-	if !cancelled {
-		return nil
-	}
-
-	// If there was an active batch, cancel it asynchronously via API
-	if batchID != "" {
+	// If this call won the cancellation, cancel the active batch API request
+	// asynchronously (never block the cancellation response on the external API).
+	if cancelled && batchID != "" {
 		go func() {
 			_, cancelErr := c.anthropic.Messages.Batches.Cancel(context.Background(), batchID)
 			if cancelErr != nil {
@@ -907,10 +1009,16 @@ func (c *Client[TTx]) CancelRun(ctx context.Context, runID uuid.UUID) error {
 		}()
 	}
 
-	// Fetch updated run and notify waiters
-	run, err := store.GetRun(ctx, runID)
-	if err == nil && run != nil {
-		c.notifyRunWaiters(runID, convertRun(run))
+	// Wake every local waiter with the authoritative terminal row. This runs
+	// for both the winning cancel and the idempotent already-terminal case, so
+	// a repeated cancel still flushes any waiter that registered around the
+	// terminal transition. notifyRunWaiters deletes the waiter set atomically,
+	// so this and the NOTIFY-driven broadcast can never deliver twice.
+	c.broadcastRun(runID)
+
+	if !cancelled {
+		// Already terminal — idempotent no-op that preserves the existing state.
+		return nil
 	}
 
 	c.log().Info("run cancelled", "run_id", runID)
@@ -1295,6 +1403,26 @@ func (c *Client[TTx]) notifyRunWaiters(runID uuid.UUID, run *Run) {
 	c.cleanupRunCallbacks(runID)
 }
 
+// broadcastRun fetches the authoritative run row and wakes all local
+// WaitForRun callers. It is best-effort and uses a detached short-lived
+// context so it still works while a worker's request context is being cancelled
+// during shutdown. The Postgres NOTIFY path and WaitForRun polling remain
+// fallbacks for waiters on other instances and missed notifications.
+func (c *Client[TTx]) broadcastRun(runID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	run, err := c.driver.Store().GetRun(ctx, runID)
+	if err != nil {
+		c.log().Debug("broadcastRun: failed to fetch run", "run_id", runID, "error", err)
+		return
+	}
+	if run == nil {
+		return
+	}
+	c.notifyRunWaiters(runID, convertRun(run))
+}
+
 // runCallbackEntry holds the callbacks for a run.
 type runCallbackEntry struct {
 	onToolStart    func(ToolCallEvent)
@@ -1491,7 +1619,7 @@ func (c *Client[TTx]) buildResponse(ctx context.Context, run *driver.Run) (*Resp
 	if run.State == string(RunStateCancelled) {
 		return nil, &AgentError{
 			Op:        "run",
-			Err:       errors.New("run was cancelled"),
+			Err:       fmt.Errorf("%w: run %s", ErrRunCancelled, run.ID),
 			RunID:     run.ID.String(),
 			SessionID: run.SessionID.String(),
 		}

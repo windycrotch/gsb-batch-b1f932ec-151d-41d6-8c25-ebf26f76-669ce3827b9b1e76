@@ -74,7 +74,13 @@ func (w *toolWorker[TTx]) processToolExecutions(ctx context.Context) {
 	}
 
 	for _, exec := range executions {
-		go w.executeToolAsync(ctx, exec)
+		// Track the detached execution so Client.Stop can drain in-flight tools
+		// before converging the run and unregistering the instance.
+		w.client.execWG.Add(1)
+		go func(e *driver.ToolExecution) {
+			defer w.client.execWG.Done()
+			w.executeToolAsync(ctx, e)
+		}(exec)
 	}
 }
 

@@ -1475,8 +1475,12 @@ COMMENT ON FUNCTION agentpg_get_iterations_for_poll IS 'Returns iterations owned
 -- A run is considered stuck if:
 -- - It is in a non-terminal state (batch_submitting, batch_pending, batch_processing, streaming, pending_tools)
 -- - It was claimed more than p_timeout ago
--- - It has fewer than p_max_rescue_attempts rescue attempts
--- - It does NOT have any tool executions pending (e.g., scheduled for retry with backoff)
+-- - It does NOT have any tool executions pending/running (e.g., scheduled for retry with backoff)
+--
+-- Runs that have reached p_max_rescue_attempts are ALSO returned (they are not
+-- rescue-eligible anymore) so the leader rescuer can move them to the stable
+-- 'failed' terminal state. The Go rescuer branches on rescue_attempts and only
+-- calls RescueRun for runs below the cap. Terminal runs are never returned.
 --
 -- USAGE:
 --   SELECT * FROM agentpg_get_stuck_runs('5 minutes', 3, 100);
@@ -1491,22 +1495,58 @@ BEGIN
     SELECT r.*
     FROM agentpg_runs r
     WHERE r.state IN ('batch_submitting', 'batch_pending', 'batch_processing', 'streaming', 'pending_tools')
+      AND r.finalized_at IS NULL
       AND r.claimed_at IS NOT NULL
       AND r.claimed_at < NOW() - p_timeout
-      AND r.rescue_attempts < p_max_rescue_attempts
-      -- Don't rescue runs that have pending tool executions (e.g., scheduled for retry)
+      -- Either still rescue-eligible, or exhausted and waiting for the rescuer
+      -- to finalize it as failed. Terminal rows are excluded by the state list.
+      AND r.rescue_attempts >= 0
+      -- Don't rescue runs that have pending/running tool executions (e.g., scheduled for retry)
       AND NOT EXISTS (
           SELECT 1 FROM agentpg_tool_executions te
           WHERE te.run_id = r.id
             AND te.state IN ('pending', 'running')
       )
-    ORDER BY r.claimed_at ASC
+    -- Exhausted runs are finalized first; among rescueable runs, oldest claim first.
+    ORDER BY (r.rescue_attempts >= p_max_rescue_attempts) DESC, r.claimed_at ASC
     LIMIT p_limit
     FOR UPDATE OF r SKIP LOCKED;
 END;
 $$ LANGUAGE plpgsql;
 
-COMMENT ON FUNCTION agentpg_get_stuck_runs IS 'Returns runs that are stuck in non-terminal states and eligible for rescue. Excludes runs with pending/running tool executions.';
+COMMENT ON FUNCTION agentpg_get_stuck_runs IS 'Returns stuck non-terminal runs for rescue, including rescue-cap-exhausted runs that must be finalized as failed. Excludes runs with pending/running tool executions and all terminal runs.';
+
+-- -----------------------------------------------------------------------------
+-- Terminal state immutability (convergence guard)
+-- -----------------------------------------------------------------------------
+-- A run reaches exactly one terminal state (completed/cancelled/failed). Once a
+-- row is terminal, NO writer may move it to a different state: racing cancel vs.
+-- natural completion, a stale worker finalization, a rescue reset, or a shutdown
+-- sweep all serialize on the row and the FIRST terminal transition wins.
+--
+-- A conflicting UPDATE that would leave a terminal state for another state is
+-- silently skipped (BEFORE trigger returns NULL): the statement affects 0 rows
+-- without raising, so losing callers do not see errors and no second
+-- state-change/finalized NOTIFY is emitted (AFTER triggers do not run for a
+-- skipped row). The run_finalized_consistency CHECK remains as a backstop.
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION agentpg_enforce_terminal_stickiness()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF OLD.state IN ('completed', 'cancelled', 'failed')
+       AND NEW.state IS DISTINCT FROM OLD.state THEN
+        RETURN NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER agentpg_trg_terminal_stickiness
+    BEFORE UPDATE ON agentpg_runs
+    FOR EACH ROW
+    EXECUTE FUNCTION agentpg_enforce_terminal_stickiness();
+
+COMMENT ON FUNCTION agentpg_enforce_terminal_stickiness IS 'Prevents any transition out of a terminal run state; conflicting writes are skipped so the first terminal transition is the unique final state.';
 
 -- =============================================================================
 -- NOTIFICATION TRIGGERS
@@ -2006,6 +2046,65 @@ END;
 $$ LANGUAGE plpgsql;
 
 COMMENT ON FUNCTION agentpg_cancel_run IS 'Atomically cancels a run and all its child runs. Race-safe with FOR UPDATE. Returns batch_id for async API cancellation.';
+
+-- -----------------------------------------------------------------------------
+-- Rescue a stuck run (compare-and-swap reactivation)
+-- -----------------------------------------------------------------------------
+-- Resets a stuck, still-active run to 'pending' so a worker can claim it again.
+-- This is the ONLY sanctioned way to move a run back to pending after it was
+-- claimed, and it is a strict compare-and-swap:
+--   * the row must still be in a rescue-eligible non-terminal state;
+--   * finalized_at must be NULL;
+--   * the terminal-stickiness trigger rejects any attempt to revive a
+--     completed/cancelled/failed row.
+-- If the run was cancelled/finalized between GetStuckRuns and this call (or a
+-- racing cancel won), the update matches 0 rows and returns FALSE: the run is
+-- never re-activated and no duplicate execution can be scheduled.
+--
+-- USAGE:
+--   SELECT rescued FROM agentpg_rescue_run('run-uuid');
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION agentpg_rescue_run(p_run_id UUID)
+RETURNS TABLE(rescued BOOLEAN) AS $$
+DECLARE
+    v_run agentpg_runs;
+BEGIN
+    SELECT * INTO v_run
+    FROM agentpg_runs
+    WHERE id = p_run_id
+    FOR UPDATE;
+
+    IF v_run.id IS NULL THEN
+        RETURN QUERY SELECT FALSE;
+        RETURN;
+    END IF;
+
+    IF v_run.state NOT IN (
+            'batch_submitting', 'batch_pending', 'batch_processing',
+            'streaming', 'pending_tools'
+         )
+       OR v_run.finalized_at IS NOT NULL THEN
+        -- Already terminal (cancelled/completed/failed) or in a state that must
+        -- not be reset by rescue: do not touch the row.
+        RETURN QUERY SELECT FALSE;
+        RETURN;
+    END IF;
+
+    UPDATE agentpg_runs
+    SET state = 'pending'::agentpg_run_state,
+        previous_state = v_run.state,
+        claimed_by_instance_id = NULL,
+        claimed_at = NULL,
+        started_at = NULL,
+        rescue_attempts = rescue_attempts + 1,
+        last_rescue_at = NOW()
+    WHERE id = p_run_id;
+
+    RETURN QUERY SELECT TRUE;
+END;
+$$ LANGUAGE plpgsql;
+
+COMMENT ON FUNCTION agentpg_rescue_run IS 'CAS rescue: resets only still-active stuck runs to pending; returns FALSE for terminal/missing runs so cancelled or finalized runs are never reactivated.';
 
 -- -----------------------------------------------------------------------------
 -- Delete all messages belonging to a run

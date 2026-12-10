@@ -615,10 +615,25 @@ func (s *Store) UpdateRunState(ctx context.Context, id uuid.UUID, state driver.R
 		updates = make(map[string]any)
 	}
 	updates["state"] = state
-	return s.updateRun(ctx, id, updates)
+	return s.updateRunStateGuarded(ctx, id, updates)
 }
 
 func (s *Store) updateRun(ctx context.Context, id uuid.UUID, updates map[string]any) error {
+	return s.updateRunInternal(ctx, id, updates, "")
+}
+
+// updateRunStateGuarded applies a run state transition with a compare-and-swap
+// guard: a row that has already reached a terminal state
+// (completed/cancelled/failed) is never modified. The database
+// agentpg_trg_terminal_stickiness trigger enforces the same invariant for every
+// writer (including drivers using the plain SQL path); this WHERE clause makes
+// the common race a zero-row no-op instead of a trigger skip.
+func (s *Store) updateRunStateGuarded(ctx context.Context, id uuid.UUID, updates map[string]any) error {
+	return s.updateRunInternal(ctx, id, updates,
+		" AND state NOT IN ('completed', 'cancelled', 'failed')")
+}
+
+func (s *Store) updateRunInternal(ctx context.Context, id uuid.UUID, updates map[string]any, extraWhere string) error {
 	sets := make([]string, 0, len(updates))
 	args := make([]any, 0, 1+len(updates))
 	args = append(args, id)
@@ -640,7 +655,7 @@ func (s *Store) updateRun(ctx context.Context, id uuid.UUID, updates map[string]
 		return nil
 	}
 
-	query := fmt.Sprintf("UPDATE agentpg_runs SET %s WHERE id = $1", joinStrings(sets, ", "))
+	query := fmt.Sprintf("UPDATE agentpg_runs SET %s WHERE id = $1%s", joinStrings(sets, ", "), extraWhere)
 	_, err := s.pool.Exec(ctx, query, args...)
 	return err
 }
@@ -1341,17 +1356,15 @@ func (s *Store) GetStuckRuns(ctx context.Context, timeout time.Duration, maxResc
 }
 
 func (s *Store) RescueRun(ctx context.Context, id uuid.UUID) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE agentpg_runs
-		SET state = 'pending'::agentpg_run_state,
-			claimed_by_instance_id = NULL,
-			claimed_at = NULL,
-			started_at = NULL,
-			rescue_attempts = rescue_attempts + 1,
-			last_rescue_at = NOW()
-		WHERE id = $1
-	`, id)
-	return err
+	// Canonical compare-and-swap rescue in the migration: resets only rows
+	// that are still in a rescue-eligible non-terminal state. A cancelled or
+	// finalized run yields rescued=false and is never reactivated.
+	var rescued bool
+	err := s.pool.QueryRow(ctx, "SELECT rescued FROM agentpg_rescue_run($1)", id).Scan(&rescued)
+	if err != nil {
+		return fmt.Errorf("failed to rescue run: %w", err)
+	}
+	return nil
 }
 
 // Message operations

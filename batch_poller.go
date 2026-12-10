@@ -155,6 +155,8 @@ func (p *batchPoller[TTx]) handleBatchComplete(ctx context.Context, iter *driver
 			"finalized_at":  now,
 		}); updateErr != nil {
 			log.Error("failed to mark run as failed", "error", updateErr)
+		} else {
+			p.client.broadcastRun(iter.RunID)
 		}
 		return fmt.Errorf("failed to fetch batch result: %w", err)
 	}
@@ -175,6 +177,8 @@ func (p *batchPoller[TTx]) handleBatchComplete(ctx context.Context, iter *driver
 			"finalized_at":  now,
 		}); err != nil {
 			log.Error("failed to mark run as failed", "error", err)
+		} else {
+			p.client.broadcastRun(iter.RunID)
 		}
 		return nil
 	}
@@ -401,6 +405,7 @@ func (p *batchPoller[TTx]) processResult(ctx context.Context, iter *driver.Itera
 		if err := store.UpdateRunState(ctx, iter.RunID, driver.RunState(nextState), runUpdates); err != nil {
 			return fmt.Errorf("failed to update run state: %w", err)
 		}
+		p.client.broadcastRun(iter.RunID)
 	}
 
 	// Auto-compaction: check if session needs compaction after run completes

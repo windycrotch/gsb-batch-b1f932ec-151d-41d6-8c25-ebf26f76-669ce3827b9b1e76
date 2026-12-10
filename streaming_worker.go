@@ -343,6 +343,7 @@ func (w *streamingWorker[TTx]) processResult(ctx context.Context, iter *driver.I
 		if err := store.UpdateRunState(ctx, iter.RunID, driver.RunState(nextState), runUpdates); err != nil {
 			return fmt.Errorf("failed to update run state: %w", err)
 		}
+		w.client.broadcastRun(iter.RunID)
 	}
 
 	// Auto-compaction: check if session needs compaction after run completes
@@ -582,7 +583,9 @@ func (w *streamingWorker[TTx]) failRun(ctx context.Context, runID uuid.UUID, err
 			"run_id", runID,
 			"error", err,
 		)
+		return
 	}
+	w.client.broadcastRun(runID)
 }
 
 // checkAndCompact checks if the session needs compaction and performs it if needed.

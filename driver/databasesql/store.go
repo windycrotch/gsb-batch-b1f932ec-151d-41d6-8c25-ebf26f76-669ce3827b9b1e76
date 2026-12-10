@@ -591,10 +591,18 @@ func (s *Store) UpdateRunState(ctx context.Context, id uuid.UUID, state driver.R
 		updates = make(map[string]any)
 	}
 	updates["state"] = state
-	return s.updateRun(ctx, id, updates)
+	return s.updateRunInternal(ctx, id, updates,
+		" AND state NOT IN ('completed', 'cancelled', 'failed')")
 }
 
 func (s *Store) updateRun(ctx context.Context, id uuid.UUID, updates map[string]any) error {
+	return s.updateRunInternal(ctx, id, updates, "")
+}
+
+// updateRunInternal builds a dynamic UPDATE. extraWhere is appended to the
+// primary-key predicate; state transitions use the terminal-stickiness guard so
+// a finalized run can never be overwritten by a stale worker/rescuer write.
+func (s *Store) updateRunInternal(ctx context.Context, id uuid.UUID, updates map[string]any, extraWhere string) error {
 	sets := make([]string, 0, len(updates))
 	args := make([]any, 0, 1+len(updates))
 	args = append(args, id)
@@ -616,7 +624,7 @@ func (s *Store) updateRun(ctx context.Context, id uuid.UUID, updates map[string]
 		return nil
 	}
 
-	query := fmt.Sprintf("UPDATE agentpg_runs SET %s WHERE id = $1", joinStrings(sets, ", ")) //nolint:gosec // SQL injection not possible - column names from map keys
+	query := fmt.Sprintf("UPDATE agentpg_runs SET %s WHERE id = $1%s", joinStrings(sets, ", "), extraWhere) //nolint:gosec // SQL injection not possible - column names from map keys
 	_, err := s.db.ExecContext(ctx, query, args...)
 	return err
 }
@@ -2092,17 +2100,14 @@ func (s *Store) GetStuckRuns(ctx context.Context, timeout time.Duration, maxResc
 }
 
 func (s *Store) RescueRun(ctx context.Context, id uuid.UUID) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE agentpg_runs
-		SET state = 'pending'::agentpg_run_state,
-			claimed_by_instance_id = NULL,
-			claimed_at = NULL,
-			started_at = NULL,
-			rescue_attempts = rescue_attempts + 1,
-			last_rescue_at = NOW()
-		WHERE id = $1
-	`, id)
-	return err
+	// Canonical compare-and-swap rescue in the migration: resets only rows
+	// that are still in a rescue-eligible non-terminal state.
+	var rescued bool
+	err := s.db.QueryRowContext(ctx, "SELECT rescued FROM agentpg_rescue_run($1)", id).Scan(&rescued)
+	if err != nil {
+		return fmt.Errorf("failed to rescue run: %w", err)
+	}
+	return nil
 }
 
 // CancelRun atomically cancels a run and all its child runs via stored procedure.

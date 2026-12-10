@@ -15,6 +15,7 @@ type Listener struct {
 	listener *pq.Listener
 	notifCh  chan driver.Notification
 	done     chan struct{}
+	loopDone chan struct{}
 	mu       sync.Mutex
 	closed   bool
 	channels []string
@@ -23,9 +24,10 @@ type Listener struct {
 // NewListener creates a new Listener using the provided connection string.
 func NewListener(connStr string) *Listener {
 	return &Listener{
-		connStr: connStr,
-		notifCh: make(chan driver.Notification, 100),
-		done:    make(chan struct{}),
+		connStr:  connStr,
+		notifCh:  make(chan driver.Notification, 100),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
 	}
 }
 
@@ -63,13 +65,14 @@ func (l *Listener) Listen(ctx context.Context, channels ...string) error {
 	l.channels = channels
 
 	// Start notification loop in background
-	go l.listenLoop()
+	go l.listenLoop(ctx)
 
 	return nil
 }
 
 // listenLoop continuously waits for notifications and sends them to the channel.
-func (l *Listener) listenLoop() {
+func (l *Listener) listenLoop(_ context.Context) {
+	defer close(l.loopDone)
 	for {
 		select {
 		case <-l.done:
@@ -104,28 +107,32 @@ func (l *Listener) Notifications() <-chan driver.Notification {
 	return l.notifCh
 }
 
-// Close stops listening and releases resources.
+// Close stops listening and releases resources. It waits for the pump goroutine
+// to exit before closing the notification channel so a concurrent send cannot
+// panic on a closed channel.
 func (l *Listener) Close() error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	if l.closed {
+		l.mu.Unlock()
 		return nil
 	}
 	l.closed = true
-
-	// Signal shutdown
 	close(l.done)
+	listener := l.listener
+	l.listener = nil
+	l.mu.Unlock()
 
-	// Close pq listener
-	if l.listener != nil {
-		_ = l.listener.Close()
-		l.listener = nil
+	// Closing the pq listener unblocks the Notify receive.
+	if listener != nil {
+		_ = listener.Close()
 	}
 
-	// Close notification channel
-	close(l.notifCh)
+	select {
+	case <-l.loopDone:
+	case <-time.After(2 * time.Second):
+	}
 
+	close(l.notifCh)
 	return nil
 }
 
