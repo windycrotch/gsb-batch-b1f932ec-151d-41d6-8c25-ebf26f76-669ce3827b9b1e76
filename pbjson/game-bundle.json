@@ -1,0 +1,2474 @@
+{
+  "nested": {
+    "pb": {
+      "nested": {
+        "CBuy": {
+          "fields": {
+            "id": {
+              "type": "uint32",
+              "id": 1
+            }
+          }
+        },
+        "SBuy": {
+          "fields": {
+            "result": {
+              "type": "uint32",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CWxpayOrder": {
+          "fields": {
+            "id": {
+              "type": "uint32",
+              "id": 1
+            },
+            "body": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SWxpayOrder": {
+          "fields": {
+            "id": {
+              "type": "uint32",
+              "id": 1
+            },
+            "payreq": {
+              "type": "string",
+              "id": 2
+            },
+            "orderid": {
+              "type": "string",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "CWxpayQuery": {
+          "fields": {
+            "transid": {
+              "type": "string",
+              "id": 1
+            }
+          }
+        },
+        "SWxpayQuery": {
+          "fields": {
+            "orderid": {
+              "type": "string",
+              "id": 1
+            },
+            "result": {
+              "type": "uint32",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "CApplePay": {
+          "fields": {
+            "id": {
+              "type": "uint32",
+              "id": 1
+            },
+            "receipt": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SApplePay": {
+          "fields": {
+            "id": {
+              "type": "uint32",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CShop": {
+          "fields": {}
+        },
+        "SShop": {
+          "fields": {
+            "list": {
+              "rule": "repeated",
+              "type": "Shop",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "Shop": {
+          "fields": {
+            "id": {
+              "type": "uint32",
+              "id": 1
+            },
+            "status": {
+              "type": "uint32",
+              "id": 2
+            },
+            "propid": {
+              "type": "uint32",
+              "id": 3
+            },
+            "payway": {
+              "type": "uint32",
+              "id": 4
+            },
+            "number": {
+              "type": "uint32",
+              "id": 5
+            },
+            "price": {
+              "type": "uint32",
+              "id": 6
+            },
+            "name": {
+              "type": "string",
+              "id": 7
+            },
+            "info": {
+              "type": "string",
+              "id": 8
+            }
+          }
+        },
+        "CJtpayOrder": {
+          "fields": {
+            "id": {
+              "type": "uint32",
+              "id": 1
+            },
+            "body": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SJtpayOrder": {
+          "fields": {
+            "id": {
+              "type": "uint32",
+              "id": 1
+            },
+            "payreq": {
+              "type": "string",
+              "id": 2
+            },
+            "orderid": {
+              "type": "string",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "ErrCode": {
+          "values": {
+            "OK": 0,
+            "NotEnoughDiamond": 1,
+            "NotEnoughCoin": 2,
+            "NotInRoom": 3,
+            "UsernameOrPwdError": 4,
+            "PhoneNumberError": 5,
+            "LoginError": 6,
+            "UsernameEmpty": 7,
+            "NameTooLong": 8,
+            "PhoneNumberEnpty": 9,
+            "PwdEmpty": 10,
+            "PwdFormatError": 11,
+            "PhoneRegisted": 12,
+            "RegistError": 13,
+            "UserDataNotExist": 14,
+            "WechatLoingFailReAuth": 15,
+            "GetWechatUserInfoFail": 16,
+            "PayOrderFail": 17,
+            "PayOrderError": 18,
+            "RoomNotExist": 19,
+            "RoomFull": 20,
+            "CreateRoomFail": 21,
+            "OperateError": 22,
+            "NiuCardError": 23,
+            "NiuValueError": 24,
+            "BetValueError": 25,
+            "GameStarted": 26,
+            "NotInRoomCannotLeave": 27,
+            "GameStartedCannotLeave": 28,
+            "StartedNotKick": 29,
+            "RunningNotVote": 30,
+            "VotingCantLaunchVote": 31,
+            "NotVoteTime": 32,
+            "NotInPrivateRoom": 33,
+            "OtherLoginThisAccount": 34,
+            "BeDealerNotEnough": 35,
+            "SitNotEnough": 36,
+            "SitDownFailed": 37,
+            "BetDealerFailed": 38,
+            "BetNotSeat": 39,
+            "BetTopLimit": 40,
+            "GameNotStart": 41,
+            "StandUpFailed": 42,
+            "DealerSitFailed": 43,
+            "BeDealerAlreadySit": 44,
+            "BeDealerAlready": 45,
+            "DepositNumberError": 46,
+            "DrawMoneyNumberError": 47,
+            "GiveNumberError": 48,
+            "GiveUseridError": 49,
+            "GiveTooMuch": 50,
+            "NotBankrupt": 51,
+            "NotRelieves": 52,
+            "NotPrizeDraw": 53,
+            "NotGotPrizeDraw": 54,
+            "BoxNotYet": 55,
+            "NotBox": 56,
+            "NotTimes": 57,
+            "AppleOrderFail": 58,
+            "MatchClassicFail": 59,
+            "EnterClassicNotEnough": 60,
+            "NotWinning": 61,
+            "AlreadyWinning": 62,
+            "NotVip": 63,
+            "NotVipTimes": 64,
+            "AlreadyInRoom": 65,
+            "NotYourTurn": 66,
+            "ErrorOperateValue": 67,
+            "Failed": 68,
+            "RepeatLogin": 69,
+            "VipTooLow": 70,
+            "ChipNotEnough": 71,
+            "BetSeatWrong": 72,
+            "NotDealerRoom": 73,
+            "SmsCodeEmpty": 74,
+            "SmsCodeWrong": 75,
+            "SmsCodeExpired": 76,
+            "ResetPwdFaild": 77,
+            "PhoneNotRegist": 78,
+            "TouristInoperable": 79,
+            "SafetycodeEmpty": 80,
+            "SafetycodeNotExist": 81,
+            "DealerDownFail": 82,
+            "MatchFail": 83,
+            "EnterFail": 84,
+            "NotReady": 85,
+            "AlreadyFold": 86,
+            "AlreadyAllin": 87,
+            "CallError": 88,
+            "RaiseError": 89,
+            "AlreadyAward": 90,
+            "AwardFaild": 91,
+            "AlreadyPrize": 92,
+            "PwdError": 93,
+            "BankNotOpen": 94,
+            "BankAlreadyOpen": 95,
+            "AlreadySitDown": 96,
+            "SignTooLong": 97,
+            "ChangeFailed": 98,
+            "AlreadyBuild": 99,
+            "ParamError": 100,
+            "AgentNotExist": 101,
+            "AgentLevelLow": 102,
+            "NotAgent": 103,
+            "AlreadyAgent": 104,
+            "WaitForAudit": 105,
+            "ProfitNotEnough": 106,
+            "ProfitOrderNotExist": 107,
+            "ProfitOrderReplied": 108,
+            "ProfitLimit": 109,
+            "AlreadySetRate": 110,
+            "ProfitRateNotEnough": 111,
+            "AgentJoinLimit": 112,
+            "AgentSetLimit": 113,
+            "ActidError": 114,
+            "ActRepeatJoin": 115,
+            "NoPosition": 116
+          }
+        },
+        "SitType": {
+          "values": {
+            "SitDown": 0,
+            "SitUp": 1
+          }
+        },
+        "AgentApproveState": {
+          "values": {
+            "AgentApprove": 0,
+            "AgentAgreed": 1,
+            "AgentRefused": 2
+          }
+        },
+        "CChatText": {
+          "fields": {
+            "content": {
+              "type": "string",
+              "id": 1
+            }
+          }
+        },
+        "SChatText": {
+          "fields": {
+            "seat": {
+              "type": "uint32",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            },
+            "content": {
+              "type": "string",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "CChatVoice": {
+          "fields": {
+            "content": {
+              "type": "string",
+              "id": 1
+            }
+          }
+        },
+        "SChatVoice": {
+          "fields": {
+            "seat": {
+              "type": "uint32",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            },
+            "content": {
+              "type": "string",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "SBroadcast": {
+          "fields": {
+            "rtype": {
+              "type": "uint32",
+              "id": 1
+            },
+            "num": {
+              "type": "uint32",
+              "id": 2
+            },
+            "content": {
+              "type": "string",
+              "id": 3
+            }
+          }
+        },
+        "CNotice": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SNotice": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "Notice",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "SPushNotice": {
+          "fields": {
+            "info": {
+              "type": "Notice",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "Notice": {
+          "fields": {
+            "rtype": {
+              "type": "int32",
+              "id": 1
+            },
+            "acttype": {
+              "type": "int32",
+              "id": 2
+            },
+            "content": {
+              "type": "string",
+              "id": 3
+            },
+            "time": {
+              "type": "string",
+              "id": 4
+            },
+            "expireTime": {
+              "type": "string",
+              "id": 5
+            }
+          }
+        },
+        "CChatLaunchVote": {
+          "fields": {}
+        },
+        "SChatLaunchVote": {
+          "fields": {
+            "seat": {
+              "type": "uint32",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CChatVote": {
+          "fields": {
+            "vote": {
+              "type": "uint32",
+              "id": 1
+            }
+          }
+        },
+        "SChatVote": {
+          "fields": {
+            "vote": {
+              "type": "uint32",
+              "id": 1
+            },
+            "seat": {
+              "type": "uint32",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "SChatVoteResult": {
+          "fields": {
+            "vote": {
+              "type": "uint32",
+              "id": 1
+            }
+          }
+        },
+        "CChatVoiceJoin": {
+          "fields": {}
+        },
+        "SChatVoiceJoin": {
+          "fields": {
+            "seat": {
+              "type": "uint32",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CChatVoiceLeft": {
+          "fields": {}
+        },
+        "SChatVoiceLeft": {
+          "fields": {
+            "seat": {
+              "type": "uint32",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CLogin": {
+          "fields": {
+            "phone": {
+              "type": "string",
+              "id": 1
+            },
+            "password": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SLogin": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CRegist": {
+          "fields": {
+            "nickname": {
+              "type": "string",
+              "id": 1
+            },
+            "phone": {
+              "type": "string",
+              "id": 2
+            },
+            "password": {
+              "type": "string",
+              "id": 3
+            },
+            "smscode": {
+              "type": "string",
+              "id": 4
+            },
+            "safetycode": {
+              "type": "string",
+              "id": 5
+            }
+          }
+        },
+        "SRegist": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CWxLogin": {
+          "fields": {
+            "wxcode": {
+              "type": "string",
+              "id": 1
+            },
+            "token": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SWxLogin": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "token": {
+              "type": "string",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "SLoginOut": {
+          "fields": {
+            "rtype": {
+              "type": "int32",
+              "id": 1
+            }
+          }
+        },
+        "CResetPwd": {
+          "fields": {
+            "phone": {
+              "type": "string",
+              "id": 1
+            },
+            "password": {
+              "type": "string",
+              "id": 2
+            },
+            "smscode": {
+              "type": "string",
+              "id": 3
+            }
+          }
+        },
+        "SResetPwd": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CTourist": {
+          "fields": {
+            "account": {
+              "type": "string",
+              "id": 1
+            },
+            "password": {
+              "type": "string",
+              "id": 2
+            },
+            "time": {
+              "type": "int64",
+              "id": 3
+            }
+          }
+        },
+        "STourist": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CPing": {
+          "fields": {
+            "time": {
+              "type": "uint32",
+              "id": 1
+            }
+          }
+        },
+        "SPing": {
+          "fields": {
+            "time": {
+              "type": "uint32",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CUserData": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            }
+          }
+        },
+        "SUserData": {
+          "fields": {
+            "data": {
+              "type": "UserData",
+              "id": 1
+            },
+            "info": {
+              "type": "TopInfo",
+              "id": 2
+            },
+            "game": {
+              "type": "bool",
+              "id": 3
+            },
+            "bank": {
+              "type": "bool",
+              "id": 4
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 5
+            }
+          }
+        },
+        "CGetCurrency": {
+          "fields": {}
+        },
+        "SGetCurrency": {
+          "fields": {
+            "data": {
+              "type": "Currency",
+              "id": 1
+            }
+          }
+        },
+        "SPushCurrency": {
+          "fields": {
+            "rtype": {
+              "type": "uint32",
+              "id": 1
+            },
+            "data": {
+              "type": "Currency",
+              "id": 2
+            }
+          }
+        },
+        "BankType": {
+          "values": {
+            "BankSelect": 0,
+            "BankDeposit": 1,
+            "BankDraw": 2,
+            "BankGift": 3,
+            "BankOpen": 4,
+            "BankResetPwd": 5
+          }
+        },
+        "CBank": {
+          "fields": {
+            "rtype": {
+              "type": "BankType",
+              "id": 1
+            },
+            "amount": {
+              "type": "uint32",
+              "id": 2
+            },
+            "userid": {
+              "type": "string",
+              "id": 3
+            },
+            "phone": {
+              "type": "string",
+              "id": 4
+            },
+            "password": {
+              "type": "string",
+              "id": 5
+            },
+            "smscode": {
+              "type": "string",
+              "id": 6
+            }
+          }
+        },
+        "SBank": {
+          "fields": {
+            "rtype": {
+              "type": "BankType",
+              "id": 1
+            },
+            "amount": {
+              "type": "uint32",
+              "id": 2
+            },
+            "userid": {
+              "type": "string",
+              "id": 3
+            },
+            "phone": {
+              "type": "string",
+              "id": 4
+            },
+            "balance": {
+              "type": "int64",
+              "id": 5
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 6
+            }
+          }
+        },
+        "CBankLog": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SBankLog": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "count": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "BankLog",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 6
+            }
+          }
+        },
+        "CRank": {
+          "fields": {}
+        },
+        "SRank": {
+          "fields": {
+            "list": {
+              "rule": "repeated",
+              "type": "Rank",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CTask": {
+          "fields": {}
+        },
+        "STask": {
+          "fields": {
+            "list": {
+              "rule": "repeated",
+              "type": "Task",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CTaskPrize": {
+          "fields": {
+            "type": {
+              "type": "int32",
+              "id": 1
+            }
+          }
+        },
+        "STaskPrize": {
+          "fields": {
+            "type": {
+              "type": "int32",
+              "id": 1
+            },
+            "coin": {
+              "type": "int64",
+              "id": 2
+            },
+            "diamond": {
+              "type": "int64",
+              "id": 3
+            },
+            "next": {
+              "type": "Task",
+              "id": 4
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 5
+            }
+          }
+        },
+        "CLucky": {
+          "fields": {}
+        },
+        "SLucky": {
+          "fields": {
+            "list": {
+              "rule": "repeated",
+              "type": "Lucky",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "LoginPrizeType": {
+          "values": {
+            "LoginPrizeSelect": 0,
+            "LoginPrizeDraw": 1
+          }
+        },
+        "CLoginPrize": {
+          "fields": {
+            "type": {
+              "type": "LoginPrizeType",
+              "id": 1
+            },
+            "day": {
+              "type": "uint32",
+              "id": 2
+            }
+          }
+        },
+        "SLoginPrize": {
+          "fields": {
+            "type": {
+              "type": "LoginPrizeType",
+              "id": 1
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "LoginPrize",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "CRoomRecord": {
+          "fields": {
+            "gtype": {
+              "type": "int32",
+              "id": 1
+            },
+            "page": {
+              "type": "uint32",
+              "id": 2
+            }
+          }
+        },
+        "SRoomRecord": {
+          "fields": {
+            "gtype": {
+              "type": "int32",
+              "id": 1
+            },
+            "page": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "RoomRecord",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "CSignature": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "content": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SSignature": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "content": {
+              "type": "string",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "CLatLng": {
+          "fields": {
+            "lat": {
+              "type": "string",
+              "id": 1
+            },
+            "lng": {
+              "type": "string",
+              "id": 2
+            },
+            "address": {
+              "type": "string",
+              "id": 3
+            },
+            "userid": {
+              "type": "string",
+              "id": 4
+            }
+          }
+        },
+        "SLatLng": {
+          "fields": {
+            "error": {
+              "type": "ErrCode",
+              "id": 1
+            }
+          }
+        },
+        "CActivity": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SActivity": {
+          "fields": {
+            "list": {
+              "rule": "repeated",
+              "type": "Activity",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CJoinActivity": {
+          "fields": {
+            "actid": {
+              "type": "string",
+              "id": 1
+            },
+            "selfid": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "SJoinActivity": {
+          "fields": {
+            "actid": {
+              "type": "string",
+              "id": 1
+            },
+            "joinTime": {
+              "type": "string",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "UserData": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "nickname": {
+              "type": "string",
+              "id": 2
+            },
+            "phone": {
+              "type": "string",
+              "id": 3
+            },
+            "sex": {
+              "type": "uint32",
+              "id": 4
+            },
+            "photo": {
+              "type": "string",
+              "id": 5
+            },
+            "agent": {
+              "type": "string",
+              "id": 6
+            },
+            "coin": {
+              "type": "int64",
+              "id": 7
+            },
+            "diamond": {
+              "type": "int64",
+              "id": 8
+            },
+            "card": {
+              "type": "int64",
+              "id": 9
+            },
+            "chip": {
+              "type": "int64",
+              "id": 10
+            },
+            "vip": {
+              "type": "uint32",
+              "id": 11
+            },
+            "sign": {
+              "type": "string",
+              "id": 12
+            }
+          }
+        },
+        "Currency": {
+          "fields": {
+            "coin": {
+              "type": "int64",
+              "id": 1
+            },
+            "diamond": {
+              "type": "int64",
+              "id": 2
+            },
+            "card": {
+              "type": "int64",
+              "id": 3
+            },
+            "chip": {
+              "type": "int64",
+              "id": 4
+            }
+          }
+        },
+        "TopInfo": {
+          "fields": {
+            "topchips": {
+              "type": "int64",
+              "id": 1
+            },
+            "topwinchip": {
+              "type": "int64",
+              "id": 2
+            },
+            "registtime": {
+              "type": "string",
+              "id": 3
+            },
+            "logintime": {
+              "type": "string",
+              "id": 4
+            }
+          }
+        },
+        "Rank": {
+          "fields": {
+            "coin": {
+              "type": "int64",
+              "id": 1
+            },
+            "nickname": {
+              "type": "string",
+              "id": 2
+            },
+            "photo": {
+              "type": "string",
+              "id": 3
+            },
+            "userid": {
+              "type": "string",
+              "id": 4
+            },
+            "sign": {
+              "type": "string",
+              "id": 5
+            },
+            "weixin": {
+              "type": "string",
+              "id": 6
+            }
+          }
+        },
+        "Task": {
+          "fields": {
+            "taskid": {
+              "type": "int32",
+              "id": 1
+            },
+            "type": {
+              "type": "int32",
+              "id": 2
+            },
+            "name": {
+              "type": "string",
+              "id": 3
+            },
+            "count": {
+              "type": "uint32",
+              "id": 4
+            },
+            "coin": {
+              "type": "int64",
+              "id": 5
+            },
+            "diamond": {
+              "type": "int64",
+              "id": 6
+            },
+            "num": {
+              "type": "uint32",
+              "id": 7
+            }
+          }
+        },
+        "Lucky": {
+          "fields": {
+            "luckyid": {
+              "type": "int32",
+              "id": 1
+            },
+            "gtype": {
+              "type": "int32",
+              "id": 2
+            },
+            "name": {
+              "type": "string",
+              "id": 3
+            },
+            "count": {
+              "type": "uint32",
+              "id": 4
+            },
+            "coin": {
+              "type": "int64",
+              "id": 5
+            },
+            "diamond": {
+              "type": "int64",
+              "id": 6
+            },
+            "num": {
+              "type": "uint32",
+              "id": 7
+            }
+          }
+        },
+        "LoginPrize": {
+          "fields": {
+            "day": {
+              "type": "uint32",
+              "id": 1
+            },
+            "coin": {
+              "type": "int64",
+              "id": 2
+            },
+            "diamond": {
+              "type": "int64",
+              "id": 3
+            },
+            "status": {
+              "type": "LoginPrizeStatus",
+              "id": 4
+            }
+          },
+          "nested": {
+            "LoginPrizeStatus": {
+              "values": {
+                "LoginPrizeNone": 0,
+                "LoginPrizeDone": 1,
+                "LoginPrizeGot": 2
+              }
+            }
+          }
+        },
+        "RoomRecord": {
+          "fields": {
+            "info": {
+              "type": "RoomRecordInfo",
+              "id": 1
+            },
+            "roundlist": {
+              "rule": "repeated",
+              "type": "RoundRecord",
+              "id": 2
+            },
+            "rolelist": {
+              "rule": "repeated",
+              "type": "RoleRecord",
+              "id": 3
+            }
+          }
+        },
+        "RoomRecordInfo": {
+          "fields": {
+            "Roomid": {
+              "type": "string",
+              "id": 1
+            },
+            "Gtype": {
+              "type": "int32",
+              "id": 2
+            },
+            "Rtype": {
+              "type": "int32",
+              "id": 3
+            },
+            "Dtype": {
+              "type": "int32",
+              "id": 4
+            },
+            "Rname": {
+              "type": "string",
+              "id": 5
+            },
+            "Count": {
+              "type": "uint32",
+              "id": 6
+            },
+            "Ante": {
+              "type": "uint32",
+              "id": 7
+            },
+            "Code": {
+              "type": "string",
+              "id": 8
+            },
+            "Round": {
+              "type": "uint32",
+              "id": 9
+            },
+            "Cid": {
+              "type": "string",
+              "id": 10
+            },
+            "Ctime": {
+              "type": "uint32",
+              "id": 11
+            },
+            "Pub": {
+              "type": "bool",
+              "id": 12
+            },
+            "Minimum": {
+              "type": "int64",
+              "id": 13
+            },
+            "Maximum": {
+              "type": "int64",
+              "id": 14
+            },
+            "Mode": {
+              "type": "uint32",
+              "id": 15
+            },
+            "Multiple": {
+              "type": "uint32",
+              "id": 16
+            }
+          }
+        },
+        "RoundRecord": {
+          "fields": {
+            "Roomid": {
+              "type": "string",
+              "id": 1
+            },
+            "Round": {
+              "type": "uint32",
+              "id": 2
+            },
+            "Dealer": {
+              "type": "string",
+              "id": 3
+            },
+            "Roles": {
+              "rule": "repeated",
+              "type": "RoundRoleRecord",
+              "id": 4
+            },
+            "Ctime": {
+              "type": "string",
+              "id": 5
+            }
+          }
+        },
+        "RoundRoleRecord": {
+          "fields": {
+            "Userid": {
+              "type": "string",
+              "id": 1
+            },
+            "Cards": {
+              "rule": "repeated",
+              "type": "uint32",
+              "id": 2
+            },
+            "Value": {
+              "type": "uint32",
+              "id": 3
+            },
+            "Score": {
+              "type": "int64",
+              "id": 4
+            },
+            "Rest": {
+              "type": "int64",
+              "id": 5
+            },
+            "Bets": {
+              "type": "int64",
+              "id": 6
+            }
+          }
+        },
+        "RoleRecord": {
+          "fields": {
+            "Roomid": {
+              "type": "string",
+              "id": 1
+            },
+            "Gtype": {
+              "type": "int32",
+              "id": 2
+            },
+            "Userid": {
+              "type": "string",
+              "id": 3
+            },
+            "Nickname": {
+              "type": "string",
+              "id": 4
+            },
+            "Photo": {
+              "type": "string",
+              "id": 5
+            },
+            "Score": {
+              "type": "int64",
+              "id": 6
+            },
+            "Rest": {
+              "type": "int64",
+              "id": 7
+            },
+            "Joins": {
+              "type": "uint32",
+              "id": 8
+            }
+          }
+        },
+        "BankLog": {
+          "fields": {
+            "Ctime": {
+              "type": "string",
+              "id": 1
+            },
+            "Type": {
+              "type": "int32",
+              "id": 2
+            },
+            "Num": {
+              "type": "int64",
+              "id": 3
+            },
+            "Rest": {
+              "type": "int64",
+              "id": 4
+            },
+            "From": {
+              "type": "string",
+              "id": 5
+            }
+          }
+        },
+        "Activity": {
+          "fields": {
+            "id": {
+              "type": "string",
+              "id": 1
+            },
+            "title": {
+              "type": "string",
+              "id": 2
+            },
+            "content": {
+              "type": "string",
+              "id": 3
+            },
+            "startTime": {
+              "type": "string",
+              "id": 4
+            },
+            "endTime": {
+              "type": "string",
+              "id": 5
+            },
+            "joinTime": {
+              "type": "string",
+              "id": 6
+            },
+            "type": {
+              "type": "int32",
+              "id": 7
+            },
+            "over": {
+              "type": "bool",
+              "id": 8
+            }
+          }
+        },
+        "CAgentJoin": {
+          "fields": {
+            "agentname": {
+              "type": "string",
+              "id": 1
+            },
+            "agentid": {
+              "type": "string",
+              "id": 2
+            },
+            "realname": {
+              "type": "string",
+              "id": 3
+            },
+            "weixin": {
+              "type": "string",
+              "id": 4
+            }
+          }
+        },
+        "SAgentJoin": {
+          "fields": {
+            "level": {
+              "type": "uint32",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CMyAgent": {
+          "fields": {}
+        },
+        "SMyAgent": {
+          "fields": {
+            "agentname": {
+              "type": "string",
+              "id": 1
+            },
+            "agentid": {
+              "type": "string",
+              "id": 2
+            },
+            "address": {
+              "type": "string",
+              "id": 3
+            },
+            "profit": {
+              "type": "int64",
+              "id": 4
+            },
+            "WeekProfit": {
+              "type": "int64",
+              "id": 5
+            },
+            "WeekPlayerProfit": {
+              "type": "int64",
+              "id": 6
+            },
+            "HistoryProfit": {
+              "type": "int64",
+              "id": 7
+            },
+            "SubPlayerProfit": {
+              "type": "int64",
+              "id": 8
+            },
+            "SubAgentProfit": {
+              "type": "int64",
+              "id": 9
+            },
+            "PopularizeURL": {
+              "type": "string",
+              "id": 10
+            },
+            "state": {
+              "type": "uint32",
+              "id": 11
+            },
+            "level": {
+              "type": "uint32",
+              "id": 12
+            },
+            "Build": {
+              "type": "uint32",
+              "id": 13
+            },
+            "AgentChild": {
+              "type": "uint32",
+              "id": 14
+            },
+            "BuildVaild": {
+              "type": "uint32",
+              "id": 15
+            },
+            "ProfitRate": {
+              "type": "uint32",
+              "id": 16
+            },
+            "ProfitMonth": {
+              "type": "int64",
+              "id": 17
+            },
+            "AgentTitle": {
+              "type": "int32",
+              "id": 18
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 19
+            },
+            "profitFirst": {
+              "type": "int64",
+              "id": 20
+            },
+            "profitSecond": {
+              "type": "int64",
+              "id": 21
+            },
+            "profitLastMonth": {
+              "type": "int64",
+              "id": 22
+            }
+          }
+        },
+        "CAgentManage": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "agentid": {
+              "type": "string",
+              "id": 2
+            },
+            "userid": {
+              "type": "string",
+              "id": 3
+            }
+          }
+        },
+        "SAgentManage": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "count": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "AgentManage",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "AgentManage": {
+          "fields": {
+            "agentid": {
+              "type": "string",
+              "id": 1
+            },
+            "address": {
+              "type": "string",
+              "id": 2
+            },
+            "num": {
+              "type": "uint32",
+              "id": 3
+            },
+            "profit": {
+              "type": "int64",
+              "id": 4
+            },
+            "level": {
+              "type": "uint32",
+              "id": 5
+            },
+            "rate": {
+              "type": "uint32",
+              "id": 6
+            },
+            "AgentTitle": {
+              "type": "int32",
+              "id": 7
+            }
+          }
+        },
+        "CAgentProfitManage": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "agentid": {
+              "type": "string",
+              "id": 2
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 3
+            },
+            "rate": {
+              "type": "uint32",
+              "id": 4
+            },
+            "startTime": {
+              "type": "string",
+              "id": 5
+            },
+            "endTime": {
+              "type": "string",
+              "id": 6
+            },
+            "userid": {
+              "type": "string",
+              "id": 7
+            }
+          }
+        },
+        "SAgentProfitManage": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "count": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "AgentProfitManage",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            },
+            "total": {
+              "type": "int64",
+              "id": 5
+            }
+          }
+        },
+        "AgentProfitManage": {
+          "fields": {
+            "agentid": {
+              "type": "string",
+              "id": 1
+            },
+            "nickname": {
+              "type": "string",
+              "id": 2
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 3
+            },
+            "rate": {
+              "type": "uint32",
+              "id": 4
+            },
+            "level": {
+              "type": "uint32",
+              "id": 5
+            },
+            "AgentTitle": {
+              "type": "int32",
+              "id": 6
+            },
+            "bringProfit": {
+              "type": "int64",
+              "id": 7
+            },
+            "vaild": {
+              "type": "uint32",
+              "id": 8
+            },
+            "count": {
+              "type": "uint32",
+              "id": 9
+            }
+          }
+        },
+        "CSetAgentNote": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 2
+            },
+            "selfid": {
+              "type": "string",
+              "id": 3
+            }
+          }
+        },
+        "SSetAgentNote": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "SetAgentNote": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 2
+            }
+          }
+        },
+        "CAgentProfit": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "time": {
+              "type": "string",
+              "id": 2
+            },
+            "level": {
+              "type": "uint32",
+              "id": 3
+            },
+            "agentid": {
+              "type": "string",
+              "id": 4
+            }
+          }
+        },
+        "SAgentProfit": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "count": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "AgentProfitDetail",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "AgentProfitDetail": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "profit": {
+              "type": "int64",
+              "id": 2
+            },
+            "level": {
+              "type": "uint32",
+              "id": 3
+            },
+            "gtype": {
+              "type": "int32",
+              "id": 4
+            },
+            "rate": {
+              "type": "uint32",
+              "id": 5
+            },
+            "type": {
+              "type": "int32",
+              "id": 6
+            }
+          }
+        },
+        "CAgentDayProfit": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "startTime": {
+              "type": "string",
+              "id": 2
+            },
+            "endTime": {
+              "type": "string",
+              "id": 3
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 4
+            },
+            "userid": {
+              "type": "string",
+              "id": 5
+            },
+            "selfid": {
+              "type": "string",
+              "id": 6
+            }
+          }
+        },
+        "SAgentDayProfit": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "count": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "AgentDayProfitDetail",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            },
+            "total": {
+              "type": "int64",
+              "id": 5
+            }
+          }
+        },
+        "AgentDayProfitDetail": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "profit": {
+              "type": "int64",
+              "id": 2
+            },
+            "day": {
+              "type": "uint32",
+              "id": 3
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 4
+            },
+            "nickname": {
+              "type": "string",
+              "id": 5
+            },
+            "profitFirst": {
+              "type": "int64",
+              "id": 6
+            },
+            "profitSecond": {
+              "type": "int64",
+              "id": 7
+            },
+            "profitMonth": {
+              "type": "int64",
+              "id": 8
+            }
+          }
+        },
+        "CAgentProfitOrder": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "type": {
+              "type": "uint32",
+              "id": 2
+            },
+            "startTime": {
+              "type": "string",
+              "id": 3
+            },
+            "endTime": {
+              "type": "string",
+              "id": 4
+            },
+            "agentid": {
+              "type": "string",
+              "id": 5
+            }
+          }
+        },
+        "SAgentProfitOrder": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "count": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "AgentProfitOrder",
+              "id": 3
+            },
+            "type": {
+              "type": "uint32",
+              "id": 4
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 5
+            }
+          }
+        },
+        "AgentProfitOrder": {
+          "fields": {
+            "orderid": {
+              "type": "string",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            },
+            "nickname": {
+              "type": "string",
+              "id": 3
+            },
+            "profit": {
+              "type": "int64",
+              "id": 4
+            },
+            "applytime": {
+              "type": "string",
+              "id": 5
+            },
+            "replytime": {
+              "type": "string",
+              "id": 6
+            },
+            "state": {
+              "type": "int32",
+              "id": 7
+            }
+          }
+        },
+        "CAgentProfitApply": {
+          "fields": {
+            "profit": {
+              "type": "uint32",
+              "id": 1
+            }
+          }
+        },
+        "SAgentProfitApply": {
+          "fields": {
+            "profit": {
+              "type": "uint32",
+              "id": 1
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 2
+            }
+          }
+        },
+        "CAgentProfitReply": {
+          "fields": {
+            "orderid": {
+              "type": "string",
+              "id": 1
+            },
+            "state": {
+              "type": "int32",
+              "id": 2
+            }
+          }
+        },
+        "SAgentProfitReply": {
+          "fields": {
+            "orderid": {
+              "type": "string",
+              "id": 1
+            },
+            "state": {
+              "type": "int32",
+              "id": 2
+            },
+            "profit": {
+              "type": "int64",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "CAgentProfitRank": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            }
+          }
+        },
+        "SAgentProfitRank": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "count": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "AgentProfit",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "AgentProfit": {
+          "fields": {
+            "nickname": {
+              "type": "string",
+              "id": 1
+            },
+            "address": {
+              "type": "string",
+              "id": 2
+            },
+            "userid": {
+              "type": "string",
+              "id": 3
+            },
+            "profit": {
+              "type": "int64",
+              "id": 4
+            }
+          }
+        },
+        "CAgentPlayerManage": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            },
+            "state": {
+              "type": "AgentApproveState",
+              "id": 3
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 4
+            },
+            "level": {
+              "type": "uint32",
+              "id": 5
+            },
+            "selfid": {
+              "type": "string",
+              "id": 6
+            }
+          }
+        },
+        "SAgentPlayerManage": {
+          "fields": {
+            "page": {
+              "type": "uint32",
+              "id": 1
+            },
+            "count": {
+              "type": "uint32",
+              "id": 2
+            },
+            "list": {
+              "rule": "repeated",
+              "type": "AgentPlayerManage",
+              "id": 3
+            },
+            "state": {
+              "type": "AgentApproveState",
+              "id": 4
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 5
+            }
+          }
+        },
+        "AgentPlayerManage": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "nickname": {
+              "type": "string",
+              "id": 2
+            },
+            "coin": {
+              "type": "int64",
+              "id": 3
+            },
+            "agentid": {
+              "type": "string",
+              "id": 4
+            },
+            "address": {
+              "type": "string",
+              "id": 5
+            },
+            "agentname": {
+              "type": "string",
+              "id": 6
+            },
+            "level": {
+              "type": "uint32",
+              "id": 7
+            },
+            "profitRate": {
+              "type": "uint32",
+              "id": 8
+            },
+            "jointime": {
+              "type": "string",
+              "id": 9
+            },
+            "state": {
+              "type": "uint32",
+              "id": 10
+            },
+            "loginTime": {
+              "type": "string",
+              "id": 11
+            },
+            "agentnote": {
+              "type": "string",
+              "id": 12
+            },
+            "bringProfit": {
+              "type": "int64",
+              "id": 13
+            },
+            "ctime": {
+              "type": "string",
+              "id": 14
+            }
+          }
+        },
+        "CAgentPlayerApprove": {
+          "fields": {
+            "state": {
+              "type": "AgentApproveState",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            },
+            "selfid": {
+              "type": "string",
+              "id": 3
+            }
+          }
+        },
+        "SAgentPlayerApprove": {
+          "fields": {
+            "state": {
+              "type": "AgentApproveState",
+              "id": 1
+            },
+            "userid": {
+              "type": "string",
+              "id": 2
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 3
+            }
+          }
+        },
+        "CSetAgentProfitRate": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "rate": {
+              "type": "uint32",
+              "id": 2
+            },
+            "password": {
+              "type": "string",
+              "id": 3
+            },
+            "selfid": {
+              "type": "string",
+              "id": 4
+            }
+          }
+        },
+        "SSetAgentProfitRate": {
+          "fields": {
+            "userid": {
+              "type": "string",
+              "id": 1
+            },
+            "rate": {
+              "type": "uint32",
+              "id": 2
+            },
+            "rest": {
+              "type": "uint32",
+              "id": 3
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 4
+            }
+          }
+        },
+        "CGetAgent": {
+          "fields": {
+            "agentid": {
+              "type": "string",
+              "id": 1
+            }
+          }
+        },
+        "SGetAgent": {
+          "fields": {
+            "agentid": {
+              "type": "string",
+              "id": 1
+            },
+            "nickname": {
+              "type": "string",
+              "id": 2
+            },
+            "agentname": {
+              "type": "string",
+              "id": 3
+            },
+            "realname": {
+              "type": "string",
+              "id": 4
+            },
+            "weixin": {
+              "type": "string",
+              "id": 5
+            },
+            "vaild": {
+              "type": "bool",
+              "id": 6
+            },
+            "error": {
+              "type": "ErrCode",
+              "id": 7
+            }
+          }
+        }
+      }
+    }
+  }
+}
