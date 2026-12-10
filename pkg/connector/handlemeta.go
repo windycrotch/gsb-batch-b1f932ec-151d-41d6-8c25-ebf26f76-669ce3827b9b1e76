@@ -159,9 +159,10 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 			}
 		}
 		m.sendBridgeState(m.metaState)
-		if stopPeriodicReconnect := m.stopPeriodicReconnect.Swap(nil); stopPeriodicReconnect != nil {
-			(*stopPeriodicReconnect)()
-		}
+		// Terminal permanent failure: stop the periodic refresh loop and the
+		// table-handling loop together with the whole generation so no
+		// background loop or connection survives the failed attempt.
+		m.closeFBGeneration()
 	default:
 		log.Warn().Type("event_type", evt).Msg("Unrecognized event type from messagix")
 	}
@@ -194,12 +195,11 @@ type parsedTable struct {
 	IsInitial bool
 }
 
+// handleTableLoop drains parsed tables and dispatches their events. Its ctx is
+// the owning connection generation's context: the generation cleanup cancels it
+// and waits for this loop to exit, so no cancel-handle swap inside the goroutine
+// can race with a concurrent disconnect/reconnect.
 func (m *MetaClient) handleTableLoop(ctx context.Context) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if oldCancel := m.stopHandlingTables.Swap(&cancel); oldCancel != nil {
-		(*oldCancel)()
-	}
 	m.tableLoopLock.Lock()
 	defer m.tableLoopLock.Unlock()
 	if ctx.Err() != nil {

@@ -23,6 +23,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/status"
 
+	"go.mau.fi/mautrix-meta/pkg/connector/reconnect"
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
@@ -37,7 +38,6 @@ type MetaClient struct {
 	UserLogin *bridgev2.UserLogin
 	Ghost     *bridgev2.Ghost
 
-	stopHandlingTables   atomic.Pointer[context.CancelFunc]
 	initialTable         atomic.Pointer[table.LSTable]
 	initialTableHandled  atomic.Bool
 	unhandledTables      atomic.Int32
@@ -52,9 +52,7 @@ type MetaClient struct {
 	communityStaleLock   exsync.KeyedMutex[int64]
 	backfillLock         sync.Mutex
 	mediaRefreshLock     exsync.KeyedMutex[int64]
-	connectLock          sync.Mutex
 	pushRegistrationLock sync.Mutex
-	stopConnectAttempt   atomic.Pointer[context.CancelFunc]
 	permanentErrored     atomic.Bool
 	reconnecting         atomic.Bool
 
@@ -71,12 +69,23 @@ type MetaClient struct {
 	connectBackgroundWAOfflineSync *exsync.Event
 	connectBackgroundWAEventCount  atomic.Uint32
 
-	stopPeriodicReconnect atomic.Pointer[context.CancelFunc]
-	lastFullReconnect     time.Time
-	lastError24Reconnect  time.Time
-	connectWaiter         *exsync.Event
-	e2eeConnectWaiter     *exsync.Event
-	firstE2EEConnectDone  bool
+	// fbGate serializes every effective Facebook connection/reconnect trigger
+	// for this login: concurrent triggers either own the single attempt or
+	// fail fast (ErrBusy semantics), so cancel handles and loops can never be
+	// rewritten by two attempts at once.
+	fbGate reconnect.Gate
+	// fbGen is the current connection generation. Its context is the single
+	// cancellation root for the connect chain, the table-handling loop and the
+	// periodic reconnect loop; cleanup cancels it and waits for tracked loops.
+	fbGenMu  sync.Mutex
+	fbGen    *reconnect.Generation
+	fbGenSeq atomic.Uint64
+
+	lastFullReconnect    time.Time
+	lastError24Reconnect time.Time
+	connectWaiter        *exsync.Event
+	e2eeConnectWaiter    *exsync.Event
+	firstE2EEConnectDone bool
 
 	lastStateSave     time.Time
 	lastStateSaveLock sync.Mutex
@@ -163,12 +172,17 @@ func (m *MetaClient) ensureMessagixClient() {
 	}
 }
 
+// Connect is the bridgev2 NetworkAPI entry point. The fbGate makes concurrent
+// connect/reconnect triggers for the same login single-flight: the first caller
+// owns the attempt and every parallel caller returns immediately instead of
+// starting a second attempt that would rewrite cancellation handles and leak
+// loops.
 func (m *MetaClient) Connect(ctx context.Context) {
-	if !m.connectLock.TryLock() {
-		zerolog.Ctx(ctx).Error().Msg("Connect called multiple times in parallel")
+	if !m.fbGate.TryEnter() {
+		zerolog.Ctx(ctx).Error().Msg("Connect called while another reconnect attempt is active; ignoring duplicate request")
 		return
 	}
-	defer m.connectLock.Unlock()
+	defer m.fbGate.Leave()
 	m.connect(ctx)
 }
 
@@ -179,12 +193,13 @@ func (m *MetaClient) connect(ctx context.Context) {
 		m.waState.StateEvent = status.StateConnecting
 		m.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
 	}
-	retryCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if oldCancel := m.stopConnectAttempt.Swap(&cancel); oldCancel != nil {
-		(*oldCancel)()
-	}
-	m.connectWithRetry(retryCtx, ctx, 0)
+	// The generation context is the single cancellation root for this attempt
+	// and every loop it starts. It is intentionally not cancelled when this
+	// function returns: the established table loop, periodic refresh loop and
+	// messagix socket must outlive the connect call. The generation is torn
+	// down by the next generation or by Disconnect.
+	gen := m.newFBGeneration(ctx)
+	m.connectWithRetry(gen.Context(), gen.Context(), 0)
 }
 
 const MaxConnectRetries = 10
@@ -209,6 +224,10 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 	m.ensureMessagixClient()
 	cli := m.Client
 	if cli == nil {
+		// No usable session/cookies: this is a permanent credential problem,
+		// not a transient network failure, so latch the terminal state and do
+		// not enter the retry loop.
+		m.permanentErrored.Store(true)
 		m.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateBadCredentials,
 			Error:      MetaNotLoggedIn,
@@ -216,7 +235,10 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 		return
 	}
 	if attempts > 0 {
-		retryIn := time.Duration(1<<attempts) * time.Second
+		// Cap the exponential backoff so a long outage cannot park the session
+		// in "connecting" for many minutes between retries.
+		shift := min(attempts, 5)
+		retryIn := time.Duration(1<<shift) * time.Second
 		zerolog.Ctx(ctx).Debug().Stringer("retry_in", retryIn).Msg("Sleeping before retrying connection")
 		select {
 		case <-time.After(retryIn):
@@ -255,9 +277,9 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 	currentUser, initialTable, err := cli.LoadMessagesPage(ctx)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to load messages page")
-		if stopPeriodicReconnect := m.stopPeriodicReconnect.Swap(nil); stopPeriodicReconnect != nil {
-			(*stopPeriodicReconnect)()
-		}
+		// Any periodic loop from the previous generation is already cancelled
+		// by newFBGeneration/closeFBGeneration; the current attempt has not
+		// started a new one yet.
 		if errors.Is(err, httpclient.ErrTokenInvalidated) || errors.Is(err, httpclient.ErrUserIDIsZero) {
 			state := status.BridgeState{
 				StateEvent: status.StateBadCredentials,
@@ -368,7 +390,7 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 
 func (m *MetaClient) connectWithTable(ctx context.Context, initialTable *table.LSTable, currentUser types.UserInfo) {
 	zerolog.Ctx(ctx).Debug().Msg("Loaded messages page, connecting to MQTT with initial table")
-	go m.handleTableLoop(ctx)
+	m.goFBLoop(m.handleTableLoop)
 	m.permanentErrored.Store(false)
 
 	var err error
@@ -407,11 +429,11 @@ func (m *MetaClient) connectWithTable(ctx context.Context, initialTable *table.L
 		return
 	}
 
-	go m.periodicReconnect()
+	m.goFBLoop(m.periodicReconnect)
 }
 
 func (m *MetaClient) connectWithCache(ctx context.Context) {
-	go m.handleTableLoop(ctx)
+	m.goFBLoop(m.handleTableLoop)
 
 	m.initialTableHandled.Store(true)
 	err := m.Client.Connect(ctx)
@@ -424,28 +446,28 @@ func (m *MetaClient) connectWithCache(ctx context.Context) {
 		return
 	}
 
-	go m.periodicReconnect()
+	m.goFBLoop(m.periodicReconnect)
 }
 
-func (m *MetaClient) periodicReconnect() {
+// periodicReconnect is the forced-refresh loop. It is bound to the connection
+// generation via ctx: cancelling the generation (disconnect / next reconnect)
+// stops the ticker immediately. Each tick dispatches FullReconnect in a
+// separate goroutine so the loop never waits on the generation cleanup that
+// FullReconnect itself triggers (which would otherwise join its own WaitGroup).
+func (m *MetaClient) periodicReconnect(ctx context.Context) {
 	if m.Main.Config.ForceRefreshIntervalSeconds <= 0 {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if oldCancel := m.stopPeriodicReconnect.Swap(&cancel); oldCancel != nil {
-		(*oldCancel)()
-	}
 	interval := time.Duration(m.Main.Config.ForceRefreshIntervalSeconds) * time.Second
 	interval -= rand.N(interval / 10)
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	m.UserLogin.Log.Info().Stringer("interval", interval).Msg("Starting periodic reconnect loop")
 	for {
 		select {
-		case <-timer.C:
+		case <-ticker.C:
 			m.UserLogin.Log.Info().Msg("Doing periodic reconnect")
-			m.FullReconnect()
+			go m.FullReconnect()
 		case <-ctx.Done():
 			return
 		}
@@ -658,9 +680,11 @@ func (m *MetaClient) Disconnect() {
 
 func (m *MetaClient) disconnect(dumpState bool) (state json.RawMessage) {
 	m.permanentErrored.Store(false)
-	if stopConnectAttempt := m.stopConnectAttempt.Swap(nil); stopConnectAttempt != nil {
-		(*stopConnectAttempt)()
-	}
+	// Cancel the active generation first: this propagates cancellation to the
+	// connect/retry chain, the table-handling loop and the periodic loop, and
+	// waits for the tracked loops to exit so a replaced attempt cannot leave
+	// background loops behind.
+	m.closeFBGeneration()
 	if cli := m.Client; cli != nil {
 		cli.SetEventHandler(nil)
 		cli.Disconnect()
@@ -676,12 +700,6 @@ func (m *MetaClient) disconnect(dumpState bool) (state json.RawMessage) {
 	if ecli := m.E2EEClient; ecli != nil {
 		ecli.Disconnect()
 		m.E2EEClient = nil
-	}
-	if stopTableLoop := m.stopHandlingTables.Swap(nil); stopTableLoop != nil {
-		(*stopTableLoop)()
-	}
-	if stopPeriodicReconnect := m.stopPeriodicReconnect.Swap(nil); stopPeriodicReconnect != nil {
-		(*stopPeriodicReconnect)()
 	}
 	if stopE2EEReconnect := m.stopE2EEReconnect.Swap(nil); stopE2EEReconnect != nil {
 		(*stopE2EEReconnect)()
@@ -770,14 +788,22 @@ func (m *MetaClient) reconnectAfterNetworkReset() {
 	m.Connect(m.UserLogin.Log.WithContext(m.Main.Bridge.BackgroundCtx))
 }
 
+// FullReconnect performs a clean full reconnection: it tears down the current
+// generation (cancelling and waiting for its loops and closing the socket),
+// deletes the cached reconnection state so the next attempt uses the full page
+// load, and runs a fresh serialized connect. The fbGate guarantees that
+// concurrent triggers (periodic timer, socket fatal event, network reset,
+// E2EE unauthorized) result in exactly one effective attempt; losers return
+// immediately instead of stacking.
 func (m *MetaClient) FullReconnect() {
 	if m.LoginMeta.Cookies == nil || m.Client == nil {
 		return
-	} else if !m.reconnecting.CompareAndSwap(false, true) {
-		m.UserLogin.Log.Debug().Msg("Not doing full reconnect as another reconnect is in progress")
+	}
+	if !m.fbGate.TryEnter() {
+		m.UserLogin.Log.Debug().Msg("Not doing full reconnect as another reconnect attempt is in progress")
 		return
 	}
-	defer m.reconnecting.Store(false)
+	defer m.fbGate.Leave()
 	ctx := m.UserLogin.Log.WithContext(m.Main.Bridge.BackgroundCtx)
 	m.connectWaiter.Clear()
 	m.e2eeConnectWaiter.Clear()
@@ -789,8 +815,6 @@ func (m *MetaClient) FullReconnect() {
 	if err != nil {
 		m.UserLogin.Log.Err(err).Msg("Failed to delete cached reconnection state for full reconnect")
 	}
-	m.connectLock.Lock()
-	defer m.connectLock.Unlock()
 	m.connect(ctx)
 	m.lastFullReconnect = time.Now()
 }
