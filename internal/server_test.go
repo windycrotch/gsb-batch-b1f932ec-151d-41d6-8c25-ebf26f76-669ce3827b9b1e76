@@ -59,7 +59,7 @@ func TestNewHTTPHandlersWithNilResources(t *testing.T) {
 		Cfg: &config.Config{},
 		DB:  database.NewTestManager(nil),
 	}
-	handlers := newHTTPHandlers(reg)
+	handlers, _ := newHTTPHandlers(reg)
 	if handlers == nil {
 		t.Fatal("expected non-nil handlers")
 	}

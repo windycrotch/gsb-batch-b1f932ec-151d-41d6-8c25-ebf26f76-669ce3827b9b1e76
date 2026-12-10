@@ -15,6 +15,22 @@ var (
 	ErrNilTask = errors.New("taskqueue: nil task")
 )
 
+// Ping checks whether the backing Redis is reachable. It returns
+// ErrQueueUnavailable when the wrapper has no client.
+func (q *Queue) Ping(_ context.Context) error {
+	if q == nil || q.client == nil {
+		return ErrQueueUnavailable
+	}
+	return q.client.Ping()
+}
+
+// IsTaskIDConflict reports whether err means a task with the same TaskID was
+// already published. Re-publishing the same deterministic TaskID is the
+// expected outcome of an outbox retry and must be treated as success.
+func IsTaskIDConflict(err error) bool {
+	return errors.Is(err, asynq.ErrTaskIDConflict)
+}
+
 // Queue publishes background tasks.
 type Queue struct {
 	client *asynq.Client

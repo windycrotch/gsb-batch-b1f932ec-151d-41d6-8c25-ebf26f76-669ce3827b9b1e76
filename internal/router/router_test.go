@@ -34,6 +34,10 @@ func (m *mockExampleQueue) Available() bool {
 	return true
 }
 
+func (m *mockExampleQueue) Ping(_ context.Context) error {
+	return nil
+}
+
 func (m *mockExampleQueue) Enqueue(ctx context.Context, t *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
 	return &asynq.TaskInfo{}, nil
 }

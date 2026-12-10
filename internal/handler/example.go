@@ -3,6 +3,8 @@ package handler
 import (
 	"github.com/gin-gonic/gin"
 
+	"github.com/arixbit/ginblade/internal/caller"
+	"github.com/arixbit/ginblade/internal/middleware"
 	"github.com/arixbit/ginblade/internal/service"
 	"github.com/arixbit/ginblade/pkg/response"
 )
@@ -59,7 +61,15 @@ func (h *ExampleHandler) EnqueueTask(c *gin.Context) {
 		return
 	}
 
-	res, err := h.svc.EnqueueTask(c.Request.Context(), &req)
+	// Scope idempotency to the authenticated subject; fall back to the
+	// client address when the route is exposed without auth.
+	callerValue := middleware.AuthSubject(c)
+	if callerValue == "" {
+		callerValue = c.ClientIP()
+	}
+	ctx := caller.WithValue(c.Request.Context(), callerValue)
+
+	res, err := h.svc.EnqueueTask(ctx, &req)
 	if err != nil {
 		response.WriteError(c, err)
 		return

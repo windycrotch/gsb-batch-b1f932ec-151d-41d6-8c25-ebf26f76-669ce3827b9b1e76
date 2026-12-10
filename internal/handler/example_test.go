@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/arixbit/ginblade/internal/errcode"
 	"github.com/arixbit/ginblade/internal/model"
@@ -48,8 +50,36 @@ func (m *mockExampleQueue) Available() bool {
 	return m.available
 }
 
+func (m *mockExampleQueue) Ping(_ context.Context) error {
+	return nil
+}
+
 func (m *mockExampleQueue) Enqueue(ctx context.Context, t *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
 	return m.enqueueFunc(ctx, t, opts...)
+}
+
+type stubTaskRelay struct{}
+
+func (stubTaskRelay) PublishOne(_ context.Context, _ *model.ExampleTask) error { return nil }
+
+type mockExampleOutbox struct{}
+
+func (mockExampleOutbox) CreateWithExample(_ context.Context, example *model.Example, entry *model.ExampleTask) error {
+	example.ID = 1
+	entry.ExampleID = 1
+	entry.ID = 1
+	entry.Status = model.OutboxStatusEnqueued
+	return nil
+}
+
+func (mockExampleOutbox) FindByCallerAndName(_ context.Context, _, _ string) (*model.ExampleTask, error) {
+	return nil, gorm.ErrRecordNotFound
+}
+
+func (mockExampleOutbox) MarkEnqueued(_ context.Context, _ uint64, _ time.Time) error { return nil }
+
+func (mockExampleOutbox) RecordAttempt(_ context.Context, _ uint64, _ int, _ string) error {
+	return nil
 }
 
 func setupRouter(repo service.ExampleRepository, queues ...service.ExampleQueue) *gin.Engine {
@@ -61,6 +91,9 @@ func setupRouter(repo service.ExampleRepository, queues ...service.ExampleQueue)
 	})
 
 	svc := service.NewExampleService(repo, queues...)
+	if len(queues) > 0 {
+		svc.WithOutbox(mockExampleOutbox{}, stubTaskRelay{})
+	}
 	h := NewExampleHandler(svc)
 	r.POST("/examples", h.Create)
 	r.GET("/examples", h.List)
