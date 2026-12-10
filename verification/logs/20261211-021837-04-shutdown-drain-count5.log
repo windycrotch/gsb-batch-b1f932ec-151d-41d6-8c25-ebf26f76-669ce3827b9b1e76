@@ -1,0 +1,35 @@
+### command: go test ./module/... -run TestShutdownDrain -count=5 -v
+### at: 2026-12-11T02:20:09+08:00
+?   	github.com/Cyinx/einx/module	[no test files]
+=== RUN   TestShutdownDrain
+    shutdown_test.go:83: shutdown drain report: drain=3.5781ms ok=true activeConns=0 pingTimers=0 moduleStopped=true goroutines 174->52 | RSS 47MB->49MB delta=+1MB (budget 64MB) heapAlloc 1MB->1MB | event samples=480 e2e P50=0s P95=521.9µs P99=610.3µs (budget P95<=20ms P99<=50ms) handler P95=0s P99=0s | connects=40 binds=40 offlineCB=40 staleFenced=0 dupSuppressed=0
+    shutdown_test.go:84: accept storm: dialOK=4 dialFailed=1972
+    shutdown_test.go:112: post-shutdown dial correctly rejected: dial tcp 127.0.0.1:50366: connectex: No connection could be made because the target machine actively refused it.
+    shutdown_test.go:138: post-teardown: goroutines=3 RSS=48MB heapAlloc=1MB
+--- PASS: TestShutdownDrain (1.29s)
+=== RUN   TestShutdownDrain
+    shutdown_test.go:83: shutdown drain report: drain=3.3376ms ok=true activeConns=0 pingTimers=0 moduleStopped=true goroutines 174->52 | RSS 49MB->50MB delta=+1MB (budget 64MB) heapAlloc 1MB->1MB | event samples=464 e2e P50=0s P95=4.0344ms P99=4.5413ms (budget P95<=20ms P99<=50ms) handler P95=0s P99=0s | connects=40 binds=40 offlineCB=40 staleFenced=0 dupSuppressed=0
+    shutdown_test.go:84: accept storm: dialOK=0 dialFailed=1428
+    shutdown_test.go:112: post-shutdown dial correctly rejected: dial tcp 127.0.0.1:52659: connectex: No connection could be made because the target machine actively refused it.
+    shutdown_test.go:138: post-teardown: goroutines=3 RSS=49MB heapAlloc=1MB
+--- PASS: TestShutdownDrain (1.28s)
+=== RUN   TestShutdownDrain
+    shutdown_test.go:83: shutdown drain report: drain=4.7916ms ok=true activeConns=0 pingTimers=0 moduleStopped=true goroutines 174->52 | RSS 50MB->50MB delta=+0MB (budget 64MB) heapAlloc 1MB->1MB | event samples=480 e2e P50=509.2µs P95=1.0273ms P99=2.778ms (budget P95<=20ms P99<=50ms) handler P95=0s P99=0s | connects=40 binds=40 offlineCB=40 staleFenced=0 dupSuppressed=0
+    shutdown_test.go:84: accept storm: dialOK=6 dialFailed=934
+    shutdown_test.go:112: post-shutdown dial correctly rejected: dial tcp 127.0.0.1:54164: connectex: No connection could be made because the target machine actively refused it.
+    shutdown_test.go:138: post-teardown: goroutines=3 RSS=50MB heapAlloc=1MB
+--- PASS: TestShutdownDrain (1.28s)
+=== RUN   TestShutdownDrain
+    shutdown_test.go:83: shutdown drain report: drain=11.951ms ok=true activeConns=0 pingTimers=0 moduleStopped=true goroutines 174->52 | RSS 51MB->51MB delta=+0MB (budget 64MB) heapAlloc 1MB->1MB | event samples=480 e2e P50=515.1µs P95=2.0199ms P99=2.2051ms (budget P95<=20ms P99<=50ms) handler P95=0s P99=0s | connects=40 binds=40 offlineCB=40 staleFenced=0 dupSuppressed=0
+    shutdown_test.go:84: accept storm: dialOK=3 dialFailed=589
+    shutdown_test.go:112: post-shutdown dial correctly rejected: dial tcp 127.0.0.1:58205: connectex: No connection could be made because the target machine actively refused it.
+    shutdown_test.go:138: post-teardown: goroutines=3 RSS=51MB heapAlloc=1MB
+--- PASS: TestShutdownDrain (1.29s)
+=== RUN   TestShutdownDrain
+    shutdown_test.go:83: shutdown drain report: drain=3.2481ms ok=true activeConns=0 pingTimers=0 moduleStopped=true goroutines 174->52 | RSS 51MB->51MB delta=+0MB (budget 64MB) heapAlloc 1MB->1MB | event samples=461 e2e P50=511.7µs P95=1.0268ms P99=1.0582ms (budget P95<=20ms P99<=50ms) handler P95=0s P99=0s | connects=40 binds=40 offlineCB=40 staleFenced=0 dupSuppressed=0
+    shutdown_test.go:84: accept storm: dialOK=0 dialFailed=556
+    shutdown_test.go:112: post-shutdown dial correctly rejected: dial tcp 127.0.0.1:60773: connectex: No connection could be made because the target machine actively refused it.
+    shutdown_test.go:138: post-teardown: goroutines=3 RSS=51MB heapAlloc=1MB
+--- PASS: TestShutdownDrain (1.29s)
+PASS
+ok  	github.com/Cyinx/einx/module/shutdowntest	7.323s

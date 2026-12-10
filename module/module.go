@@ -54,6 +54,13 @@ var (
 	MODULE_EVENT_LENGTH   = 128
 )
 
+// EventProcessObserver, when non-nil, is invoked on the module event-loop
+// goroutine after each event has been handled with the event type and the
+// wall-clock time spent in dispatch + handler. It is intended for latency
+// budgets (P95/P99) and diagnostics; the nil check keeps the hot path cheap.
+// Observers must not block.
+var EventProcessObserver func(eventType EventType, processing time.Duration)
+
 type module struct {
 	id            AgentID
 	evQueue       *EventQueue
@@ -207,7 +214,12 @@ func (m *module) Run(wait *sync.WaitGroup) {
 				eventMsg = eventList[m.eventIndex].(EventMsg)
 				eventList[m.eventIndex] = nil
 				m.eventIndex++
+				eventType := eventMsg.GetType()
+				start := time.Now()
 				m.handleEvent(eventMsg)
+				if EventProcessObserver != nil {
+					EventProcessObserver(eventType, time.Since(start))
+				}
 				m.opCount++
 			}
 			nextWake = timerManager.Execute(100)
@@ -337,7 +349,13 @@ func (m *module) handleAgentEnter(eventMsg EventMsg) {
 func (m *module) handleAgentClosed(eventMsg EventMsg) {
 	s := eventMsg.(*SessionEventMsg)
 	sender := s.Sender.(Agent)
-	delete(m.agentMap, sender.GetID())
+	// Only remove the map entry when it still belongs to this exact
+	// connection incarnation. AgentIDs are globally unique today, but the
+	// identity check makes the bookkeeping safe against any future ID reuse
+	// and against stale events delivered after a replacement registration.
+	if current, ok := m.agentMap[sender.GetID()]; ok == true && current == sender {
+		delete(m.agentMap, sender.GetID())
+	}
 	if sesMgr, ok := m.commgrMap[s.Cid]; ok == true {
 		var err error = nil
 		if len(s.Args) > 0 {

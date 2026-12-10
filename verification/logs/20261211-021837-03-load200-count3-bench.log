@@ -1,0 +1,32 @@
+### command: go test ./network/... ./module/... -run TestLoad200 -count=3 -bench=. -v
+### at: 2026-12-11T02:19:41+08:00
+PASS
+ok  	github.com/Cyinx/einx/network	1.410s
+=== RUN   TestLoad200
+    load200_test.go:45: baseline: RSS=10MB heapAlloc=1MB goroutines=6
+    load200_test.go:87: LOAD REPORT: drain=508.2µs ok=true activeConns=0 pingTimers=0 moduleStopped=true goroutines 8->4 | RSS 57MB->57MB delta=-1MB (budget 64MB) heapAlloc 5MB->2MB | event samples=16012 e2e P50=502.6µs P95=1.1193ms P99=1.6483ms (budget P95<=20ms P99<=50ms) handler P95=0s P99=0s | connects=200 binds=200 offlineCB=200 staleFenced=0 dupSuppressed=0
+    load200_test.go:88: final after full teardown: RSS=55MB (delta=+45MB) heapAlloc=2MB (delta=+1MB) goroutines=3 (base 6)
+--- PASS: TestLoad200 (5.78s)
+=== RUN   TestLoad200
+    load200_test.go:45: baseline: RSS=54MB heapAlloc=2MB goroutines=6
+    load200_test.go:87: LOAD REPORT: drain=515.3µs ok=true activeConns=0 pingTimers=0 moduleStopped=true goroutines 8->4 | RSS 61MB->57MB delta=-5MB (budget 64MB) heapAlloc 4MB->2MB | event samples=16199 e2e P50=515.5µs P95=2.0368ms P99=3.1247ms (budget P95<=20ms P99<=50ms) handler P95=0s P99=0s | connects=200 binds=200 offlineCB=200 staleFenced=0 dupSuppressed=0
+    load200_test.go:88: final after full teardown: RSS=56MB (delta=+2MB) heapAlloc=2MB (delta=+0MB) goroutines=3 (base 6)
+--- PASS: TestLoad200 (5.75s)
+=== RUN   TestLoad200
+    load200_test.go:45: baseline: RSS=57MB heapAlloc=2MB goroutines=6
+    load200_test.go:87: LOAD REPORT: drain=519.4µs ok=true activeConns=0 pingTimers=0 moduleStopped=true goroutines 8->4 | RSS 62MB->57MB delta=-5MB (budget 64MB) heapAlloc 4MB->3MB | event samples=16199 e2e P50=698.5µs P95=6.6992ms P99=18.0632ms (budget P95<=20ms P99<=50ms) handler P95=0s P99=0s | connects=200 binds=200 offlineCB=200 staleFenced=0 dupSuppressed=0
+    load200_test.go:88: final after full teardown: RSS=56MB (delta=-1MB) heapAlloc=2MB (delta=-1MB) goroutines=3 (base 6)
+--- PASS: TestLoad200 (5.75s)
+goos: windows
+goarch: amd64
+pkg: github.com/Cyinx/einx/network/lifecycletest
+cpu: AMD Ryzen 7 9700X 8-Core Processor             
+BenchmarkRegistryOfflineSuppressed
+BenchmarkRegistryOfflineSuppressed-16    	51429746	        24.73 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRegistryOfflineSuppressed-16    	49473926	        24.47 ns/op	       0 B/op	       0 allocs/op
+BenchmarkRegistryOfflineSuppressed-16    	44233270	        25.16 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/Cyinx/einx/network/lifecycletest	21.795s
+?   	github.com/Cyinx/einx/module	[no test files]
+PASS
+ok  	github.com/Cyinx/einx/module/shutdowntest	0.427s

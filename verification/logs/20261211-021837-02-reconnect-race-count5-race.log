@@ -1,0 +1,6 @@
+### command: go test ./network/... ./module/... -run TestReconnectRace -race -count=5
+### at: 2026-12-11T02:19:09+08:00
+ok  	github.com/Cyinx/einx/network	2.088s [no tests to run]
+ok  	github.com/Cyinx/einx/network/lifecycletest	6.405s
+?   	github.com/Cyinx/einx/module	[no test files]
+ok  	github.com/Cyinx/einx/module/shutdowntest	1.900s [no tests to run]

@@ -133,57 +133,51 @@ func (n *tcpTransport) Recv() bool {
 	}
 
 waitClose:
-	buf := n.recvBuf
-	n.recvBuf = nil
-	bufferPool.Put(buf)
 	return false
 }
 
+// ReadMsgPacket reads exactly one framed packet.
+//
+// The wire header is fixed 4 bytes (type, uint16 body length, flag) and the
+// body is BodyLength bytes which itself starts with the 4-byte message ID.
+// Earlier code passed the full remaining BytesBuffer slice (>=1024 bytes) to
+// io.ReadFull for the header, so a peer sending a normal small frame blocked
+// until 1024 bytes accumulated and no business message was ever dispatched.
+//
+// The returned payload is a fresh copy (excluding the message ID) so it stays
+// valid when the SessionHandler routes it asynchronously into the module event
+// loop while the receive goroutine reads the next frame.
 func (n *tcpTransport) ReadMsgPacket(conn net.Conn) (ProtoTypeID, []byte, error) {
-	buf := n.writeBuf
-	buf.Reserve(MSG_HEADER_LENGTH)
-
-	mBytes := buf.WriteBuf()
-	var rl int = 0
-	rl, err := io.ReadFull(conn, mBytes)
-
-	if err != nil {
+	var header [MSG_HEADER_LENGTH]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil {
 		return 0, nil, err
 	}
 
-	buf.write(rl)
-
 	msgPacket := &n.msgPacket
-
-	msgPacket.MsgType = mBytes[0]
-	msgPacket.BodyLength = bigEndian.Uint16(mBytes[1:])
-	msgPacket.PacketFlag = mBytes[3]
+	msgPacket.MsgType = header[0]
+	msgPacket.BodyLength = bigEndian.Uint16(header[1:])
+	msgPacket.PacketFlag = header[3]
 
 	if msgPacket.MsgType == 'T' {
+		// Heartbeat frames carry no body (BodyLength == 0).
 		return 0, nil, nil
 	}
 
-	if uint32(msgPacket.BodyLength) >= n.option.msg_max_length {
+	bodyLen := int(msgPacket.BodyLength)
+	if bodyLen < MSG_ID_LENGTH {
+		return 0, nil, errors.New("msg packet length error")
+	}
+	if uint32(bodyLen) >= n.option.msg_max_length {
 		return 0, nil, errors.New("msg packet length too long.")
 	}
 
-	buf.Reserve(int(msgPacket.BodyLength))
-
-	mBytes = buf.WriteBuf()
-
-	rl, err = io.ReadFull(conn, mBytes)
-	if err != nil {
+	body := make([]byte, bodyLen)
+	if _, err := io.ReadFull(conn, body); err != nil {
 		return 0, nil, err
 	}
 
-	buf.write(rl)
-
-	if rl < MSG_ID_LENGTH {
-		return 0, nil, errors.New("msg packet length error")
-	}
-
-	var msgID ProtoTypeID = 0
-	msgID = bigEndian.Uint32(mBytes)
-	msgBody := mBytes[MSG_ID_LENGTH:]
-	return msgID, msgBody, nil
+	msgID := ProtoTypeID(bigEndian.Uint32(body[:MSG_ID_LENGTH]))
+	payload := make([]byte, bodyLen-MSG_ID_LENGTH)
+	copy(payload, body[MSG_ID_LENGTH:])
+	return msgID, payload, nil
 }

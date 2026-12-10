@@ -168,5 +168,24 @@ type SessionHandler interface {
 }
 
 func Run() {
-	go pingMgr.Run()
+	pingMgr.Start()
+}
+
+// StartPing starts the process-global heartbeat supervisor. It is idempotent;
+// normally Run starts it for a full server process.
+func StartPing() {
+	pingMgr.Start()
+}
+
+// StopPing shuts the heartbeat supervisor down, deleting every residual
+// heartbeat timer and stopping its goroutine. Used by graceful shutdown and by
+// verification harnesses that need deterministic resource release.
+func StopPing() {
+	pingMgr.Stop()
+}
+
+// PingLinkerCount reports how many connections currently own a heartbeat
+// timer in the global ping supervisor.
+func PingLinkerCount() int64 {
+	return pingMgr.LinkerCount()
 }

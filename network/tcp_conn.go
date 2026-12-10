@@ -11,10 +11,45 @@ import (
 	"sync/atomic"
 )
 
+// CloseReason identifies which lifecycle source terminated a connection.
+// The value is carried on the connection and consumed by the session registry
+// when the single EVENT_TCP_CLOSED event is handled, so heartbeat timeout,
+// peer disconnect and server shutdown can be distinguished while still
+// converging on one idempotent offline transition.
+type CloseReason int32
+
+const (
+	CloseReasonUnknown        CloseReason = iota
+	CloseReasonPeer                       // peer closed / read failed
+	CloseReasonWrite                      // write path failed
+	CloseReasonHeartbeat                  // heartbeat timer judged the peer dead
+	CloseReasonServerShutdown             // the server component is shutting down
+	CloseReasonLocal                      // explicit Close() by local code
+)
+
+func (r CloseReason) String() string {
+	switch r {
+	case CloseReasonPeer:
+		return "peer_close"
+	case CloseReasonWrite:
+		return "write_error"
+	case CloseReasonHeartbeat:
+		return "heartbeat_timeout"
+	case CloseReasonServerShutdown:
+		return "server_shutdown"
+	case CloseReasonLocal:
+		return "local_close"
+	default:
+		return "unknown"
+	}
+}
+
 type TcpConn struct {
 	agentID      AgentID
 	conn         net.Conn
 	closeFlag    uint32
+	closeReason  int32
+	destroyOnce  sync.Once
 	writeQueue   *queue.CondQueue
 	serveHandler SessionHandler
 	lastPingTick int64
@@ -23,7 +58,6 @@ type TcpConn struct {
 	pingClose    int32
 	userType     interface{}
 
-	recvBuf       *BytesBuffer
 	writeBuf      *BytesBuffer
 	msgPacket     transPacket
 	recvCheckTime int64
@@ -43,7 +77,6 @@ func newTcpConn(raw_conn net.Conn, h SessionHandler, conn_type int16, opt *Trans
 		connType:     conn_type,
 		userType:     0,
 
-		recvBuf:       bufferPool.Get().(*BytesBuffer),
 		writeBuf:      bufferPool.Get().(*BytesBuffer),
 		option:        opt,
 		lastPingTick:  nowTime,
@@ -124,16 +157,60 @@ func (n *TcpConn) RemoteAddr() net.Addr {
 	return n.conn.RemoteAddr()
 }
 
+// setCloseReason records the first reason that wins the termination race.
+// Later sources (heartbeat vs. peer close vs. shutdown) keep the original
+// reason; the lifecycle transition itself is gated by closeFlag CAS.
+func (n *TcpConn) setCloseReason(reason CloseReason) {
+	if reason == CloseReasonUnknown {
+		return
+	}
+	atomic.CompareAndSwapInt32(&n.closeReason, int32(CloseReasonUnknown), int32(reason))
+}
+
+func (n *TcpConn) CloseReason() CloseReason {
+	return CloseReason(atomic.LoadInt32(&n.closeReason))
+}
+
+// HeartbeatTimedOut reports whether the heartbeat watcher was the first source
+// to terminate this connection.
+func (n *TcpConn) HeartbeatTimedOut() bool {
+	return n.CloseReason() == CloseReasonHeartbeat || atomic.LoadInt32(&n.pingClose) == 1
+}
+
+// Close signals the write goroutine to flush-and-exit by pushing the nil
+// sentinel exactly once. It is safe to call from any goroutine and may be
+// called repeatedly; only the first call enqueues the shutdown marker.
 func (n *TcpConn) Close() {
 	if atomic.CompareAndSwapUint32(&n.closeFlag, 0, 1) == true {
+		n.setCloseReason(CloseReasonLocal)
 		n.doPushWrite(nil)
 	}
 }
 
+// CloseWithReason is Close with an explicit termination source. The reason is
+// only recorded if no earlier source already won.
+func (n *TcpConn) CloseWithReason(reason CloseReason) {
+	n.setCloseReason(reason)
+	n.Close()
+}
+
+// Destroy closes the underlying TCP socket exactly once. Closing the socket
+// unblocks a blocked Read/Write so the recv/write goroutines can finish.
 func (n *TcpConn) Destroy() {
-	if n.conn != nil {
-		_ = n.conn.Close()
-	}
+	n.destroyOnce.Do(func() {
+		if n.conn != nil {
+			_ = n.conn.Close()
+		}
+	})
+}
+
+// terminateFromRecv is invoked when the read loop ends (peer EOF/error or a
+// protocol violation). Without this the server-side socket and the blocked
+// writer goroutine could leak because the read path previously only returned.
+func (n *TcpConn) terminateFromRecv() {
+	n.setCloseReason(CloseReasonPeer)
+	n.Close()
+	n.Destroy()
 }
 
 func (n *TcpConn) Run() error {
@@ -142,12 +219,14 @@ func (n *TcpConn) Run() error {
 	go func() {
 		defer n.recover()
 		if n.Write() == false {
+			n.setCloseReason(CloseReasonWrite)
 			n.Close()
 			n.Destroy()
 		}
 	}()
 
 	if n.Recv() == false {
+		n.terminateFromRecv()
 		return errors.New("tcp transport recv error")
 	}
 	return nil
@@ -186,7 +265,7 @@ func (n *TcpConn) Ping() bool {
 	}
 
 	atomic.StoreInt32(&n.pingClose, 1)
-	n.Close()
+	n.CloseWithReason(CloseReasonHeartbeat)
 	return false
 }
 

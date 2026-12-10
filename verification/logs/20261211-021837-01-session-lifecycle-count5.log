@@ -1,0 +1,6 @@
+### command: go test ./network/... ./module/... -run TestSessionLifecycle -count=5
+### at: 2026-12-11T02:18:37+08:00
+ok  	github.com/Cyinx/einx/network	0.588s [no tests to run]
+ok  	github.com/Cyinx/einx/network/lifecycletest	1.336s
+?   	github.com/Cyinx/einx/module	[no test files]
+ok  	github.com/Cyinx/einx/module/shutdowntest	1.088s [no tests to run]

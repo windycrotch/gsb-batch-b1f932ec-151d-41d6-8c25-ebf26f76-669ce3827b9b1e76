@@ -1,0 +1,51 @@
+### command: go run ./cmd/lifecycle-demo
+### at: 2026-12-11T02:21:32+08:00
+=== einx session lifecycle demo ===
+server listening on 127.0.0.1:57739 (ping=200ms)
+
+[1] single connection clean disconnect
+  [PASS] accepted connection registered (id=3)
+  [PASS] player bound to session
+    offline: conn=3 key="demo-player-1" gen=1 reason=peer_close
+  [PASS] online set emptied after disconnect
+  [PASS] exactly one offline callback (got 1)
+
+[2] fast reconnect with late old close
+  [PASS] first generation online (gen=1)
+  [PASS] reconnect gets a new connection id (5 != 4)
+  [PASS] second generation becomes current (gen=2)
+    stale close fenced: conn=4 key="demo-reconnect" gen=1
+  [PASS] old close recognized as stale
+  [PASS] new session still online after stale close (cur=&{5 0x3cfa568900a0 demo-reconnect 2 0 0})
+  [PASS] exactly one active connection remains (got 1)
+    offline: conn=5 key="demo-reconnect" gen=2 reason=peer_close
+  [PASS] current generation close delivers the second player offline (total=2)
+  [PASS] player map empty
+
+[3] heartbeat timeout / peer close race
+    offline: conn=6 key="" gen=0 reason=heartbeat_timeout
+  [PASS] racing connection terminated
+  [PASS] racing connection offline callback exactly once
+
+[4] load: 200 clients x 20 heartbeats + 20 business msg/s
+  [PASS] all 200 load clients registered (conns=200 players=200)
+    samples=12008  P50=0s  P95=0s  P99=1.0035ms
+  [PASS] collected enough latency samples (12008)
+  [PASS] P95 0s <= 20ms
+  [PASS] P99 1.0035ms <= 50ms
+
+[5] graceful shutdown
+  [PASS] server drain completed
+  [PASS] registry converged to empty after shutdown events (conns=0 players=0)
+  [PASS] all resources released within 2s (took 4.0474ms)
+  [PASS] server tracks 0 connections
+  [PASS] 0 residual heartbeat timers
+    drain=4.0474ms  RSS 7MB->21MB (delta=+14MB, budget 64MB)  heap 1MB->1MB  goroutines 5->3
+  [PASS] resident memory growth 14MB <= 64MB
+  [PASS] goroutines settled (3 vs base 5)
+  [PASS] post-shutdown dial rejected: dial tcp 127.0.0.1:57739: connectex: No connection could be made because the target machine actively refused it.
+  [PASS] no heartbeat timers after quiet period
+
+    totals: connects=204 playerOnline=203 offlineCallbacks=203 staleFenced=1 registryDupSuppressed=0
+
+=== demo result: ALL CHECKS PASSED ===

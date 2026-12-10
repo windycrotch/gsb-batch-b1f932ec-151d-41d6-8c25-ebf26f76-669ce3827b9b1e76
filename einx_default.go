@@ -39,6 +39,10 @@ func ContinueClose() {
 
 func Close() {
 	_einxDefault.close()
+	// Modules have closed their TCP server components and drained their
+	// connections; stop the process-global heartbeat supervisor so no timer
+	// survives shutdown and its goroutine is released.
+	network.StopPing()
 	slog.Close()
 }
 

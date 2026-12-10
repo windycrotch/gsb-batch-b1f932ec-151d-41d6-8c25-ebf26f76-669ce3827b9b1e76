@@ -1,0 +1,20 @@
+### command: go test ./...
+### at: 2026-12-11T02:20:35+08:00
+?   	github.com/Cyinx/einx	[no test files]
+?   	github.com/Cyinx/einx/agent	[no test files]
+?   	github.com/Cyinx/einx/cmd/lifecycle-demo	[no test files]
+?   	github.com/Cyinx/einx/component	[no test files]
+?   	github.com/Cyinx/einx/console	[no test files]
+?   	github.com/Cyinx/einx/context	[no test files]
+?   	github.com/Cyinx/einx/db/mongodb	[no test files]
+?   	github.com/Cyinx/einx/db/mysql	[no test files]
+?   	github.com/Cyinx/einx/event	[no test files]
+?   	github.com/Cyinx/einx/internal/lifecycle	[no test files]
+?   	github.com/Cyinx/einx/lua	[no test files]
+?   	github.com/Cyinx/einx/module	[no test files]
+ok  	github.com/Cyinx/einx/module/shutdowntest	2.309s
+ok  	github.com/Cyinx/einx/network	2.032s
+ok  	github.com/Cyinx/einx/network/lifecycletest	14.351s
+?   	github.com/Cyinx/einx/queue	[no test files]
+?   	github.com/Cyinx/einx/slog	[no test files]
+?   	github.com/Cyinx/einx/timer	[no test files]
