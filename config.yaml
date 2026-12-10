@@ -9,6 +9,7 @@ backend:
     address: "localhost:5433"
   replicas:
     - address: "localhost:5434"
+    - address: "localhost:5435"
 
 pool:
   primary_size: 10
