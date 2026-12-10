@@ -1,0 +1,23 @@
+input:
+  uses: std.read
+steps:
+  - uses: add_field
+    with:
+      field: full_name
+      language: jmespath
+      expression: concat([capitalize(fname), ' ', capitalize(lname)])
+  - uses: filter
+    with:
+      expression: fname like 'j%'
+      language: sql
+  - uses: map
+    with:
+      expression:
+        {
+          id: id,
+          full_name: full_name,
+          country: country_code || ' - ' || UPPER(country_name),
+          gender: gender
+        }
+      language: sql
+  - uses: std.write

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2019-09/schema",
+  "title": "parquet.read",
+  "description": "Read data from parquet",
+  "type": "object",
+  "allOf": [{ "$ref": "../../../resources/schemas/batchable.schema.json" }],
+  "properties": {
+    "file": {
+      "description": "Filename. Can contain a regexp or glob expression",
+      "type": "string"
+    }
+  },
+  "unevaluatedProperties": false,
+  "required": ["file"],
+  "examples": [
+    {
+      "file": "data.parquet"
+    }
+  ]
+}
