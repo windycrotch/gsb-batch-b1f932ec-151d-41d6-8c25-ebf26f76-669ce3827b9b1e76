@@ -127,6 +127,15 @@ func (handler *Handler) start(ctx *gin.Context) {
 	}
 	result, startErr := handler.startPayment(ctx, order.TradeNo)
 	if startErr != nil {
+		// A concurrent click claimed the order between the status read above
+		// and the claim. If that claim already produced a payment action,
+		// answer with it — the buyer sees one payment, not a spurious error.
+		if errors.Is(startErr, paymentorchestrator.ErrOrderNotStartable) {
+			if action, channel, ok := handler.storedAction(ctx.Request.Context(), order.ID); ok {
+				ctx.JSON(http.StatusOK, startResponse{PayType: string(action.Type), PayInfo: payInfo(action), Channel: channel, Status: string(paymentmodel.StatusProcessing)})
+				return
+			}
+		}
 		handler.startError(ctx, startErr)
 		return
 	}
