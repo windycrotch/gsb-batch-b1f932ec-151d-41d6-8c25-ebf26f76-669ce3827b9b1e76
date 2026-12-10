@@ -1,0 +1,4 @@
+**/test/clients/
+**/test/server/
+docs_build/
+.DS_Store
