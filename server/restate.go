@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -139,6 +140,147 @@ func (r *Restate) Bind(definition restate.ServiceDefinition) *Restate {
 	return r
 }
 
+// IncompatibleOption identifies a single service or handler option that cannot be
+// expressed with the negotiated discovery protocol version and cannot be safely ignored.
+type IncompatibleOption struct {
+	// Service is the name of the service carrying the incompatible option.
+	Service string `json:"service"`
+	// Handler is the name of the handler carrying the incompatible option, empty for
+	// service-level options.
+	Handler string `json:"handler,omitempty"`
+	// Option is the manifest field name of the incompatible option.
+	Option string `json:"option"`
+	// RequiredDiscoveryProtocolVersion is the minimum discovery protocol version able
+	// to express this option.
+	RequiredDiscoveryProtocolVersion int `json:"requiredDiscoveryProtocolVersion"`
+}
+
+// IncompatibleOptionsError is returned by discover when one or more configured options
+// cannot be expressed with the negotiated discovery protocol version and are not safe
+// to ignore. It lists every incompatible option so operators can locate and fix all of
+// them at once, instead of discovering them one failed request at a time.
+type IncompatibleOptionsError struct {
+	// NegotiatedDiscoveryProtocolVersion is the version that was negotiated for the
+	// rejected request.
+	NegotiatedDiscoveryProtocolVersion int                  `json:"negotiatedDiscoveryProtocolVersion"`
+	Options                            []IncompatibleOption `json:"incompatibleOptions"`
+}
+
+func (e *IncompatibleOptionsError) Error() string {
+	parts := make([]string, 0, len(e.Options))
+	for _, o := range e.Options {
+		location := fmt.Sprintf("service %q", o.Service)
+		if o.Handler != "" {
+			location = fmt.Sprintf("handler %q of service %q", o.Handler, o.Service)
+		}
+		parts = append(parts, fmt.Sprintf("%s: option %q requires discovery protocol version %d or higher", location, o.Option, o.RequiredDiscoveryProtocolVersion))
+	}
+	return fmt.Sprintf("discovery failed: %d option(s) cannot be expressed with the negotiated discovery protocol version %d: %s",
+		len(e.Options), e.NegotiatedDiscoveryProtocolVersion, strings.Join(parts, "; "))
+}
+
+// MarshalJSON adds the human-readable message alongside the structured details.
+func (e *IncompatibleOptionsError) MarshalJSON() ([]byte, error) {
+	type alias IncompatibleOptionsError
+	return json.Marshal(struct {
+		Message string `json:"message"`
+		alias
+	}{
+		Message: e.Error(),
+		alias:   alias(*e),
+	})
+}
+
+// droppedOptions records, per manifest option name, the locations (service or
+// service/handler) where an option was silently dropped because the negotiated
+// discovery protocol version cannot express it and dropping it is safe.
+type droppedOptions map[string][]string
+
+func (d droppedOptions) add(option, location string) {
+	d[option] = append(d[option], location)
+}
+
+// discoveryVersionGate decides, per option, how to handle an option that is set but
+// cannot be expressed with the negotiated discovery protocol version: options that are
+// safe to ignore are dropped (and logged), all others are collected into an
+// IncompatibleOptionsError so the request fails with an actionable response.
+type discoveryVersionGate struct {
+	version      ServiceDiscoveryProtocolVersion
+	dropped      droppedOptions
+	incompatible []IncompatibleOption
+}
+
+// optionGating describes how a single option behaves under version negotiation.
+type optionGating struct {
+	// name is the manifest field name of the option.
+	name string
+	// minVersion is the minimum discovery protocol version able to express the option.
+	minVersion ServiceDiscoveryProtocolVersion
+	// safeToIgnore is true only when an older server's behavior already matches every
+	// value of the option (preemptable: old servers never preempt invocations) or the
+	// option is a pure performance hint with no semantic effect (enableLazyState: old
+	// servers simply load state eagerly). Everything else - ingress visibility,
+	// lifecycle timeouts, retention guarantees, retry semantics - changes behavior the
+	// user explicitly asked for and must be rejected rather than silently dropped.
+	safeToIgnore bool
+}
+
+var (
+	gateAbortTimeout          = optionGating{"abortTimeout", ServiceDiscoveryProtocolVersion_V3, false}
+	gateEnableLazyState       = optionGating{"enableLazyState", ServiceDiscoveryProtocolVersion_V3, true}
+	gateIdempotencyRetention  = optionGating{"idempotencyRetention", ServiceDiscoveryProtocolVersion_V3, false}
+	gateInactivityTimeout     = optionGating{"inactivityTimeout", ServiceDiscoveryProtocolVersion_V3, false}
+	gateIngressPrivate        = optionGating{"ingressPrivate", ServiceDiscoveryProtocolVersion_V3, false}
+	gateJournalRetention      = optionGating{"journalRetention", ServiceDiscoveryProtocolVersion_V3, false}
+	gateWorkflowRetention     = optionGating{"workflowCompletionRetention", ServiceDiscoveryProtocolVersion_V3, false}
+	gateInvocationRetryPolicy = optionGating{"invocationRetryPolicy", ServiceDiscoveryProtocolVersion_V4, false}
+	gatePreemptable           = optionGating{"preemptable", ServiceDiscoveryProtocolVersion_V6, true}
+)
+
+// check applies the gating rule for one option occurrence. It returns true when the
+// option may be emitted into the manifest (unset, or expressible at the negotiated
+// version), and false when it must be omitted (dropped or rejected).
+func (g *discoveryVersionGate) check(service, handler string, gating optionGating, set bool) bool {
+	if !set || g.version >= gating.minVersion {
+		return true
+	}
+	location := service
+	if handler != "" {
+		location = service + "/" + handler
+	}
+	if gating.safeToIgnore {
+		g.dropped.add(gating.name, location)
+	} else {
+		g.incompatible = append(g.incompatible, IncompatibleOption{
+			Service:                          service,
+			Handler:                          handler,
+			Option:                           gating.name,
+			RequiredDiscoveryProtocolVersion: int(gating.minVersion),
+		})
+	}
+	return false
+}
+
+// err returns the collected IncompatibleOptionsError, or nil when nothing was rejected.
+func (g *discoveryVersionGate) err() error {
+	if len(g.incompatible) == 0 {
+		return nil
+	}
+	slices.SortFunc(g.incompatible, func(a, b IncompatibleOption) int {
+		if c := strings.Compare(a.Service, b.Service); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Handler, b.Handler); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Option, b.Option)
+	})
+	return &IncompatibleOptionsError{
+		NegotiatedDiscoveryProtocolVersion: int(g.version),
+		Options:                            g.incompatible,
+	}
+}
+
 func (r *Restate) discover(protocolVersion ServiceDiscoveryProtocolVersion) (resource *internal.Endpoint, err error) {
 	resource = &internal.Endpoint{
 		ProtocolMode:       r.protocolMode,
@@ -146,10 +288,11 @@ func (r *Restate) discover(protocolVersion ServiceDiscoveryProtocolVersion) (res
 		MaxProtocolVersion: maxServiceProtocolVersion,
 		Services:           make([]internal.Service, 0, len(r.definitions)),
 	}
-	// Servers older than V6 reject unknown manifest fields, so preemptable is dropped below V6
-	// instead of failing discovery. This is harmless, as those servers never preempt invocations.
-	dropPreemptable := protocolVersion < ServiceDiscoveryProtocolVersion_V6
-	var preemptableDroppedIn []string
+	// Servers older than the version an option was introduced in reject unknown manifest
+	// fields, so every version-gated option goes through the gate: safely ignorable
+	// options are dropped (and logged below), the rest fail discovery with an
+	// IncompatibleOptionsError naming the exact service/handler and option.
+	gate := discoveryVersionGate{version: protocolVersion, dropped: droppedOptions{}}
 
 	for serviceName, definition := range r.definitions {
 		var metadata map[string]string
@@ -167,62 +310,37 @@ func (r *Restate) discover(protocolVersion ServiceDiscoveryProtocolVersion) (res
 
 		// Check if there's options to apply
 		if definition.GetOptions() != nil {
-			// Validate which fields are set
-			if protocolVersion < ServiceDiscoveryProtocolVersion_V3 {
-				if definition.GetOptions().AbortTimeout != nil {
-					return nil, fmt.Errorf("service %s: AbortTimeout option requires discovery protocol version 3 or higher", serviceName)
-				}
-				if definition.GetOptions().EnableLazyState != nil {
-					return nil, fmt.Errorf("service %s: EnableLazyState option requires discovery protocol version 3 or higher", serviceName)
-				}
-				if definition.GetOptions().IdempotencyRetention != nil {
-					return nil, fmt.Errorf("service %s: IdempotencyRetention option requires discovery protocol version 3 or higher", serviceName)
-				}
-				if definition.GetOptions().InactivityTimeout != nil {
-					return nil, fmt.Errorf("service %s: InactivityTimeout option requires discovery protocol version 3 or higher", serviceName)
-				}
-				if definition.GetOptions().IngressPrivate != nil {
-					return nil, fmt.Errorf("service %s: IngressPrivate option requires discovery protocol version 3 or higher", serviceName)
-				}
-				if definition.GetOptions().JournalRetention != nil {
-					return nil, fmt.Errorf("service %s: JournalRetention option requires discovery protocol version 3 or higher", serviceName)
-				}
-			}
-			if protocolVersion < ServiceDiscoveryProtocolVersion_V4 {
-				if definition.GetOptions().InvocationRetryPolicy != nil {
-					return nil, fmt.Errorf("service %s: InvocationRetryPolicy option requires discovery protocol version 4 or higher", serviceName)
-				}
-			}
+			opts := definition.GetOptions()
 
-			metadata = definition.GetOptions().Metadata
-			documentation = definition.GetOptions().Documentation
-			if definition.GetOptions().AbortTimeout != nil {
-				abortTimeoutMs := int(definition.GetOptions().AbortTimeout.Milliseconds())
+			metadata = opts.Metadata
+			documentation = opts.Documentation
+			if gate.check(serviceName, "", gateAbortTimeout, opts.AbortTimeout != nil) && opts.AbortTimeout != nil {
+				abortTimeoutMs := int(opts.AbortTimeout.Milliseconds())
 				abortTimeout = &abortTimeoutMs
 			}
-			enableLazyState = definition.GetOptions().EnableLazyState
-			if definition.GetOptions().IdempotencyRetention != nil {
-				idempotencyRetentionMs := int(definition.GetOptions().IdempotencyRetention.Milliseconds())
+			if gate.check(serviceName, "", gateEnableLazyState, opts.EnableLazyState != nil) {
+				enableLazyState = opts.EnableLazyState
+			}
+			if gate.check(serviceName, "", gateIdempotencyRetention, opts.IdempotencyRetention != nil) && opts.IdempotencyRetention != nil {
+				idempotencyRetentionMs := int(opts.IdempotencyRetention.Milliseconds())
 				idempotencyRetention = &idempotencyRetentionMs
 			}
-			if definition.GetOptions().InactivityTimeout != nil {
-				inactivityTimeoutMs := int(definition.GetOptions().InactivityTimeout.Milliseconds())
+			if gate.check(serviceName, "", gateInactivityTimeout, opts.InactivityTimeout != nil) && opts.InactivityTimeout != nil {
+				inactivityTimeoutMs := int(opts.InactivityTimeout.Milliseconds())
 				inactivityTimeout = &inactivityTimeoutMs
 			}
-			ingressPrivate = definition.GetOptions().IngressPrivate
-			if definition.GetOptions().Preemptable != nil {
-				if dropPreemptable {
-					preemptableDroppedIn = append(preemptableDroppedIn, serviceName)
-				} else {
-					preemptable = definition.GetOptions().Preemptable
-				}
+			if gate.check(serviceName, "", gateIngressPrivate, opts.IngressPrivate != nil) {
+				ingressPrivate = opts.IngressPrivate
 			}
-			if definition.GetOptions().JournalRetention != nil {
-				journalRetentionMs := int(definition.GetOptions().JournalRetention.Milliseconds())
+			if gate.check(serviceName, "", gatePreemptable, opts.Preemptable != nil) {
+				preemptable = opts.Preemptable
+			}
+			if gate.check(serviceName, "", gateJournalRetention, opts.JournalRetention != nil) && opts.JournalRetention != nil {
+				journalRetentionMs := int(opts.JournalRetention.Milliseconds())
 				journalRetention = &journalRetentionMs
 			}
-			if definition.GetOptions().InvocationRetryPolicy != nil {
-				p := definition.GetOptions().InvocationRetryPolicy
+			if gate.check(serviceName, "", gateInvocationRetryPolicy, opts.InvocationRetryPolicy != nil) && opts.InvocationRetryPolicy != nil {
+				p := opts.InvocationRetryPolicy
 				if p.InitialInterval != nil {
 					v := int(p.InitialInterval.Milliseconds())
 					retryPolicyInitialInterval = &v
@@ -282,74 +400,49 @@ func (r *Restate) discover(protocolVersion ServiceDiscoveryProtocolVersion) (res
 
 			// Check if there's options to apply
 			if handler.GetOptions() != nil {
-				// Validate which fields are set
-				if protocolVersion < ServiceDiscoveryProtocolVersion_V3 {
-					if handler.GetOptions().AbortTimeout != nil {
-						return nil, fmt.Errorf("handler %s/%s: AbortTimeout option requires discovery protocol version 3 or higher", serviceName, handlerName)
-					}
-					if handler.GetOptions().EnableLazyState != nil {
-						return nil, fmt.Errorf("handler %s/%s: EnableLazyState option requires discovery protocol version 3 or higher", serviceName, handlerName)
-					}
-					if handler.GetOptions().IdempotencyRetention != nil {
-						return nil, fmt.Errorf("handler %s/%s: IdempotencyRetention option requires discovery protocol version 3 or higher", serviceName, handlerName)
-					}
-					if handler.GetOptions().InactivityTimeout != nil {
-						return nil, fmt.Errorf("handler %s/%s: InactivityTimeout option requires discovery protocol version 3 or higher", serviceName, handlerName)
-					}
-					if handler.GetOptions().IngressPrivate != nil {
-						return nil, fmt.Errorf("handler %s/%s: IngressPrivate option requires discovery protocol version 3 or higher", serviceName, handlerName)
-					}
-					if handler.GetOptions().JournalRetention != nil {
-						return nil, fmt.Errorf("handler %s/%s: JournalRetention option requires discovery protocol version 3 or higher", serviceName, handlerName)
-					}
-					if handler.GetOptions().WorkflowRetention != nil || definition.GetOptions().WorkflowRetention != nil {
-						return nil, fmt.Errorf("handler %s/%s: WorkflowRetention option requires discovery protocol version 3 or higher", serviceName, handlerName)
-					}
-				}
-				if protocolVersion < ServiceDiscoveryProtocolVersion_V4 {
-					if handler.GetOptions().InvocationRetryPolicy != nil {
-						return nil, fmt.Errorf("handler %s/%s: InvocationRetryPolicy option requires discovery protocol version 4 or higher", serviceName, handlerName)
-					}
-				}
+				opts := handler.GetOptions()
 
-				metadata = handler.GetOptions().Metadata
-				documentation = handler.GetOptions().Documentation
-				if handler.GetOptions().AbortTimeout != nil {
-					abortTimeoutMs := int(handler.GetOptions().AbortTimeout.Milliseconds())
+				metadata = opts.Metadata
+				documentation = opts.Documentation
+				if gate.check(serviceName, handlerName, gateAbortTimeout, opts.AbortTimeout != nil) && opts.AbortTimeout != nil {
+					abortTimeoutMs := int(opts.AbortTimeout.Milliseconds())
 					abortTimeout = &abortTimeoutMs
 				}
-				enableLazyState = handler.GetOptions().EnableLazyState
-				if handler.GetOptions().IdempotencyRetention != nil {
-					idempotencyRetentionMs := int(handler.GetOptions().IdempotencyRetention.Milliseconds())
+				if gate.check(serviceName, handlerName, gateEnableLazyState, opts.EnableLazyState != nil) {
+					enableLazyState = opts.EnableLazyState
+				}
+				if gate.check(serviceName, handlerName, gateIdempotencyRetention, opts.IdempotencyRetention != nil) && opts.IdempotencyRetention != nil {
+					idempotencyRetentionMs := int(opts.IdempotencyRetention.Milliseconds())
 					idempotencyRetention = &idempotencyRetentionMs
 				}
-				if handler.GetOptions().InactivityTimeout != nil {
-					inactivityTimeoutMs := int(handler.GetOptions().InactivityTimeout.Milliseconds())
+				if gate.check(serviceName, handlerName, gateInactivityTimeout, opts.InactivityTimeout != nil) && opts.InactivityTimeout != nil {
+					inactivityTimeoutMs := int(opts.InactivityTimeout.Milliseconds())
 					inactivityTimeout = &inactivityTimeoutMs
 				}
-				ingressPrivate = handler.GetOptions().IngressPrivate
-				if handler.GetOptions().Preemptable != nil {
-					if dropPreemptable {
-						preemptableDroppedIn = append(preemptableDroppedIn, serviceName+"/"+handlerName)
-					} else {
-						preemptable = handler.GetOptions().Preemptable
-					}
+				if gate.check(serviceName, handlerName, gateIngressPrivate, opts.IngressPrivate != nil) {
+					ingressPrivate = opts.IngressPrivate
 				}
-				if handler.GetOptions().JournalRetention != nil {
-					journalRetentionMs := int(handler.GetOptions().JournalRetention.Milliseconds())
+				if gate.check(serviceName, handlerName, gatePreemptable, opts.Preemptable != nil) {
+					preemptable = opts.Preemptable
+				}
+				if gate.check(serviceName, handlerName, gateJournalRetention, opts.JournalRetention != nil) && opts.JournalRetention != nil {
+					journalRetentionMs := int(opts.JournalRetention.Milliseconds())
 					journalRetention = &journalRetentionMs
 				}
-				if definition.GetOptions().WorkflowRetention != nil && *handler.HandlerType() == internal.ServiceHandlerType_WORKFLOW {
-					// Apply service level configuration here
-					workflowCompletionRetentionMs := int(definition.GetOptions().WorkflowRetention.Milliseconds())
-					workflowCompletionRetention = &workflowCompletionRetentionMs
+				serviceWorkflowRetention := definition.GetOptions() != nil && definition.GetOptions().WorkflowRetention != nil
+				if gate.check(serviceName, handlerName, gateWorkflowRetention, serviceWorkflowRetention || opts.WorkflowRetention != nil) {
+					if serviceWorkflowRetention && *handler.HandlerType() == internal.ServiceHandlerType_WORKFLOW {
+						// Apply service level configuration here
+						workflowCompletionRetentionMs := int(definition.GetOptions().WorkflowRetention.Milliseconds())
+						workflowCompletionRetention = &workflowCompletionRetentionMs
+					}
+					if opts.WorkflowRetention != nil {
+						workflowCompletionRetentionMs := int(opts.WorkflowRetention.Milliseconds())
+						workflowCompletionRetention = &workflowCompletionRetentionMs
+					}
 				}
-				if handler.GetOptions().WorkflowRetention != nil {
-					workflowCompletionRetentionMs := int(handler.GetOptions().WorkflowRetention.Milliseconds())
-					workflowCompletionRetention = &workflowCompletionRetentionMs
-				}
-				if handler.GetOptions().InvocationRetryPolicy != nil {
-					p := handler.GetOptions().InvocationRetryPolicy
+				if gate.check(serviceName, handlerName, gateInvocationRetryPolicy, opts.InvocationRetryPolicy != nil) && opts.InvocationRetryPolicy != nil {
+					p := opts.InvocationRetryPolicy
 					if p.InitialInterval != nil {
 						v := int(p.InitialInterval.Milliseconds())
 						handlerRetryPolicyInitialInterval = &v
@@ -403,11 +496,19 @@ func (r *Restate) discover(protocolVersion ServiceDiscoveryProtocolVersion) (res
 		return cmp.Compare(a.Name, b.Name)
 	})
 
-	if len(preemptableDroppedIn) > 0 {
-		slices.Sort(preemptableDroppedIn)
+	// Reject the request if any option cannot be expressed at the negotiated version and
+	// is not safe to ignore. All incompatible options are reported at once.
+	if err := gate.err(); err != nil {
+		return nil, err
+	}
+
+	// Warn about safely ignored options; the services still register, without those fields.
+	for _, option := range slices.Sorted(maps.Keys(gate.dropped)) {
+		locations := gate.dropped[option]
+		slices.Sort(locations)
 		r.systemLog.Warn(
-			"The 'preemptable' option is set, but the Restate server doesn't support it (requires Restate >= 1.8.2). The option will be ignored.",
-			slog.Any("usedIn", preemptableDroppedIn),
+			fmt.Sprintf("The '%s' option is set, but the Restate server doesn't support it (requires a newer discovery protocol version). The option will be ignored.", option),
+			slog.Any("usedIn", locations),
 		)
 	}
 
@@ -441,6 +542,21 @@ func (r *Restate) handleDiscoveryRequest(writer http.ResponseWriter, req *http.R
 
 	response, err := r.discover(serviceDiscoveryProtocolVersion)
 	if err != nil {
+		var incompatibleErr *IncompatibleOptionsError
+		if errors.As(err, &incompatibleErr) {
+			// Report every incompatible option with its service/handler location so the
+			// caller can pinpoint exactly what the negotiated version cannot express.
+			body, marshalErr := json.Marshal(incompatibleErr)
+			if marshalErr != nil {
+				writer.WriteHeader(http.StatusInternalServerError)
+				writer.Write([]byte(marshalErr.Error()))
+				return
+			}
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(http.StatusInternalServerError)
+			writer.Write(body)
+			return
+		}
 		writer.WriteHeader(http.StatusInternalServerError)
 		writer.Write([]byte(err.Error()))
 

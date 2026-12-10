@@ -93,8 +93,9 @@ func (w withEnableLazyState) BeforeHandler(opts *options.HandlerOptions) {
 // When set to true, lazy state will be enabled for all invocations to this service/handler. This is
 // relevant only for workflows and virtual objects.
 //
-// NOTE: You can set this field only if you register this service against restate-server >= 1.4,
-// otherwise the service discovery will fail.
+// NOTE: Supported only with restate-server >= 1.4. Lazy state is a pure performance
+// optimization, so against older servers this option is safely ignored (with a warning
+// logged during discovery) instead of failing discovery.
 func WithEnableLazyState(enableLazyState bool) withEnableLazyState {
 	return withEnableLazyState{enableLazyState}
 }
