@@ -17,6 +17,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -91,23 +92,113 @@ func newRootCommand(a *app) *cobra.Command {
 }
 
 // profile returns the profile to use, with a fresh access token.
+//
+// Tokens that are still valid for more than a minute are returned directly: no
+// refresh request and no config write, so 200 read-only commands do not rewrite
+// the config.
+//
+// When a refresh is needed the whole reload-refresh-save sequence runs under a
+// cross-process lock on the config file and re-reads the file inside the lock.
+// Several processes using the same profile therefore refresh one at a time: the
+// first one refreshes and persists the newest token, the others reload it and
+// skip their own refresh. Every save is a full, atomically renamed document
+// built from the latest file contents, so a concurrent process can never save
+// an older token over a newer one or drop another profile. A failed refresh
+// returns the readable cause without touching the file, so the previous login
+// stays saved.
 func (a *app) profile(ctx context.Context) (*config.Profile, error) {
 	p := a.cfg.Resolve(a.profileName)
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
 
-	refreshed, err := auth.Refresh(ctx, p)
+	// Fast path: the saved/environment token is usable with more than the
+	// refresh margin left.
+	if !auth.NeedsRefresh(p) {
+		return p, nil
+	}
+	if p.RefreshToken == "" {
+		return nil, errors.New("the login has expired, run: casdoor login")
+	}
+
+	var result *config.Profile
+	err := config.WithLock(a.cfg.File(), config.LockTimeout, func() error {
+		// Never refresh from this process's startup snapshot: another process
+		// may already have refreshed and saved a newer token (and possibly a
+		// rotated refresh token).
+		latest, err := config.LoadFile(a.cfg.File())
+		if err != nil {
+			return fmt.Errorf("reload the config before refreshing the login: %w", err)
+		}
+		fresh := latest.Resolve(a.profileName)
+
+		if !auth.NeedsRefresh(fresh) {
+			// A concurrent process won the refresh race and persisted a token
+			// that is still good. Use it and do not write the config again.
+			result = fresh
+			a.cfg = latest
+			return nil
+		}
+		if fresh.RefreshToken == "" {
+			return errors.New("the login has expired, run: casdoor login")
+		}
+
+		refreshed, err := auth.Refresh(ctx, fresh)
+		if err != nil {
+			// Do not save anything: the on-disk config and the previous login
+			// remain exactly as the last successful write left them.
+			return err
+		}
+		if !refreshed {
+			result = fresh
+			a.cfg = latest
+			return nil
+		}
+
+		savedName := latest.CurrentName(a.profileName)
+		if saved, ok := latest.Profiles[savedName]; ok && os.Getenv("CASDOOR_ACCESS_TOKEN") == "" {
+			// Copy only the rotated credentials onto the freshly loaded profile;
+			// every other profile and setting in the document is preserved.
+			saved.AccessToken = fresh.AccessToken
+			saved.RefreshToken = fresh.RefreshToken
+			saved.Expiry = fresh.Expiry
+			if err = latest.Save(); err != nil {
+				return fmt.Errorf("save the refreshed login of profile %q: %w", savedName, err)
+			}
+			a.cfg = latest
+		}
+		result = fresh
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if saved, ok := a.cfg.Profiles[a.cfg.CurrentName(a.profileName)]; ok && refreshed && os.Getenv("CASDOOR_ACCESS_TOKEN") == "" {
-		saved.AccessToken, saved.RefreshToken, saved.Expiry = p.AccessToken, p.RefreshToken, p.Expiry
-		if err = a.cfg.Save(); err != nil {
-			return nil, err
+	return result, nil
+}
+
+// updateConfig serializes a config mutation across processes: it acquires the
+// config lock, re-reads the current document from disk, applies mutate to that
+// fresh Config and atomically saves it. The app's cached config is replaced with
+// the saved one so later steps in the same command see the new state.
+//
+// Mutations that need a network call (such as login) should perform that call
+// before invoking updateConfig; the lock is only held for the short
+// read-modify-write commit.
+func (a *app) updateConfig(mutate func(c *config.Config) error) error {
+	return config.WithLock(a.cfg.File(), config.LockTimeout, func() error {
+		c, err := config.LoadFile(a.cfg.File())
+		if err != nil {
+			return err
 		}
-	}
-	return p, nil
+		if err = mutate(c); err != nil {
+			return err
+		}
+		if err = c.Save(); err != nil {
+			return err
+		}
+		a.cfg = c
+		return nil
+	})
 }
 
 // client calls the API as the logged-in user, or as the application when there is no login.

@@ -114,9 +114,14 @@ again to the same server.`,
 				auth.SaveToken(profile, token)
 			}
 
-			a.cfg.Profiles[name] = profile
-			a.cfg.Current = name
-			if err := a.cfg.Save(); err != nil {
+			// Commit under the cross-process lock with a reload so a concurrent
+			// refresh or profile change is not overwritten by this login's
+			// startup snapshot. The network login above happened outside the lock.
+			if err := a.updateConfig(func(c *config.Config) error {
+				c.Profiles[name] = profile
+				c.Current = name
+				return nil
+			}); err != nil {
 				return err
 			}
 
@@ -175,13 +180,15 @@ func newLogoutCommand(a *app) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := a.cfg.CurrentName(a.profileName)
-			p, ok := a.cfg.Profiles[name]
-			if !ok {
-				return fmt.Errorf("no profile %q", name)
-			}
-			p.AccessToken, p.RefreshToken = "", ""
-			p.Expiry = time.Time{}
-			if err := a.cfg.Save(); err != nil {
+			if err := a.updateConfig(func(c *config.Config) error {
+				p, ok := c.Profiles[name]
+				if !ok {
+					return fmt.Errorf("no profile %q", name)
+				}
+				p.AccessToken, p.RefreshToken = "", ""
+				p.Expiry = time.Time{}
+				return nil
+			}); err != nil {
 				return err
 			}
 			fmt.Fprintf(a.stdout, "Logged out of profile %q\n", name)

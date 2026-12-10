@@ -74,7 +74,7 @@ func Load() (*Config, error) {
 // LoadFile reads the config, a missing file is an empty config.
 func LoadFile(path string) (*Config, error) {
 	c := &Config{Profiles: map[string]*Profile{}, path: path}
-	data, err := os.ReadFile(path)
+	data, err := readConfigBytes(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return c, nil
 	}
@@ -93,10 +93,19 @@ func LoadFile(path string) (*Config, error) {
 	return c, nil
 }
 
-// Save writes the config, only the user can read it since it holds secrets and tokens. On
-// Windows the secrets are encrypted with DPAPI before they are written.
+// Save writes the config atomically, only the user can read it since it holds
+// secrets and tokens. On Windows the secrets are encrypted with DPAPI before they
+// are written.
+//
+// The document is first written to a unique temporary file in the same directory
+// (never a shared fixed name, which concurrent writers could interleave), flushed
+// and fsynced, and only then renamed over the config. The rename is atomic on both
+// POSIX and Windows, so a process killed while saving leaves either the previous
+// complete config or the new complete one; a reader can never observe a half-written
+// file.
 func (c *Config) Save() error {
-	if err := os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
+	dir := filepath.Dir(c.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	encrypted, err := c.encrypted()
@@ -107,11 +116,40 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	tmp := c.path + ".tmp"
-	if err = os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
-		return err
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".config.json-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create a temporary config in %s: %w", dir, err)
 	}
-	return os.Rename(tmp, c.path)
+	tmpName := tmp.Name()
+	// Remove the temporary file on every failed path; on success the rename
+	// consumes it.
+	removeTemp := func() { _ = os.Remove(tmpName) }
+
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		removeTemp()
+		return fmt.Errorf("write the temporary config: %w", err)
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		removeTemp()
+		return fmt.Errorf("flush the temporary config: %w", err)
+	}
+	if err = tmp.Close(); err != nil {
+		removeTemp()
+		return fmt.Errorf("close the temporary config: %w", err)
+	}
+
+	if err = renameReplace(tmpName, c.path); err != nil {
+		removeTemp()
+		return fmt.Errorf("replace %s with the new config: %w", c.path, err)
+	}
+	// Best-effort durability of the directory entry; ignored on platforms where
+	// syncing a directory is unavailable.
+	syncDirectory(dir)
+	return nil
 }
 
 func (c *Config) clone() *Config {

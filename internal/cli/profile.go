@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/casdoor/casdoor-cli/internal/config"
 	"github.com/spf13/cobra"
 )
 
@@ -56,14 +57,17 @@ func newProfileCommand(a *app) *cobra.Command {
 		Short: "Make NAME the current profile",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, ok := a.cfg.Profiles[args[0]]; !ok {
-				return fmt.Errorf("no profile %q", args[0])
-			}
-			a.cfg.Current = args[0]
-			if err := a.cfg.Save(); err != nil {
+			name := args[0]
+			if err := a.updateConfig(func(c *config.Config) error {
+				if _, ok := c.Profiles[name]; !ok {
+					return fmt.Errorf("no profile %q", name)
+				}
+				c.Current = name
+				return nil
+			}); err != nil {
 				return err
 			}
-			fmt.Fprintf(a.stdout, "Switched to profile %q\n", args[0])
+			fmt.Fprintf(a.stdout, "Switched to profile %q\n", name)
 			return nil
 		},
 	})
@@ -74,17 +78,20 @@ func newProfileCommand(a *app) *cobra.Command {
 		Short:   "Delete a profile and its login",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if _, ok := a.cfg.Profiles[args[0]]; !ok {
-				return fmt.Errorf("no profile %q", args[0])
-			}
-			delete(a.cfg.Profiles, args[0])
-			if a.cfg.Current == args[0] {
-				a.cfg.Current = ""
-			}
-			if err := a.cfg.Save(); err != nil {
+			name := args[0]
+			if err := a.updateConfig(func(c *config.Config) error {
+				if _, ok := c.Profiles[name]; !ok {
+					return fmt.Errorf("no profile %q", name)
+				}
+				delete(c.Profiles, name)
+				if c.Current == name {
+					c.Current = ""
+				}
+				return nil
+			}); err != nil {
 				return err
 			}
-			fmt.Fprintf(a.stdout, "Deleted profile %q\n", args[0])
+			fmt.Fprintf(a.stdout, "Deleted profile %q\n", name)
 			return nil
 		},
 	})

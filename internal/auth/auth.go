@@ -169,10 +169,20 @@ func ClientCredentials(ctx context.Context, p *config.Profile) error {
 	return err
 }
 
+// RefreshMargin is how long before expiry a token is proactively refreshed. A
+// token with more than this much validity left is never refreshed.
+const RefreshMargin = time.Minute
+
+// NeedsRefresh reports whether the profile has no usable token or its access
+// token is already expired / within RefreshMargin of expiry.
+func NeedsRefresh(p *config.Profile) bool {
+	return p.AccessToken != "" && !p.Expiry.IsZero() && time.Until(p.Expiry) <= RefreshMargin
+}
+
 // Refresh returns a valid access token of the profile, refreshing it when it expired. The
 // second result tells whether the profile changed and should be saved.
 func Refresh(ctx context.Context, p *config.Profile) (bool, error) {
-	if p.AccessToken == "" || p.Expiry.IsZero() || time.Until(p.Expiry) > time.Minute {
+	if !NeedsRefresh(p) {
 		return false, nil
 	}
 	if p.RefreshToken == "" {
