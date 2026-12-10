@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,7 +13,6 @@ import (
 	"github.com/openchami/magellan/internal/format"
 	magellan "github.com/openchami/magellan/pkg"
 	"github.com/openchami/magellan/pkg/bmc"
-	"github.com/stmcginnis/gofish/schemas"
 )
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -199,92 +197,9 @@ func (s *Server) handleResetTypes(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// powerActionRequest is the body for POST /v1/power.
-type powerActionRequest struct {
-	BMC    string `json:"bmc"`
-	System string `json:"system"`
-	// Exactly one of Operation (vendor-neutral, with fallback/escalation) or
-	// ResetType (raw Redfish token) must be set.
-	Operation string `json:"operation,omitempty"`
-	ResetType string `json:"resetType,omitempty"`
-	// Wait confirms the operation reached its target power state (operations
-	// only; not valid with a raw ResetType).
-	Wait           bool `json:"wait,omitempty"`
-	TimeoutSeconds int  `json:"timeoutSeconds,omitempty"`
-}
-
-// handlePowerAction issues a power operation or raw reset, optionally confirming
-// the resulting power state.
-func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request) {
-	var req powerActionRequest
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if req.BMC == "" || req.System == "" {
-		writeError(w, http.StatusBadRequest, "fields 'bmc' and 'system' are required")
-		return
-	}
-	if (req.Operation == "") == (req.ResetType == "") {
-		writeError(w, http.StatusBadRequest, "exactly one of 'operation' or 'resetType' is required")
-		return
-	}
-	ctx := r.Context()
-
-	insecure := s.svc.Insecure || isInsecureRequest(r)
-	// Raw reset type: passed through unresolved; confirmation is not supported
-	// because a raw reset has no vendor-neutral target state.
-	if req.ResetType != "" {
-		if req.Wait {
-			writeError(w, http.StatusBadRequest, "'wait' is only supported with 'operation', not raw 'resetType'")
-			return
-		}
-		if _, err := s.svc.Reset(ctx, req.BMC, req.System, schemas.ResetType(req.ResetType), insecure); err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"issued": true, "resetType": req.ResetType})
-		return
-	}
-
-	// Vendor-neutral operation.
-	op := bmc.Operation(req.Operation)
-	if !bmc.KnownOperation(op) {
-		writeError(w, http.StatusBadRequest, "unknown operation; known: "+operationsList())
-		return
-	}
-
-	if req.Wait {
-		opts := bmc.DefaultTransitionOptions()
-		if req.TimeoutSeconds > 0 {
-			opts.Timeout = time.Duration(req.TimeoutSeconds) * time.Second
-		}
-		res, err := s.svc.PowerTransition(ctx, req.BMC, req.System, op, opts, insecure)
-		if err != nil {
-			writePowerError(w, err)
-			return
-		}
-		status := http.StatusOK
-		if !res.Confirmed() {
-			// Issued but not confirmed (timed-out / unconfirmable): 202 conveys
-			// "accepted, outcome not (yet) confirmed".
-			status = http.StatusAccepted
-		}
-		writeJSON(w, status, map[string]any{
-			"operation":   res.Operation,
-			"status":      res.Status,
-			"finalState":  res.FinalState,
-			"escalated":   res.Escalated,
-			"escalatedTo": res.EscalatedTo,
-		})
-		return
-	}
-
-	if _, err := s.svc.ResetOperation(ctx, req.BMC, req.System, op, insecure); err != nil {
-		writePowerError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"issued": true, "operation": req.Operation})
-}
+// powerActionRequest and handlePowerAction now live in power_jobs.go; the
+// POST /v1/power entry point is backed by the serial, trackable powerjob
+// manager while preserving its historical response contract.
 
 // powerTarget extracts and validates the bmc/system query parameters shared by
 // the power read endpoints.
@@ -324,18 +239,8 @@ func truthy(v string) bool {
 	}
 }
 
-// writePowerError maps service-layer power errors to HTTP status codes,
-// distinguishing an unsupported operation (a client/target mismatch) from a
-// generic BMC failure.
-func writePowerError(w http.ResponseWriter, err error) {
-	var unsupported *bmc.ErrUnsupportedOperation
-	if errors.As(err, &unsupported) {
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
-		return
-	}
-	writeError(w, http.StatusBadGateway, err.Error())
-}
-
+// operationsList returns the known vendor-neutral operations as a comma-joined
+// string for validation error messages.
 func operationsList() string {
 	ops := bmc.Operations()
 	parts := make([]string, len(ops))

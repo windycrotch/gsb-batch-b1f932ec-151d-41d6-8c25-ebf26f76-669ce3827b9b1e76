@@ -120,3 +120,41 @@ power:
   # Sets the path to the CA certificate.
   cacert: "cacert.pem"
 
+#
+# Flags for the 'serve' command (long-lived REST service)
+#
+server:
+
+  # Host/IP and port to bind.
+  host: "0.0.0.0"
+  port: 8500
+
+  # TLS certificate/key (both set enables HTTPS).
+  tls-cert: ""
+  tls-key: ""
+
+  # Require this bearer token on all /v1 routes (empty disables auth).
+  auth-token: ""
+
+  # Force a vendor plugin (generic|hpe|dell|supermicro|cray|lenovo).
+  vendor: ""
+
+  # Path to the node secrets file used to resolve BMC credentials.
+  secrets-file: ""
+
+  # TLS verification scope for BMC connections: none|bmc|secrets|both.
+  insecure: ""
+
+  # Power-job JSONL journal for restart recovery. Defaults to
+  # <user-config-dir>/magellan/power-jobs.jsonl; set to "off" to disable.
+  job-journal: ""
+
+  # Grace window for draining in-flight power jobs on SIGINT/SIGTERM before
+  # unfinished jobs are terminalized as unconfirmed (default 10s; the process
+  # exits within the 15s shutdown budget).
+  job-drain-timeout: "10s"
+
+  # Maximum completed power-job records retained in memory; oldest are evicted
+  # by completion time and later queries return 410 job_expired.
+  job-max-completed: 1000
+

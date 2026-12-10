@@ -49,6 +49,25 @@ shared core as the CLI, so behavior is consistent across front-ends.
 	is auto-detected per BMC. An unrecognized value is an error and causes the
 	daemon to exit at startup.
 
+*--job-journal* _file_
+	Path to the append-only JSONL journal of power-job state transitions used
+	for restart recovery (default: <user config dir>/magellan/power-jobs.jsonl).
+	Jobs left non-terminal by a hard crash are reconciled to the
+	*unconfirmed*/*restart_recovered* state on the next start and are never
+	reported as success. Pass *off* (or *none*/*disabled*) to keep the job
+	registry purely in memory.
+
+*--job-drain-timeout* _duration_
+	How long shutdown waits for queued/running power jobs to finish naturally
+	before cancelling in-flight BMC work and terminalizing unfinished jobs as
+	*unconfirmed*/*shutdown* (default: 10s; the whole process exits within the
+	15s shutdown budget).
+
+*--job-max-completed* _n_
+	Maximum number of completed power-job records retained in resident memory;
+	the oldest completed records are evicted by completion time (default: 1000).
+	Queries for evicted ids return 410 Gone with code *job_expired*.
+
 # ENVIRONMENT VARIABLES
 
 - *SERVER_HOST* / *HOST*: Host/IP to bind
@@ -59,6 +78,9 @@ shared core as the CLI, so behavior is consistent across front-ends.
 - *SERVER_VENDOR*: Vendor plugin to force for all requests
 - *SECRETS_FILE*: Path to node secrets file
 - *INSECURE*: TLS verification scope (none, bmc, secrets, both; *true*/*false* accepted)
+- *SERVER_JOB_JOURNAL*: Power-job journal path (*off* disables)
+- *SERVER_JOB_DRAIN_TIMEOUT*: Shutdown drain window (e.g. *3s*)
+- *SERVER_JOB_MAX_COMPLETED*: In-memory completed-job retention cap (default 1000)
 
 # AUTHENTICATION
 
@@ -266,10 +288,21 @@ Response (200):
 
 Issue a power operation or raw reset, optionally confirming the resulting state.
 
+This endpoint is backed by the same serial, trackable job manager as
+*POST /v1/power/jobs*: for a given *(bmc, system)* target at most one job is
+dispatched to the BMC at a time, later submissions queue in FIFO order, and
+every response carries a stable *jobId* (and *id*) that can be queried under
+*GET /v1/power/jobs/{id}*. The endpoint keeps its historical synchronous
+response contract: it waits for the job's outcome and returns the legacy
+payload/status codes below. For a fully asynchronous workflow use
+*POST /v1/power/jobs*.
+
 Headers:
 
 - *Content-Type*: application/json
 - *Authorization*: Bearer <token> (required if auth enabled)
+- *Idempotency-Key* (optional): deduplicates retries scoped to *(bmc, system)*;
+  the same key returns the same job and never dispatches a second BMC action
 
 Body (vendor-neutral operation, optional wait):
 
@@ -279,7 +312,8 @@ Body (vendor-neutral operation, optional wait):
 	"system": "Node0",
 	"operation": "off",
 	"wait": true,
-	"timeoutSeconds": 120
+	"timeoutSeconds": 120,
+	"idempotencyKey": "optional-client-generated-key"
 }
 ```
 
@@ -298,40 +332,150 @@ Fields:
 - *bmc* (required): BMC base URL
 - *system* (required): ComputerSystem Redfish ID
 - *operation* or *resetType* (exactly one required): vendor-neutral operation name or raw Redfish ResetType
-- *wait* (optional): if true with operation, confirms transition to expected state
+- *wait* (optional): if true with operation, confirms transition to expected state inside the job
 - *timeoutSeconds* (optional): timeout for wait confirmation
+- *idempotencyKey* (optional): same value may also be sent as *idempotency_key* or the *Idempotency-Key* header
 
 Vendor-neutral operations: on, off, soft-off, force-off, soft-restart, hard-restart, init.
 
 Responses:
 
-- 202 Accepted: operation issued (may not be confirmed)
-- 200 OK: operation issued and confirmed
+- 202 Accepted: operation issued (may not be confirmed); body includes *jobId*
+- 200 OK: operation issued and confirmed (wait=true with status *confirmed*)
 - 400 Bad Request: invalid/missing fields, unknown operation, or *wait* with *resetType*
 - 401 Unauthorized: missing/invalid bearer token (if auth enabled)
-- 422 Unprocessable Entity: operation not supported by the target
-- 502 Bad Gateway: BMC operation failed
+- 422 Unprocessable Entity: operation not supported by the target (the job is terminal *failed* with code *unsupported_operation* and is never retried)
+- 502 Bad Gateway: definitive BMC operation failure
 
 Response headers: *Content-Type*: application/json
 
 Response bodies:
 
 ```
-{"issued": true, "operation": "off"}
-{"issued": true, "resetType": "ForceRestart"}
-{"operation": "off", "status": "...", "finalState": "Off", "escalated": false, "escalatedTo": ""}
+{"issued": true, "operation": "off", "jobId": "job_...", "id": "job_...", "job_id": "job_...", "status": "succeeded"}
+{"issued": true, "resetType": "ForceRestart", "jobId": "job_..."}
+{"operation": "off", "status": "confirmed", "finalState": "Off", "escalated": false, "escalatedTo": "", "jobId": "job_..."}
 ```
 
-The last form is returned when *wait* is true.
+The second/third forms preserve the historical payloads; the wait form returns
+the transition status (*confirmed*, *timed-out*, or *unconfirmable*). When
+confirmation times out, the backing job is terminal *unconfirmed* with reason
+*confirmation_timeout*.
 
 Example (graceful off with confirmation):
 
 ```
-curl -s -X POST http://localhost:8500/v1/power \\
-	-H "Authorization: Bearer $token" \\
-	-H "Content-Type: application/json" \\
+curl -s -X POST http://localhost:8500/v1/power \
+	-H "Authorization: Bearer $token" \
+	-H "Content-Type: application/json" \
 	-d '{"bmc":"https://127.0.0.1:5000","system":"Node0","operation":"off","wait":true}'
 ```
+
+## POWER JOBS
+
+Power operations are modeled as jobs so that concurrent requests for the same
+machine cannot race the BMC. The manager serializes jobs per target
+(*bmc* + *system*): one worker drains a FIFO queue for each target, while
+different targets execute in parallel.
+
+Job lifecycle statuses:
+
+- *queued*: accepted, waiting for the preceding job(s) on the same target
+- *running*: the BMC interaction is in progress
+- *succeeded*: terminal; the action was accepted and (when *wait* was set) confirmed
+- *failed*: terminal definitive failure (validation, unsupported operation, rejected BMC call); the manager never retries a job
+- *unconfirmed*: terminal when the action was issued (or may have been) but the outcome is unknown: confirmation timeout, ambiguous transport timeout, shutdown cancellation (*reason* *shutdown*), or restart recovery (*reason* *restart_recovered*)
+
+Each job has a stable identifier (*job_* + random hex) returned as *id* and
+*jobId*. Completed records are retained in memory up to
+*--job-max-completed* (default 1000); the oldest completed records are evicted
+by completion time. Evicted identifiers answer 410 Gone with
+*code* *job_expired* and *expired* *true*; identifiers that never existed
+answer 404 with *code* *job_not_found*.
+
+### POST /v1/power/jobs (and POST /v1/jobs)
+
+Create a job asynchronously. The request body is the same as *POST /v1/power*
+(including *idempotencyKey*). Returns 202 with the job snapshot for a new
+job, or 200 with the same job when the idempotency key replays an existing
+(*bmc*, *system*, key) submission. A repeated idempotent submission never
+causes a second BMC dispatch.
+
+```
+curl -s -X POST http://localhost:8500/v1/power/jobs \
+	-H "Authorization: Bearer $token" \
+	-H "Content-Type: application/json" \
+	-H "Idempotency-Key: off-node0-20261211-01" \
+	-d '{"bmc":"https://172.16.0.10","system":"Node0","operation":"off"}'
+```
+
+Response (202):
+
+```
+{
+	"id": "job_9f3c...",
+	"jobId": "job_9f3c...",
+	"idempotencyKey": "off-node0-20261211-01",
+	"bmc": "https://172.16.0.10",
+	"system": "Node0",
+	"kind": "operation",
+	"operation": "off",
+	"status": "queued",
+	"state": "queued",
+	"attempts": 1,
+	"createdAt": "2026-12-11T02:00:00Z"
+}
+```
+
+### GET /v1/power/jobs/{id} (and GET /v1/jobs/{id})
+
+Query a job by stable identifier. Returns 200 with the full job snapshot
+(including *reason*, *errorCode*, *error*, and *result* with transition
+details) once known.
+
+```
+curl -s http://localhost:8500/v1/power/jobs/job_9f3c... \
+	-H "Authorization: Bearer $token"
+```
+
+Terminal example (unconfirmed after a confirmation timeout):
+
+```
+{
+	"id": "job_9f3c...",
+	"status": "unconfirmed",
+	"state": "unconfirmed",
+	"reason": "confirmation_timeout",
+	"errorCode": "timeout_unconfirmed",
+	"error": "power operation was issued but did not reach its target state before the confirmation deadline",
+	"result": {"dispatched": true, "transitionStatus": "timed-out", "finalState": "On"},
+	"completedAt": "2026-12-11T02:05:00Z"
+}
+```
+
+Status codes: 200 found; 404 unknown id (*job_not_found*); 410 evicted record
+(*job_expired*); 401 unauthenticated.
+
+### GET /v1/power/jobs
+
+List resident jobs newest-first (optional *?limit=N*, default 100) together
+with manager *stats* (counts by status, retention cap, evicted ids).
+
+# SHUTDOWN AND RESTART RECOVERY
+
+On SIGINT/SIGTERM the daemon stops accepting new jobs (new submissions receive
+503 *shutting_down*) and drains within the 15s graceful-shutdown budget. Jobs
+still queued for a target are terminalized immediately as
+*unconfirmed*/*shutdown*; in-flight jobs are allowed the
+*--job-drain-timeout* window to finish, after which their execution contexts
+are cancelled and any non-terminal record is force-terminalized as
+*unconfirmed*/*shutdown*. The process therefore never exits with a dangling
+"issued but unconfirmed" record.
+
+When the JSONL journal is enabled (default), every transition is appended. On
+startup the manager replays the latest snapshot per job; records left
+non-terminal by a hard crash are reconciled to *unconfirmed*/*restart_recovered*
+and are never re-executed or reported as success.
 
 # ERROR RESPONSES
 
@@ -341,7 +485,7 @@ Errors return JSON:
 {"error": "message"}
 ```
 
-Common cases: missing query params (400), unknown operation (400), missing/invalid token (401), unsupported operation (422), BMC connectivity/Redfish errors (502).
+Common cases: missing query params (400), invalid job body/unknown operation (400), missing/invalid token (401), unknown job id (404), evicted job id (410), unsupported operation (422), shutting down (503), BMC connectivity/Redfish errors (502).
 
 # TLS VERIFICATION
 

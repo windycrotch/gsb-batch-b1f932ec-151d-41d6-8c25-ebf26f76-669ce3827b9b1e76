@@ -3,8 +3,11 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/openchami/magellan/internal/server"
 	"github.com/openchami/magellan/pkg/bmc"
@@ -15,12 +18,15 @@ import (
 )
 
 var (
-	serveHost      string
-	servePort      int
-	serveTLSCert   string
-	serveTLSKey    string
-	serveAuthToken string
-	serveVendor    string
+	serveHost            string
+	servePort            int
+	serveTLSCert         string
+	serveTLSKey          string
+	serveAuthToken       string
+	serveVendor          string
+	serveJobJournal      string
+	serveJobDrainTimeout time.Duration
+	serveJobMaxCompleted int
 )
 
 // ServeCmd runs magellan as a long-lived REST service over the shared BMC core,
@@ -50,14 +56,30 @@ until it receives SIGINT or SIGTERM, then drains in-flight requests.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		// Resolve settings via viper so both flags and SERVER_* env vars work.
 		var (
-			host      = viper.GetString("server.host")
-			port      = viper.GetInt("server.port")
-			tlsCert   = viper.GetString("server.tls-cert")
-			tlsKey    = viper.GetString("server.tls-key")
-			authToken = viper.GetString("server.auth-token")
-			vendor    = viper.GetString("server.vendor")
-			secFile   = viper.GetString("server.secrets-file")
+			host            = viper.GetString("server.host")
+			port            = viper.GetInt("server.port")
+			tlsCert         = viper.GetString("server.tls-cert")
+			tlsKey          = viper.GetString("server.tls-key")
+			authToken       = viper.GetString("server.auth-token")
+			vendor          = viper.GetString("server.vendor")
+			secFile         = viper.GetString("server.secrets-file")
+			jobJournal      = viper.GetString("server.job-journal")
+			jobDrainTimeout = viper.GetDuration("server.job-drain-timeout")
+			jobMaxCompleted = viper.GetInt("server.job-max-completed")
 		)
+
+		// The job journal gives restart recovery: a process that dies with
+		// jobs still non-terminal reconciles them to "unconfirmed" on the
+		// next start instead of ever reporting them as success. Default to a
+		// per-user config directory location; override with --job-journal /
+		// SERVER_JOB_JOURNAL, or pass "off" to keep the manager in-memory.
+		if jobJournal == "" {
+			if dir, err := os.UserConfigDir(); err == nil {
+				jobJournal = filepath.Join(dir, "magellan", "power-jobs.jsonl")
+			}
+		} else if jobJournal == "off" || jobJournal == "none" || jobJournal == "disabled" {
+			jobJournal = ""
+		}
 
 		// viper unifies the --insecure flag, the server.insecure config key,
 		// and the INSECURE env var; resolve the scope here since env-only
@@ -91,11 +113,15 @@ until it receives SIGINT or SIGTERM, then drains in-flight requests.`,
 		defer svc.Close()
 
 		srv := server.New(svc, server.Config{
-			Addr:      fmt.Sprintf("%s:%d", host, port),
-			TLSCert:   tlsCert,
-			TLSKey:    tlsKey,
-			AuthToken: authToken,
+			Addr:            fmt.Sprintf("%s:%d", host, port),
+			TLSCert:         tlsCert,
+			TLSKey:          tlsKey,
+			AuthToken:       authToken,
+			JobJournalPath:  jobJournal,
+			JobDrainTimeout: jobDrainTimeout,
+			JobMaxCompleted: jobMaxCompleted,
 		})
+		defer srv.Close()
 
 		// Cancel the run context on SIGINT/SIGTERM to trigger graceful shutdown.
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -116,6 +142,9 @@ func init() {
 	ServeCmd.Flags().StringVar(&serveAuthToken, "auth-token", "", "Require this bearer token on /v1 routes (auth disabled when empty)")
 	ServeCmd.Flags().StringVar(&serveVendor, "vendor", "", "Force a vendor plugin (generic|hpe|dell|supermicro|cray|lenovo) instead of auto-detecting.")
 	ServeCmd.Flags().StringVar(&secretsFile, "secrets-file", "", "Path to the node secrets file")
+	ServeCmd.Flags().StringVar(&serveJobJournal, "job-journal", "", "Path to the power-job JSONL journal for restart recovery (default: <config-dir>/magellan/power-jobs.jsonl; 'off' disables)")
+	ServeCmd.Flags().DurationVar(&serveJobDrainTimeout, "job-drain-timeout", 0, "Max time to drain in-flight power jobs on shutdown before terminalizing them as unconfirmed (default 10s)")
+	ServeCmd.Flags().IntVar(&serveJobMaxCompleted, "job-max-completed", 0, "Max completed power job records retained in memory; oldest are evicted (default 1000)")
 	registerInsecureFlag(ServeCmd, "Skip TLS verification for BMC connections (bmc), the secret manager (secrets), both, or none")
 
 	checkBindFlagError(viper.BindPFlag("server.host", ServeCmd.Flags().Lookup("host")))
@@ -126,6 +155,9 @@ func init() {
 	checkBindFlagError(viper.BindPFlag("server.vendor", ServeCmd.Flags().Lookup("vendor")))
 	checkBindFlagError(viper.BindPFlag("server.secrets-file", ServeCmd.Flags().Lookup("secrets-file")))
 	checkBindFlagError(viper.BindPFlag("server.insecure", ServeCmd.Flags().Lookup("insecure")))
+	checkBindFlagError(viper.BindPFlag("server.job-journal", ServeCmd.Flags().Lookup("job-journal")))
+	checkBindFlagError(viper.BindPFlag("server.job-drain-timeout", ServeCmd.Flags().Lookup("job-drain-timeout")))
+	checkBindFlagError(viper.BindPFlag("server.job-max-completed", ServeCmd.Flags().Lookup("job-max-completed")))
 
 	// The man page documents both a SERVER_*-prefixed name and a short unprefixed
 	// alias for each setting; bind both so either form resolves. AutomaticEnv
@@ -138,6 +170,9 @@ func init() {
 	checkBindFlagError(viper.BindEnv("server.vendor", "SERVER_VENDOR"))
 	checkBindFlagError(viper.BindEnv("server.secrets-file", "SECRETS_FILE"))
 	checkBindFlagError(viper.BindEnv("server.insecure", "INSECURE"))
+	checkBindFlagError(viper.BindEnv("server.job-journal", "SERVER_JOB_JOURNAL"))
+	checkBindFlagError(viper.BindEnv("server.job-drain-timeout", "SERVER_JOB_DRAIN_TIMEOUT"))
+	checkBindFlagError(viper.BindEnv("server.job-max-completed", "SERVER_JOB_MAX_COMPLETED"))
 
 	rootCmd.AddCommand(ServeCmd)
 }
