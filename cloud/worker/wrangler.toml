@@ -1,0 +1,20 @@
+name = "rizzbase-cloud-api"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+# Encrypted project files live here. The Worker moves bytes; it never opens them.
+[[r2_buckets]]
+binding = "PROJECTS"
+bucket_name = "rizzbase-projects"
+
+# Accounts, API keys and project records live here.
+# Create the database with: wrangler d1 create rizzbase-cloud
+# Then paste the id it prints over the placeholder below.
+[[d1_databases]]
+binding = "DB"
+database_name = "rizzbase-cloud"
+database_id = "3679dc0b-0c10-4eae-9236-438cd983f0db"
+
+# Nothing secret goes in vars. Secrets belong in: wrangler secret put <NAME>
+[vars]
+ENVIRONMENT = "production"

@@ -1,0 +1,217 @@
+name: Release Go engine binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            suffix: ""
+          - goos: linux
+            goarch: arm64
+            suffix: ""
+          - goos: darwin
+            goarch: amd64
+            suffix: ""
+          - goos: darwin
+            goarch: arm64
+            suffix: ""
+          - goos: windows
+            goarch: amd64
+            suffix: .exe
+          - goos: windows
+            goarch: arm64
+            suffix: .exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.1"
+          cache-dependency-path: engine/go.mod
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          ENGINE_VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p ../generated-artifacts
+          ENGINE_VERSION="${ENGINE_VERSION#v}"
+          if [[ ! "$ENGINE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tag must contain a stable semver engine version." >&2
+            exit 1
+          fi
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.version=${ENGINE_VERSION}" \
+            -o "../generated-artifacts/rizzbase-${GOOS}-${GOARCH}${{ matrix.suffix }}" ./cmd/rizzbase
+        working-directory: engine
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rizzbase-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: generated-artifacts/*
+          if-no-files-found: error
+          retention-days: 1
+
+  reproduce:
+    needs: build
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            suffix: ""
+          - goos: linux
+            goarch: arm64
+            suffix: ""
+          - goos: darwin
+            goarch: amd64
+            suffix: ""
+          - goos: darwin
+            goarch: arm64
+            suffix: ""
+          - goos: windows
+            goarch: amd64
+            suffix: .exe
+          - goos: windows
+            goarch: arm64
+            suffix: .exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.1"
+          cache-dependency-path: engine/go.mod
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rizzbase-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: engine/generated-artifacts
+      - name: Rebuild and compare
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          ENGINE_VERSION: ${{ github.ref_name }}
+        run: |
+          ENGINE_VERSION="${ENGINE_VERSION#v}"
+          if [[ ! "$ENGINE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tag must contain a stable semver engine version." >&2
+            exit 1
+          fi
+          expected="generated-artifacts/rizzbase-${GOOS}-${GOARCH}${{ matrix.suffix }}"
+          actual="$(mktemp)"
+          trap 'rm -f "$actual"' EXIT
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.version=${ENGINE_VERSION}" \
+            -o "$actual" ./cmd/rizzbase
+          if ! cmp --silent "$expected" "$actual"; then
+            echo "Reproducible build mismatch for ${GOOS}/${GOARCH}." >&2
+            sha256sum "$expected" "$actual" >&2
+            exit 1
+          fi
+        working-directory: engine
+
+  conformance:
+    needs: build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.1"
+          cache-dependency-path: |
+            engine/go.mod
+            sdk/go/go.mod
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Install SDKs
+        run: |
+          npm install --ignore-scripts
+          npm run build
+        working-directory: sdk
+      - name: Install Python SDK
+        run: python -m pip install ./python
+      - name: Build conformance engines
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tag must contain a stable semver engine version." >&2
+            exit 1
+          fi
+          go build -ldflags="-X main.version=${version}" -o "$RUNNER_TEMP/rizzbase" ./cmd/rizzbase
+          go build -ldflags="-X main.version=2.0.0" -o "$RUNNER_TEMP/rizzbase-incompatible" ./cmd/rizzbase
+          go build -o "$RUNNER_TEMP/rizzbase-protocol-error" ./cmd/conformance-test-engine
+          go build -ldflags="-X main.mode=nonzero" -o "$RUNNER_TEMP/rizzbase-nonzero" ./cmd/conformance-test-engine
+          {
+            echo "RIZZBASE_BINARY=$RUNNER_TEMP/rizzbase"
+            echo "RIZZBASE_INCOMPATIBLE_BINARY=$RUNNER_TEMP/rizzbase-incompatible"
+            echo "RIZZBASE_PROTOCOL_ERROR_BINARY=$RUNNER_TEMP/rizzbase-protocol-error"
+            echo "RIZZBASE_NONZERO_BINARY=$RUNNER_TEMP/rizzbase-nonzero"
+          } >> "$GITHUB_ENV"
+        working-directory: engine
+      - name: Test Go SDK
+        run: go test -race ./...
+        working-directory: sdk/go
+      - name: Run and compare shared conformance fixtures
+        run: |
+          mkdir -p "$RUNNER_TEMP/conformance"
+          (cd sdk/go && go run ./cmd/conformance) > "$RUNNER_TEMP/conformance/conformance-go.json"
+          node conformance/node-runner.cjs > "$RUNNER_TEMP/conformance/conformance-node.json"
+          python3 conformance/python-runner.py > "$RUNNER_TEMP/conformance/conformance-python.json"
+          python3 conformance/compare.py \
+            "$RUNNER_TEMP/conformance/conformance-node.json" \
+            "$RUNNER_TEMP/conformance/conformance-python.json" \
+            "$RUNNER_TEMP/conformance/conformance-go.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rizzbase-conformance-${{ github.ref_name }}
+          path: ${{ runner.temp }}/conformance/*.json
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    needs:
+      - build
+      - reproduce
+      - conformance
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: generated-artifacts
+          merge-multiple: true
+      - name: Create SHA-256 manifest
+        run: cd generated-artifacts && sha256sum rizzbase-* conformance-*.json > SHA256SUMS
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign SHA-256 manifest
+        run: cosign sign-blob --yes --bundle generated-artifacts/SHA256SUMS.sigstore.json generated-artifacts/SHA256SUMS
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          generate_release_notes: true
+          files: generated-artifacts/*

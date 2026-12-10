@@ -1,0 +1,174 @@
+{
+  "name": "atomic-batch",
+  "steps": [
+    {
+      "id": "create",
+      "operation": "create",
+      "args": {
+        "name": "atomic batch"
+      }
+    },
+    {
+      "id": "initialize-sync",
+      "operation": "sync.initialize"
+    },
+    {
+      "id": "apply-ordered-batch",
+      "operation": "project.batch",
+      "args": {
+        "mutations": [
+          {
+            "operation": "lobby.create",
+            "lobbyId": "batch-lobby",
+            "name": "initial"
+          },
+          {
+            "operation": "yap.create",
+            "lobbyId": "batch-lobby",
+            "yapId": "entry",
+            "data": {
+              "value": 1
+            }
+          },
+          {
+            "operation": "yap.update",
+            "lobbyId": "batch-lobby",
+            "yapId": "entry",
+            "data": {
+              "value": 2
+            }
+          },
+          {
+            "operation": "yap.create",
+            "lobbyId": "batch-lobby",
+            "yapId": "temporary",
+            "data": null
+          },
+          {
+            "operation": "yap.delete",
+            "lobbyId": "batch-lobby",
+            "yapId": "temporary"
+          },
+          {
+            "operation": "lobby.create",
+            "lobbyId": "doomed-lobby",
+            "name": "temporary"
+          },
+          {
+            "operation": "yap.create",
+            "lobbyId": "doomed-lobby",
+            "yapId": "gone",
+            "data": true
+          },
+          {
+            "operation": "lobby.delete",
+            "lobbyId": "doomed-lobby"
+          },
+          {
+            "operation": "lobby.update",
+            "lobbyId": "batch-lobby",
+            "name": "renamed"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject-existing-lobby",
+      "operation": "project.batch",
+      "args": {
+        "mutations": [
+          {
+            "operation": "lobby.create",
+            "lobbyId": "batch-lobby",
+            "name": "duplicate"
+          }
+        ]
+      },
+      "expect": {
+        "errorCode": "LOBBY_EXISTS"
+      }
+    },
+    {
+      "id": "verify-ordered-result",
+      "operation": "lobby.list",
+      "expect": {
+        "fields": {
+          "lobbies.0.id": "batch-lobby",
+          "lobbies.0.name": "renamed",
+          "lobbies.0.yaps.entry.value": 2
+        }
+      }
+    },
+    {
+      "id": "verify-success-journal",
+      "operation": "sync.inspect",
+      "expect": {
+        "fields": {
+          "sync.operationCount": 9,
+          "sync.conflictCount": 0
+        }
+      }
+    },
+    {
+      "id": "reject-late-duplicate",
+      "operation": "project.batch",
+      "args": {
+        "mutations": [
+          {
+            "operation": "lobby.update",
+            "lobbyId": "batch-lobby",
+            "name": "must roll back"
+          },
+          {
+            "operation": "yap.create",
+            "lobbyId": "batch-lobby",
+            "yapId": "uncommitted",
+            "data": true
+          },
+          {
+            "operation": "yap.create",
+            "lobbyId": "batch-lobby",
+            "yapId": "entry",
+            "data": false
+          }
+        ]
+      },
+      "expect": {
+        "errorCode": "YAP_EXISTS"
+      }
+    },
+    {
+      "id": "verify-rollback",
+      "operation": "lobby.list",
+      "expect": {
+        "fields": {
+          "lobbies.0.name": "renamed",
+          "lobbies.0.yaps.entry.value": 2
+        }
+      }
+    },
+    {
+      "id": "verify-rollback-journal",
+      "operation": "sync.inspect",
+      "expect": {
+        "fields": {
+          "sync.operationCount": 9,
+          "sync.conflictCount": 0
+        }
+      }
+    },
+    {
+      "id": "verify-no-partial-yap",
+      "operation": "yap.list",
+      "args": {
+        "lobbyId": "batch-lobby"
+      },
+      "expect": {
+        "fields": {
+          "yaps.length": 1,
+          "yaps.0.id": "entry"
+        }
+      }
+    }
+  ]
+}

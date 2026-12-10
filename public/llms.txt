@@ -1,0 +1,22 @@
+# Rizzbase
+
+> Rizzbase is a local first encrypted database. Each project is one encrypted .rizz file on the user device. The database that never phones home. Your database. Your device. Your keys.
+
+Rizzbase provides a Go engine with Node, Python and Go SDKs, plus Rizzbase Studio for Windows in the Microsoft Store. Local use needs no account and no server. Encryption uses AES 256 GCM with PBKDF2 HMAC SHA256 at 600000 rounds for the V1 file format. A mini cloud companion is planned to launch publicly on 1 January 2027 with a free allowance of 3 projects and 100 MB per account. The cloud stores only the encrypted file, with a version guard, and the passphrase stays on the device.
+
+## Main pages
+
+- [Home](https://www.rizzbase.tech/): Overview, live playground, Doctor in the browser, and sync conflict simulator.
+- [Studio Preview](https://www.rizzbase.tech/#/studio): Sample data preview of the Studio dashboard.
+- [Docs](https://www.rizzbase.tech/#/docs/overview): Thirteen guides covering installation, Studio, CLI, SDKs, storage formats, scaling, and security limits.
+- [Pricing](https://www.rizzbase.tech/#/pricing): Local use is free and open source. No hosted plans or accounts for local use.
+- [Privacy](https://www.rizzbase.tech/privacy/): Privacy policy for Studio, the SDKs, and the website.
+
+## Project links
+
+- [GitHub](https://github.com/pazti/Rizzbase): Source code, specification, conformance suite, and benchmarks.
+- [npm package](https://www.npmjs.com/package/rizzbase): Node SDK package.
+- [Microsoft Store](https://apps.microsoft.com/detail/9NQ8QR91VZ52): Rizzbase Studio for Windows.
+- Contact: hello@rizzbase.tech
+- [GitHub company](https://github.com/Rizzbase): Rizzbase organisation on GitHub.
+- [LinkedIn](https://www.linkedin.com/company/145545719/): Rizzbase company page on LinkedIn.

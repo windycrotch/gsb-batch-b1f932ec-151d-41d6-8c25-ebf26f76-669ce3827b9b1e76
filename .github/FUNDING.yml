@@ -1,0 +1,8 @@
+# Sponsorship for Rizzbase runs through two doors: GitHub Sponsors for
+# people inside GitHub, and a Flutterwave donation page for everyone else.
+# The long tail of tracking parameters on the Flutterwave link Paul
+# received is session data from his browser, so the clean canonical
+# address is used here.
+github: pazti
+custom:
+  - "https://flutterwave.com/donate/wu9pl6ggbodw"

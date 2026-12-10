@@ -1,0 +1,63 @@
+{
+  "name": "paged-project",
+  "steps": [
+    {
+      "id": "create-source",
+      "operation": "create",
+      "args": { "name": "Paged migration source" }
+    },
+    {
+      "id": "create-lobby",
+      "operation": "lobby.create",
+      "args": { "name": "general" },
+      "capture": { "lobby": "lobby.id" }
+    },
+    {
+      "id": "create-yap",
+      "operation": "yap.create",
+      "args": {
+        "lobbyId": "${lobby}",
+        "yapId": "entry",
+        "data": { "score": 5, "active": true }
+      }
+    },
+    {
+      "id": "migrate",
+      "operation": "project.migrate",
+      "args": { "destinationPath": "$pagedProject" },
+      "expect": { "fields": { "project.name": "Paged migration source" } }
+    },
+    {
+      "id": "open-migrated",
+      "operation": "open",
+      "args": { "path": "$pagedProject" },
+      "expect": { "fields": { "project.name": "Paged migration source" } }
+    },
+    {
+      "id": "query-migrated",
+      "operation": "yap.query",
+      "args": {
+        "path": "$pagedProject",
+        "lobbyId": "${lobby}",
+        "query": {
+          "where": [{ "field": "active", "operator": "==", "value": true }],
+          "orderBy": { "field": "score", "direction": "desc" },
+          "limit": 1
+        }
+      },
+      "expect": { "fields": { "yaps.0.id": "entry", "yaps.length": 1 } }
+    },
+    {
+      "id": "create-new-paged",
+      "operation": "create.paged",
+      "args": { "path": "$createdPagedProject", "name": "New paged project" },
+      "expect": { "fields": { "project.name": "New paged project" } }
+    },
+    {
+      "id": "diagnose-paged",
+      "operation": "doctor",
+      "args": { "path": "$createdPagedProject" },
+      "expect": { "fields": { "doctor.paged": true, "doctor.formatVersion": 2 } }
+    }
+  ]
+}

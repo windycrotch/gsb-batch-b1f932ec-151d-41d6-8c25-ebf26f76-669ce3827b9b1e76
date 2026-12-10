@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#F7F3EA" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Offline | Rizzbase</title>
+    <script>
+      // Sync with the site theme before first paint. Same storage key and
+      // same default as index.html: saved light or dark wins, otherwise
+      // system follows prefers-color-scheme.
+      (function () {
+        function applyTheme() {
+          var p = "system"
+          try { p = window.localStorage.getItem("rizzbase-theme") || "system" } catch (e) {}
+          if (p !== "light" && p !== "dark") p = "system"
+          var dark = p === "dark" || (p === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches)
+          document.documentElement.setAttribute("data-theme", dark ? "dark" : "light")
+          document.documentElement.setAttribute("data-theme-pref", p)
+          document.documentElement.style.colorScheme = dark ? "dark" : "light"
+          var meta = document.querySelector('meta[name="theme-color"]')
+          if (meta) meta.setAttribute("content", dark ? "#0B0F0E" : "#F7F3EA")
+        }
+        applyTheme()
+        window.addEventListener("storage", function (e) {
+          if (e.key === "rizzbase-theme") applyTheme()
+        })
+        if (window.matchMedia) {
+          var mq = window.matchMedia("(prefers-color-scheme: dark)")
+          if (mq.addEventListener) mq.addEventListener("change", applyTheme)
+          else if (mq.addListener) mq.addListener(applyTheme)
+        }
+      })()
+    </script>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: Manrope, system-ui, sans-serif;
+        --text: #14201c;
+        --muted: #42534b;
+        --accent: #00796f;
+        --bg: radial-gradient(900px 520px at 85% -10%, rgba(255,233,190,.9), transparent 55%), radial-gradient(760px 560px at -10% 30%, rgba(127,231,210,.55), transparent 60%), linear-gradient(180deg, #fff8e8, #f7f3ea);
+        --card: rgba(255,255,255,.62);
+        --card-border: rgba(255,255,255,.95);
+        --card-shadow: 0 24px 60px rgba(17,22,19,.12);
+        --button-bg: #14201c;
+        --button-text: #ffffff;
+        --link-bg: rgba(255,255,255,.55);
+        --link-border: rgba(20,32,28,.18);
+      }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --text: #f5f0e1;
+        --muted: #c3cfc6;
+        --accent: #2fd8c4;
+        --bg: radial-gradient(900px 520px at 85% -10%, rgba(255,209,120,.13), transparent 55%), linear-gradient(180deg, #0c1410, #090d0b);
+        --card: rgba(31,41,36,.78);
+        --card-border: rgba(255,255,255,.16);
+        --card-shadow: 0 24px 60px rgba(0,0,0,.35);
+        --button-bg: #f5f0e1;
+        --button-text: #14201c;
+        --link-bg: rgba(255,255,255,.07);
+        --link-border: rgba(255,255,255,.18);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]) {
+          color-scheme: dark;
+          --text: #f5f0e1;
+          --muted: #c3cfc6;
+          --accent: #2fd8c4;
+          --bg: radial-gradient(900px 520px at 85% -10%, rgba(255,209,120,.13), transparent 55%), linear-gradient(180deg, #0c1410, #090d0b);
+          --card: rgba(31,41,36,.78);
+          --card-border: rgba(255,255,255,.16);
+          --card-shadow: 0 24px 60px rgba(0,0,0,.35);
+          --button-bg: #f5f0e1;
+          --button-text: #14201c;
+          --link-bg: rgba(255,255,255,.07);
+          --link-border: rgba(255,255,255,.18);
+        }
+      }
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; box-sizing: border-box; color: var(--text); background: var(--bg); }
+      main { width: min(560px, 100%); padding: 42px; box-sizing: border-box; border-radius: 32px; background: var(--card); border: 1px solid var(--card-border); box-shadow: var(--card-shadow); backdrop-filter: blur(20px) saturate(160%); }
+      .brand { display: flex; align-items: center; gap: 10px; font-size: 22px; font-weight: 800; }
+      .brand svg { width: 38px; height: 38px; }
+      h1 { font-family: Newsreader, Georgia, serif; font-weight: 500; font-size: clamp(40px, 8vw, 58px); line-height: 1.05; margin: 30px 0 0; }
+      h1 em { color: var(--accent); }
+      p { color: var(--muted); font-size: 16px; line-height: 1.7; font-weight: 500; }
+      .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
+      button, a { min-height: 48px; padding: 0 22px; border-radius: 999px; display: inline-flex; align-items: center; font: inherit; font-size: 15px; font-weight: 800; text-decoration: none; cursor: pointer; }
+      button { border: 1px solid transparent; background: var(--button-bg); color: var(--button-text); }
+      a { border: 1px solid var(--link-border); background: var(--link-bg); color: var(--text); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><g fill="none"><path d="M13 8.5h15l7 7V39.5H13V8.5Z" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M28 8.5v7h7" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M18.5 29.5h11" stroke="#38BFA2" stroke-width="2.4" stroke-linecap="round"/><circle cx="18.5" cy="23" r="1.8" fill="#38BFA2"/></g></svg>
+        Rizzbase
+      </div>
+      <h1>You are <em>offline.</em></h1>
+      <p>The Rizzbase site cannot reach the network right now. Your local .rizz files are unaffected. They stay on your device, under your keys.</p>
+      <p>Reconnect, then try again.</p>
+      <div class="actions">
+        <button type="button" onclick="window.location.reload()">Try again</button>
+        <a href="/">Rizzbase home</a>
+      </div>
+    </main>
+    <script>
+      window.addEventListener("online", function () { window.location.reload() })
+    </script>
+  </body>
+</html>
