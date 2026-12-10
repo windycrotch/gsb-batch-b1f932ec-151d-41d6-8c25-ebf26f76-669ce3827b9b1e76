@@ -80,6 +80,37 @@ func (c *RecordChan) PopFront() (r Record, ok bool) {
 	return r, ok
 }
 
+// PopFrontContext is like PopFront but also unblocks when ctx is canceled.
+// It allows an upstream shutdown signal (independent of the channel's own
+// context) to wake a blocked receiver so that no writer goroutine can remain
+// stuck waiting for records after the job has been canceled or terminated.
+func (c *RecordChan) PopFrontContext(ctx context.Context) (r Record, ok bool) {
+	if ctx == nil {
+		return c.PopFront()
+	}
+	select {
+	case r, ok = <-c.ch:
+		return r, ok
+	case <-c.ctx.Done():
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+// PushBackContext is like PushBack but also aborts when ctx is canceled.
+func (c *RecordChan) PushBackContext(r Record, ctx context.Context) int {
+	if ctx == nil {
+		return c.PushBack(r)
+	}
+	select {
+	case c.ch <- r:
+	case <-c.ctx.Done():
+	case <-ctx.Done():
+	}
+	return c.Buffered()
+}
+
 // PushBackAll Append multiple records obtained through the fetchRecord function to the end of the channel.
 func (c *RecordChan) PushBackAll(fetchRecord func() (Record, error)) error {
 	for {

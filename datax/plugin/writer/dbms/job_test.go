@@ -319,10 +319,22 @@ func TestJob_Prepare(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(tt.args.ctx)
+			defer cancel()
+			// Copy the timeout into a per-subtest local so the fire-and-forget
+			// goroutine does not capture the reused range-loop variable (which
+			// the race detector flags across subtest iterations).
+			timeout := tt.timeout
 			go func() {
-				if tt.timeout != 0 {
-					<-time.After(tt.timeout)
+				// Only cancel when the case explicitly configures a timeout;
+				// timeout==0 means the context must stay alive for the whole
+				// (fast) sequence. Canceling unconditionally here made the
+				// no-timeout cases timing-dependent under -race/load.
+				if timeout == 0 {
+					return
 				}
+				timer := time.NewTimer(timeout)
+				defer timer.Stop()
+				<-timer.C
 				cancel()
 			}()
 			if err := tt.j.Prepare(ctx); (err != nil) != tt.wantErr {
@@ -397,10 +409,22 @@ func TestJob_Post(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(tt.args.ctx)
+			defer cancel()
+			// Copy the timeout into a per-subtest local so the fire-and-forget
+			// goroutine does not capture the reused range-loop variable (which
+			// the race detector flags across subtest iterations).
+			timeout := tt.timeout
 			go func() {
-				if tt.timeout != 0 {
-					<-time.After(tt.timeout)
+				// Only cancel when the case explicitly configures a timeout;
+				// timeout==0 means the context must stay alive for the whole
+				// (fast) sequence. Canceling unconditionally here made the
+				// no-timeout cases timing-dependent under -race/load.
+				if timeout == 0 {
+					return
 				}
+				timer := time.NewTimer(timeout)
+				defer timer.Stop()
+				<-timer.C
 				cancel()
 			}()
 			if err := tt.j.Post(ctx); (err != nil) != tt.wantErr {

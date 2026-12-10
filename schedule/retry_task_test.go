@@ -118,6 +118,7 @@ func TestRetryTask_Do(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
+		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(tt.args.ctx)
 			defer func() {
@@ -125,9 +126,10 @@ func TestRetryTask_Do(t *testing.T) {
 					cancel()
 				}
 			}()
+			timeout := tt.args.timeout
 			go func() {
-				if tt.args.timeout != 0 {
-					<-time.After(tt.args.timeout)
+				if timeout != 0 {
+					<-time.After(timeout)
 					cancel()
 				}
 			}()

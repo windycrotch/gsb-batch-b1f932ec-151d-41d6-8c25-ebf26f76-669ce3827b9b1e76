@@ -30,24 +30,44 @@ import (
 	"go.uber.org/atomic"
 )
 
+type runnerResult struct {
+	component string
+	err       error
+}
+
 type taskExecer struct {
+	// Err is the terminal outcome of the task. It is set exactly once when the
+	// task reaches a definitive settlement (success or retry-exhausted failure)
+	// and is read by the container when building the single job result.
 	Err error
 
 	taskConf     *config.JSON // Task JSON Configuration - Configuration for a task in JSON format
 	taskID       int64        // Task ID - Unique identifier for the task
+	jobID        int64        // Job ID - Unique identifier for the job
+	taskGroupID  int64        // Task Group ID - Unique identifier for the task group
 	ctx          context.Context
-	channel      *channel.Channel // Log Channel - Channel used for logging task-related information
-	writerRunner runner.Runner    // Write Runner - Component responsible for writing operations in the task
-	readerRunner runner.Runner    // Execute Runner - Component responsible for executing the main operations of the task
-	wg           sync.WaitGroup
-	errors       chan error
-
-	destroy      sync.Once
 	key          string
+	writerRunner runner.Runner // Write Runner - Component responsible for writing operations in the task
+	readerRunner runner.Runner // Execute Runner - Component responsible for executing the main operations of the task
 	exchanger    *exchange.RecordExchanger
-	cancalMutex  sync.Mutex         // Since the cancel function can be called by multiple threads, locking is required
-	cancel       context.CancelFunc // Cancel Function - Function used to cancel the task's execution
-	attemptCount *atomic.Int32      // Execution Count - Number of times the task has been executed
+
+	chanMu  sync.RWMutex
+	channel *channel.Channel // Log Channel - Channel used for logging task-related information
+
+	attemptCount *atomic.Int32 // Execution Count - Number of attempts started for the task
+
+	// attemptMu protects attemptCancel for the currently running attempt.
+	attemptMu     sync.Mutex
+	attemptCancel context.CancelFunc
+	// runnerWG tracks the reader/writer goroutines of the current attempt so
+	// that Shutdown can wait for every writer to stop committing data.
+	runnerWG sync.WaitGroup
+
+	// outcome arbitration: a task reports exactly one terminal result.
+	settleOnce  sync.Once
+	terminalErr error
+	settled     atomic.Bool
+	interrupted atomic.Bool
 }
 
 // newTaskExecer - Creates a new task executor based on the context (ctx), task configuration (taskConf), prefix key (prefixKey),
@@ -57,8 +77,9 @@ func newTaskExecer(ctx context.Context, taskConf *config.JSON,
 	jobID, taskGroupID int64, attemptCount int) (t *taskExecer, err error) {
 	t = &taskExecer{
 		taskConf:     taskConf,
-		errors:       make(chan error, 2),
 		ctx:          ctx,
+		jobID:        jobID,
+		taskGroupID:  taskGroupID,
 		attemptCount: atomic.NewInt32(int32(attemptCount)),
 	}
 	t.channel = channel.NewChannel(ctx, taskConf)
@@ -118,80 +139,145 @@ func newTaskExecer(ctx context.Context, taskConf *config.JSON,
 	return
 }
 
-// Start - Executes the read runner and write runner in separate goroutines
-func (t *taskExecer) Start() {
-	var ctx context.Context
-	t.cancalMutex.Lock()
-	ctx, t.cancel = context.WithCancel(t.ctx)
-	t.cancalMutex.Unlock()
-
-	log.Debugf("taskExecer %v start to run writer", t.key)
-	t.wg.Add(1)
-	var writerWg sync.WaitGroup
-	writerWg.Add(1)
-	go func() {
-		defer t.wg.Done()
-		writerWg.Done()
-		if err := t.writerRunner.Run(ctx); err != nil {
-			log.Errorf("writer task(%v) fail, err: %v", t.Key(), err)
-			t.errors <- err
-		} else {
-			t.errors <- nil
-		}
-	}()
-	writerWg.Wait()
-
-	log.Debugf("taskExecer %v start to run reader", t.key)
-	var readerWg sync.WaitGroup
-	t.wg.Add(1)
-	readerWg.Add(1)
-	go func() {
-		defer t.wg.Done()
-		readerWg.Done()
-		if err := t.readerRunner.Run(ctx); err != nil {
-			log.Errorf("reader task(%v) fail, err: %v", t.Key(), err)
-			t.errors <- err
-		} else {
-			t.errors <- nil
-		}
-	}()
-	readerWg.Wait()
+// Key - A keyword or identifier used in the context of the task
+func (t *taskExecer) Key() string {
+	return t.key
 }
 
-// AttemptCount - Number of attempts made to execute the task
+// AttemptCount - Number of attempts started for the task
 func (t *taskExecer) AttemptCount() int32 {
 	return t.attemptCount.Load()
 }
 
-// Do - The execution function for the task
-func (t *taskExecer) Do() (err error) {
-	log.Debugf("taskExecer %v start to do", t.key)
-	defer func() {
-		t.attemptCount.Inc()
-		log.Debugf("taskExecer %v end to do", t.key)
-	}()
-	// Execute Read-Write Runner - Executes the runner responsible for both reading and writing operations
-	t.Start()
-	log.Debugf("taskExecer %v do wait runner stop", t.key)
-	cnt := 0
-	for {
-		select {
-		case err := <-t.errors:
-			if err != nil {
-				return err
-			}
-			cnt++
-			if cnt == 2 {
-				return nil
-			}
-		case <-t.ctx.Done():
-		}
-	}
+// Settled reports whether the task has reached its single terminal outcome.
+func (t *taskExecer) Settled() bool {
+	return t.settled.Load()
 }
 
-// Key - A keyword or identifier used in the context of the task
-func (t *taskExecer) Key() string {
-	return t.key
+// TerminalErr returns the definitive terminal error (nil for success).
+func (t *taskExecer) TerminalErr() error {
+	return t.terminalErr
+}
+
+// markInterrupted records that the current execution was stopped by external
+// cancellation before a terminal settlement was reached.
+func (t *taskExecer) markInterrupted() {
+	t.interrupted.Store(true)
+}
+
+// WasInterrupted reports whether cancellation interrupted an unfinished attempt.
+func (t *taskExecer) WasInterrupted() bool {
+	return t.interrupted.Load()
+}
+
+// settle records the unique terminal outcome of the task. The first call wins;
+// concurrent termination signals cannot produce two competing final errors.
+func (t *taskExecer) settle(err error) {
+	t.settleOnce.Do(func() {
+		t.terminalErr = err
+		t.Err = err
+		t.settled.Store(true)
+	})
+}
+
+// locatableError wraps a component error with the globally unique task key and
+// the numeric job/task-group/task coordinates so that the final message can
+// always be located to one concrete task.
+func (t *taskExecer) locatableError(component string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.Wrapf(err, "datax task[jobID=%d,taskGroupID=%d,taskID=%d,key=%s] %s failed",
+		t.JobID(), t.TaskGroupID(), t.taskID, t.key, component)
+}
+
+// JobID - Job identifier parsed from the key (set by the container via config coordinates).
+func (t *taskExecer) JobID() int64 {
+	return t.jobID
+}
+
+// TaskGroupID - Task group identifier.
+func (t *taskExecer) TaskGroupID() int64 {
+	return t.taskGroupID
+}
+
+// Do - The execution function for one attempt of the task. The container may
+// invoke Do again after a retry decision; every attempt gets a fresh channel
+// and exchanger lifecycle so partial records and shutdown flags from a failed
+// attempt cannot leak into the next one.
+func (t *taskExecer) Do() (err error) {
+	attempt := t.attemptCount.Inc()
+	log.Debugf("taskExecer %v start to do attempt %d", t.key, attempt)
+	defer log.Debugf("taskExecer %v end to do attempt %d", t.key, attempt)
+	return t.runAttempt()
+}
+
+// runAttempt starts the reader and writer runners, waits for both to finish and
+// returns the single decisive error. The writer error has priority because it
+// represents the final write/commit outcome; a clean upstream termination does
+// not mask a failed write.
+func (t *taskExecer) runAttempt() error {
+	// A fresh transport path per attempt keeps channel counters and buffered
+	// records consistent with the records actually processed by this attempt.
+	ch := channel.NewChannel(t.ctx, t.taskConf)
+	t.setChannel(ch)
+	t.exchanger.Reset(ch)
+
+	attemptCtx, cancel := context.WithCancel(t.ctx)
+	t.attemptMu.Lock()
+	t.attemptCancel = cancel
+	t.attemptMu.Unlock()
+	defer func() {
+		t.attemptMu.Lock()
+		t.attemptCancel = nil
+		t.attemptMu.Unlock()
+		cancel()
+	}()
+
+	results := make(chan runnerResult, 2)
+	t.runnerWG.Add(2)
+	go func() {
+		defer t.runnerWG.Done()
+		results <- runnerResult{component: "writer", err: t.writerRunner.Run(attemptCtx)}
+	}()
+	go func() {
+		defer t.runnerWG.Done()
+		results <- runnerResult{component: "reader", err: t.readerRunner.Run(attemptCtx)}
+	}()
+
+	var writerErr, readerErr error
+	for i := 0; i < 2; i++ {
+		r := <-results
+		if r.err != nil {
+			// Stop the other side as soon as one side fails; its context and
+			// the exchanger shutdown signal make it exit without committing
+			// further data.
+			cancel()
+		}
+		switch r.component {
+		case "writer":
+			writerErr = r.err
+		case "reader":
+			readerErr = r.err
+		}
+	}
+	// Reap the runner goroutines before returning so that Do never leaves a
+	// writer goroutine behind after the scheduler considers the attempt done.
+	t.runnerWG.Wait()
+
+	if writerErr != nil {
+		return t.locatableError("writer", writerErr)
+	}
+	if readerErr != nil {
+		return t.locatableError("reader", readerErr)
+	}
+	return nil
+}
+
+func (t *taskExecer) setChannel(ch *channel.Channel) {
+	t.chanMu.Lock()
+	t.channel = ch
+	t.chanMu.Unlock()
 }
 
 // WriterSupportsFailover - Indicates whether the writer supports failover or error retry mechanisms
@@ -203,46 +289,37 @@ func (t *taskExecer) WriterSuportFailOverport() bool {
 	return task.SupportFailOver()
 }
 
-// Shutdown - Stops the writer through cancellation and closes both the reader and writer
+// Shutdown - Stops the current attempt and closes the reader/writer exchange.
+// It is idempotent and safe to call from the retry path and the cancellation
+// path concurrently. It returns only after every reader/writer runner
+// goroutine of the current attempt has exited.
 func (t *taskExecer) Shutdown() {
 	log.Debugf("taskExecer %v starts to shutdown", t.key)
 	defer log.Debugf("taskExecer %v ends to shutdown", t.key)
-	t.wg.Add(1)
-	go func() {
-		t.wg.Done()
-		for {
-			var rerr error
-			_, rerr = t.exchanger.GetFromReader()
-			if rerr != nil && rerr != exchange.ErrEmpty {
-				return
-			}
-		}
-	}()
 
-	t.cancalMutex.Lock()
-	if t.cancel != nil {
-		t.cancel()
-	}
-	t.cancalMutex.Unlock()
-
-	log.Debugf("taskExecer %v shutdown wait runner stop", t.key)
-	t.wg.Wait()
-
-	log.Debugf("taskExecer %v shutdown reader", t.key)
-
-Loop:
-	for {
-		select {
-		case <-t.errors:
-		default:
-			break Loop
-		}
+	// 1. Cancel the attempt context. The parent container context cancellation
+	// already propagates, but the retry path cancels the attempt explicitly.
+	t.attemptMu.Lock()
+	cancel := t.attemptCancel
+	t.attemptMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 
-	t.readerRunner.Shutdown()
+	// 2. Unblock any receiver/sender parked on the exchange channel. This is
+	// the coordinated channel drain/stop signal: blocked GetFromReader calls
+	// return ErrShutdown instead of spinning or waiting forever.
+	_ = t.exchanger.Shutdown()
 
-	log.Debugf("taskExecer %v shutdown writer", t.key)
-	t.writerRunner.Shutdown()
+	// 3. Give the runner plugins their own shutdown hooks (for custom
+	// receivers/writers that hold external resources). These are idempotent.
+	_ = t.readerRunner.Shutdown()
+	_ = t.writerRunner.Shutdown()
+
+	// 4. Wait for all runner goroutines to leave. With context cancellation
+	// and the exchange stop above this is bounded by the runners' own
+	// ctx-aware loops; no fixed long sleep is involved.
+	t.runnerWG.Wait()
 }
 
 // Stats - Information or metrics related to the task's execution
@@ -253,8 +330,14 @@ type Stats struct {
 
 // Get Stats - Retrieves the statistical information related to the task's execution
 func (t *taskExecer) Stats() Stats {
+	t.chanMu.RLock()
+	ch := t.channel
+	t.chanMu.RUnlock()
+	if ch == nil {
+		return Stats{TaskID: t.taskID}
+	}
 	return Stats{
 		TaskID:  t.taskID,
-		Channel: t.channel.StatsJSON(),
+		Channel: ch.StatsJSON(),
 	}
 }

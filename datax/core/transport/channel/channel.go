@@ -59,7 +59,13 @@ func (s *Stats) reduce(b int64) {
 	s.Lock()
 	defer s.Unlock()
 	s.Byte -= b
-	s.Record--
+	// The current backlog gauge must never go negative: every counted push is
+	// paired with exactly one pop, but termination records, size changes and
+	// concurrent shutdown paths can otherwise make the gauge transiently
+	// inconsistent. Clamp at zero so observable remaining counts stay valid.
+	if s.Record > 0 {
+		s.Record--
+	}
 }
 
 // statsJSON is a struct that returns statistical data in JSON format.
@@ -103,20 +109,40 @@ func (c *Channel) IsEmpty() bool {
 
 // Push adds a record, r, to the Channel.
 func (c *Channel) Push(r element.Record) (n int, err error) {
+	return c.PushContext(c.ctx, r)
+}
+
+// PushContext adds a record, r, to the Channel. The wait on the rate limiter
+// and the enqueue operation are interrupted when ctx is canceled, allowing
+// shutdown to unblock a producer that would otherwise block on a full channel.
+func (c *Channel) PushContext(ctx context.Context, r element.Record) (n int, err error) {
+	if ctx == nil {
+		ctx = c.ctx
+	}
 	if c.limiter != nil {
-		if err = c.limiter.WaitN(c.ctx, int(r.ByteSize())); err != nil {
+		if err = c.limiter.WaitN(ctx, int(r.ByteSize())); err != nil {
 			return 0, err
 		}
 	}
 	if r.ByteSize() > 0 {
 		c.stats.increase(r.ByteSize())
 	}
-	return c.records.PushBack(r), nil
+	return c.records.PushBackContext(r, ctx), nil
 }
 
 // Pop removes and returns a record from the Channel. If no records are present, it returns false.
 func (c *Channel) Pop() (r element.Record, ok bool) {
-	r, ok = c.records.PopFront()
+	return c.PopContext(c.ctx)
+}
+
+// PopContext removes and returns a record from the Channel. It unblocks with
+// ok=false when ctx is canceled so that consumers can participate in a
+// coordinated shutdown instead of spinning or blocking forever.
+func (c *Channel) PopContext(ctx context.Context) (r element.Record, ok bool) {
+	if ctx == nil {
+		ctx = c.ctx
+	}
+	r, ok = c.records.PopFrontContext(ctx)
 	if r != nil && r.ByteSize() > 0 {
 		c.stats.reduce(r.ByteSize())
 	}

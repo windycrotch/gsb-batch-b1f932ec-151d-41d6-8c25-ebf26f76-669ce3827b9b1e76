@@ -130,10 +130,14 @@ func (c *Container) Start() (err error) {
 		}
 	}
 	log.Infof("datax job(%v) taskgruop(%v) manage tasks", c.jobID, c.taskGroupID)
+	// The pending-queue dispatch is paced by the configurable sleepInterval
+	// ticker (the same cadence as the original scheduler loop). Cancellation
+	// is always selected immediately, so shutdown never waits for a tick; the
+	// retry backoff itself uses the cancellable retryInterval timer below.
 	ticker := time.NewTicker(c.sleepInterval)
 	defer ticker.Stop()
 QueueLoop:
-	// The task queue is not empty.
+	// The task queue is not empty while running/pending tasks remain.
 	for !c.tasks.isRunsEmpty() {
 		for !c.tasks.isEmpty() {
 			select {
@@ -162,25 +166,66 @@ QueueLoop:
 		}
 	}
 	log.Infof("datax job(%v) taskgruop(%v) wait tasks end", c.jobID, c.taskGroupID)
-	// Wait for all tasks to complete.
+	// Wait for all per-task watcher goroutines to settle.
 	c.wg.Wait()
+	// Stop the scheduler workers as a backstop: each worker is blocked inside
+	// te.Do, which now waits for both reader/writer goroutines and returns
+	// promptly after cancellation. Stop is idempotent (also deferred below).
+	c.scheduler.Stop()
+
+	// External cancellation is a definite ending reason. Every active watcher
+	// has invoked te.Shutdown and the scheduler has reaped all Do calls, so no
+	// writer goroutine remains committed to the target store. Report the
+	// single canonical cancellation error.
 	if c.ctx.Err() != nil {
 		return c.ctx.Err()
 	}
 
-	b := &strings.Builder{}
-	for _, t := range tasks {
-		if t.Err != nil {
-			b.WriteString(t.Err.Error())
-			b.WriteByte(' ')
-		}
-	}
+	return c.aggregateTaskErrors(tasks)
+}
 
+// aggregateTaskErrors builds the single deterministic job error from the
+// tasks' terminal outcomes. Messages are de-duplicated and ordered by task
+// identity so that concurrent termination/retry signals never produce two
+// competing or ambiguous final errors.
+func (c *Container) aggregateTaskErrors(tasks []*taskExecer) error {
+	b := &strings.Builder{}
+	seen := make(map[string]struct{})
+	for _, t := range tasks {
+		if t.Err == nil {
+			continue
+		}
+		msg := t.Err.Error()
+		if _, ok := seen[msg]; ok {
+			continue
+		}
+		seen[msg] = struct{}{}
+		if b.Len() != 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(msg)
+	}
 	if b.Len() != 0 {
 		return errors.NewNoStackError(b.String())
 	}
-
 	return nil
+}
+
+// waitRetryBackoff waits for the configured retry interval or until ctx is
+// canceled. It uses a timer rather than a fixed sleep so cancellation is
+// honored immediately and no long sleep can delay shutdown.
+func waitRetryBackoff(ctx context.Context, interval time.Duration) bool {
+	if interval <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // startTaskExecer initiates a task.
@@ -204,38 +249,70 @@ func (c *Container) startTaskExecer(te *taskExecer) (err error) {
 		}()
 		statsTimer := time.NewTicker(c.reportInterval)
 		defer statsTimer.Stop()
-		for {
-			select {
-			case te.Err = <-errChan:
-				// If a task fails and the number of retries does not exceed the maximum retry limit, and the task supports failure retries, then decide whether to retry the task.
-				if te.Err != nil && te.WriterSuportFailOverport() && te.AttemptCount() <= c.retryMaxCount {
-					log.Debugf("datax job(%v) taskgruop(%v) task(%v) shutdown and retry. attemptCount: %v err: %v",
-						c.jobID, c.taskGroupID, te.Key(), te.AttemptCount(), te.Err)
-					// Close a task.
-					te.Shutdown()
-					timer := time.NewTimer(c.retryInterval)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-					case <-c.ctx.Done():
-						return
-					}
-					// Move a task from the running queue back to the pending execution queue.
-					c.tasks.removeRunAndPushRemain(te)
-				} else {
-					// Remove a task from the task scheduler.
+
+		// handleResult applies the single retry/settlement decision for one
+		// attempt result.
+		handleResult := func(result error) {
+			// Retry only when the attempt failed, the writer supports
+			// failover, the retry budget remains and the container was not
+			// canceled while the attempt was running.
+			if result != nil && c.ctx.Err() == nil &&
+				te.WriterSuportFailOverport() && te.AttemptCount() <= c.retryMaxCount {
+				log.Debugf("datax job(%v) taskgruop(%v) task(%v) shutdown and retry. attemptCount: %v err: %v",
+					c.jobID, c.taskGroupID, te.Key(), te.AttemptCount(), result)
+				// Stop the failed attempt's runners and release its channel.
+				te.Shutdown()
+				// Cancellable backoff: a cancellation arriving during the wait
+				// aborts the retry instead of discarding the outcome silently.
+				if !waitRetryBackoff(c.ctx, c.retryInterval) {
+					te.markInterrupted()
 					c.tasks.removeRun(te)
 					c.setStats(te)
+					return
 				}
+				// Move a task from the running queue back to the pending queue.
+				c.tasks.removeRunAndPushRemain(te)
+				return
+			}
+
+			// Definitive settlement: retry budget exhausted, the writer does
+			// not support failover, the result is clean, or cancellation raced
+			// with the result. Record exactly one terminal, locatable outcome.
+			c.tasks.removeRun(te)
+			te.settle(result)
+			c.setStats(te)
+		}
+
+		for {
+			select {
+			case result := <-errChan:
+				handleResult(result)
 				return
 			case <-c.ctx.Done():
+				// External cancellation or upstream shutdown propagated to the
+				// container context: actively stop the task instead of leaving
+				// its writer goroutines to commit data.
+				//
+				// If the attempt result is already buffered, settle it once so
+				// a retry-exhausted failure concurrent with cancellation keeps
+				// its unique locatable error instead of being dropped.
+				select {
+				case result := <-errChan:
+					handleResult(result)
+					return
+				default:
+				}
+				te.Shutdown()
+				te.markInterrupted()
+				c.tasks.removeRun(te)
+				c.setStats(te)
 				return
 			case <-statsTimer.C:
 				c.setStats(te)
 			}
 		}
 	}(te)
-	return
+	return nil
 }
 
 func (c *Container) setStats(te *taskExecer) {
