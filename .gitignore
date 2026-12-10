@@ -1,0 +1,12 @@
+# Intellij
+.idea
+
+# Binary built with `make build`
+/conduit-connector-s3
+
+# GoReleaser output
+dist/
+
+# SDK acceptance suite v2 report (make test-acceptance)
+/acceptance-report.json
+
