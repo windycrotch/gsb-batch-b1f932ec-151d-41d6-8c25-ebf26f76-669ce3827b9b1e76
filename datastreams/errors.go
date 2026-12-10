@@ -85,6 +85,14 @@ func newWindowError(segment string, err error) error {
 	return newError(WINDOW, segment, err.Error())
 }
 
+// NewWindowError creates a WINDOW error for the given segment. It is exported
+// so that Partitioner implementations (e.g. in the windower package) can
+// report elements that could not be emitted to the pipeline's error stream,
+// leaving a locatable record instead of silently dropping data.
+func NewWindowError(segment string, err error) error {
+	return newWindowError(segment, err)
+}
+
 func isError(err error, code ErrorCode) bool {
 	return strings.Contains(
 		err.Error(),

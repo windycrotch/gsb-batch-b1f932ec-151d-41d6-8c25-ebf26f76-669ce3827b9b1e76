@@ -69,6 +69,15 @@ type Closeable interface {
 	Close()
 }
 
+// ErrStreamAware may be implemented by a Partitioner to receive the pipeline's
+// error stream. Window injects the stream before any Partition is created,
+// allowing the Partitioner to leave a locatable error record for elements
+// that could not be emitted (e.g. dropped during shutdown) instead of
+// silently losing them.
+type ErrStreamAware interface {
+	SetErrStream(errStream chan<- error)
+}
+
 // Partition represents a single, active partition for a specific key.
 // It is an active component responsible for its own logic.
 type Partition[T any, K comparable] interface {

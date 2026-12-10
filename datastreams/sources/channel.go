@@ -33,8 +33,7 @@ func (p *channelSource[T]) Source(ctx context.Context, errSender chan<- error) d
 			select {
 			case <-ctx.Done():
 				return
-			default:
-				outSender <- in
+			case outSender <- in:
 			}
 
 		}

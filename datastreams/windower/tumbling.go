@@ -2,8 +2,8 @@ package windower
 
 import (
 	"context"
+	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/elastiflow/pipelines/datastreams"
@@ -20,6 +20,12 @@ import (
 //  4. When the ticker fires, the entire batch of collected elements is emitted (flushed).
 //  5. The window returns to an idle state, waiting for the Next element to begin the cycle again.
 //
+// Correctness guarantees:
+//   - Every Pushed element is emitted in exactly one batch (no duplicates, no
+//     phantom elements), including the final batch flushed by Close.
+//   - If a batch cannot be emitted because the pipeline context is canceled,
+//     the affected elements are reported on the partitioner's error stream
+//     (see SetErrStream) instead of being silently dropped.
 //
 // Visualization
 //
@@ -32,6 +38,11 @@ type Tumbling[T any, K comparable] struct {
 	wg             *sync.WaitGroup // WaitGroup to manage goroutines
 	done           chan struct{}   // Channel to signal shutdown
 	closeDone      *sync.Once      // Ensures we only close done once
+	errs           *errReporter    // Optional error stream for dropped elements
+
+	mu         sync.Mutex                 // Guards partitions and closed
+	partitions []*tumblingPartition[T, K] // Partitions created so far
+	closed     bool                       // Set once Close has been called
 }
 
 // NewTumbling constructs a Tumbling window partitioner.
@@ -46,31 +57,57 @@ func NewTumbling[T any, K comparable](
 		wg:             &sync.WaitGroup{},
 		done:           make(chan struct{}),
 		closeDone:      &sync.Once{},
+		errs:           &errReporter{},
 	}
+}
+
+// SetErrStream implements datastreams.ErrStreamAware. The Window operator
+// installs the pipeline's error stream automatically; direct users may call
+// it to receive a locatable record for any elements that cannot be emitted.
+func (t *Tumbling[T, K]) SetErrStream(errStream chan<- error) {
+	t.errs.set(errStream)
 }
 
 // Create initializes a new partition that will collect items until the
 // WindowDuration has elapsed. It returns a new partition that can be used to
 // Push items into the buffer.
 func (t *Tumbling[T, K]) Create(ctx context.Context, out chan<- []T) datastreams.Partition[T, K] {
-	// Create the instance that will manage the state for one key.
 	p := &tumblingPartition[T, K]{
 		ctx:            ctx,
 		out:            out,
 		windowDuration: t.WindowDuration,
-		batch:          NewBatch[T](),
-		windowSwitch:   newStatus(),
-		timer:          time.NewTimer(t.WindowDuration),
 		done:           t.done,
 		wg:             t.wg,
+		errs:           t.errs,
 	}
+	t.mu.Lock()
+	if t.closed {
+		// The partitioner is already closed: return an inert partition whose
+		// Pushes are reported instead of starting goroutines that would race
+		// with the completed WaitGroup.
+		p.closed = true
+	} else {
+		t.partitions = append(t.partitions, p)
+	}
+	t.mu.Unlock()
 	return p
 }
 
 // Close signals the Tumbling partitioner to stop accepting new items and flush any remaining data.
 // It waits for all active partitions to finish processing before returning.
+// Close is idempotent: calling it more than once is safe and has no additional effect.
 func (t *Tumbling[T, K]) Close() {
 	t.closeDone.Do(func() {
+		t.mu.Lock()
+		t.closed = true
+		partitions := t.partitions
+		t.mu.Unlock()
+		// Seal every partition before signaling shutdown. A Push that
+		// completes before its partition is sealed has already registered
+		// its flusher with the WaitGroup, so wg.Wait below cannot miss it.
+		for _, p := range partitions {
+			p.seal()
+		}
 		close(t.done)
 	})
 	t.wg.Wait()
@@ -80,71 +117,83 @@ type tumblingPartition[T any, K comparable] struct {
 	ctx            context.Context
 	out            chan<- []T
 	windowDuration time.Duration
-	batch          *Batch[T]
-	windowSwitch   *status // Atomically tracks if a window is active
 	done           chan struct{}
 	wg             *sync.WaitGroup
-	timer          *time.Timer
+	errs           *errReporter
+
+	mu         sync.Mutex
+	batch      []T  // Elements of the currently open window
+	windowOpen bool // Whether a flusher goroutine owns the current batch
+	closed     bool // Sealed by Close: no new windows may start
 }
 
 // Push adds an item to the batch. If no window is active, it starts one.
 func (p *tumblingPartition[T, K]) Push(item datastreams.TimedKeyableElement[T, K]) {
-	p.batch.Push(item.Value())
-	if p.windowSwitch.tryStart() {
-		// Starting a new window - reset the timer to fire after windowDuration
-		p.timer.Reset(p.windowDuration)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		p.errs.reportDropped("tumbling", 1, errors.New("push after partitioner close"))
+		return
+	}
+	p.batch = append(p.batch, item.Value())
+	if !p.windowOpen {
+		p.windowOpen = true
 		p.wg.Add(1)
 		go p.waitAndFlush()
 	}
+	p.mu.Unlock()
 }
 
+// seal marks the partition closed so no new window (and no new goroutine or
+// WaitGroup increment) can be started after the partitioner begins shutdown.
+func (p *tumblingPartition[T, K]) seal() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+}
+
+// waitAndFlush owns the current window: it waits for the window to expire or
+// for shutdown, then flushes the batch under the partition lock. Because the
+// batch swap and the windowOpen reset happen atomically under p.mu, an
+// element can never be stranded in a batch that no flusher owns.
 func (p *tumblingPartition[T, K]) waitAndFlush() {
 	defer p.wg.Done()
-	defer p.windowSwitch.tryStop()
+	timer := time.NewTimer(p.windowDuration)
+	defer timer.Stop()
 
 	select {
 	case <-p.done:
-		p.timer.Stop()
-		p.flush()
-		return
-	case <-p.timer.C:
-		if !p.windowSwitch.started.Load() {
-			return // No active window, nothing to flush
-		}
-		p.flush()
-		// Don't reset timer here - this goroutine exits after flushing.
-		// A new window (and new waitAndFlush goroutine) will start on the next Push.
+		// Shutdown: flush whatever has been collected so the final batch
+		// covers every element received before Close.
+	case <-timer.C:
+		// Window expired.
 	}
 
-}
+	p.mu.Lock()
+	batch := p.batch
+	p.batch = nil
+	p.windowOpen = false
+	p.mu.Unlock()
 
-func (p *tumblingPartition[T, K]) flush() {
-	if batch := p.batch.Next(); len(batch) > 0 {
-		select {
-		case p.out <- batch:
-		case <-p.ctx.Done():
-			// Context canceled - stop trying to send
-			return
-		}
+	if len(batch) > 0 {
+		p.emit(batch)
 	}
 }
 
-// status is a helper for atomic boolean state.
-type status struct {
-	started atomic.Bool
-}
-
-func newStatus() *status         { return &status{} }
-func (s *status) tryStart() bool { return s.started.CompareAndSwap(false, true) }
-func (s *status) tryStop() bool  { return s.started.CompareAndSwap(true, false) }
-func (s *status) Stop() bool {
-	if !s.started.Load() {
-		return false // Already stopped
+// emit delivers a batch downstream. If the pipeline context is canceled
+// before the batch can be sent, the elements are reported on the error
+// stream so they remain locatable instead of silently disappearing.
+func (p *tumblingPartition[T, K]) emit(batch []T) {
+	select {
+	case p.out <- batch:
+	case <-p.ctx.Done():
+		p.errs.reportDropped("tumbling", len(batch), p.ctx.Err())
 	}
-	s.started.Store(false)
-	return true
 }
 
+// Batch is a simple mutex-protected accumulator retained for API
+// compatibility. The tumbling partition itself uses inline state guarded by
+// its own mutex.
 type Batch[T any] struct {
 	items []T
 	mu    sync.RWMutex

@@ -235,6 +235,40 @@ func main() {
 }
 ```
 
+## Windowing Correctness & Shutdown Guarantees
+
+Keyed window aggregation (`KeyBy` + `Window` with `windower.Tumbling` /
+`windower.Sliding`) provides the following guarantees:
+
+- **Key affinity**: elements with the same key always land in the same
+  partition, even when multiple input streams race to create it
+  (`ShardedStore.GetOrCreate` is atomic per key).
+- **Exactly-once batch coverage**: within tumbling (and non-overlapping
+  interval) windows, every received element appears in exactly one emitted
+  batch — no duplicates, no phantom elements. Emission coverage is tracked by
+  position, so timer drift and coarse wall-clock granularity cannot open gaps
+  that silently drop elements.
+- **Backpressure, not loss**: slow downstream consumers block the pipeline
+  (channels are unbuffered unless `Params.BufferSize` is set); elements are
+  never silently dropped under load.
+- **Accountable shutdown**: on cancellation the pipeline stops accepting new
+  elements and finishes promptly. Elements already inside a window are either
+  emitted in a final batch or reported as a `WINDOW` error record on the
+  pipeline's error channel — never both, never neither. `Close` is idempotent
+  and `Pipeline.Wait()` returns only after the window partitioner has fully
+  drained.
+
+### Verifying locally
+
+```bash
+# Fast correctness & shutdown suite (exactly-once, cancel, idempotency, races)
+go test -race ./datastreams/... 
+
+# Full 30s load test (5000 elem/s, single key) + cancel-under-load check:
+# asserts P95 <= 200ms, P99 <= 500ms, peak heap <= 256MB, goroutine settle
+WINDOW_LOADTEST=1 go test ./bench -run 'TestWindowLoad|TestWindowCancelUnderLoad' -v -timeout 10m
+```
+
 ## Contributing
 We welcome your contributions! Please see our [Contributing Guide](CONTRIBUTING.md) for details on how to open issues, submit pull requests, and propose new features.
 

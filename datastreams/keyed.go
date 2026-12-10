@@ -1,6 +1,7 @@
 package datastreams
 
 import (
+	"fmt"
 	"sync"
 	"time"
 )
@@ -70,6 +71,11 @@ func Window[T any, K comparable, R any](
 	param ...Params,
 ) DataStream[R] {
 	params := applyParams(param...)
+	// If the partitioner can report errors, hand it the pipeline's error
+	// stream so dropped elements leave a locatable record.
+	if esa, ok := partitioner.(ErrStreamAware); ok {
+		esa.SetErrStream(keyedDs.errStream)
+	}
 	shardedStore := NewShardedPartitionStore[T, K](&ShardedStoreOpts[K]{
 		ShardKeyFunc: ModulusHash[K],
 		ShardCount:   params.ShardCount,
@@ -93,11 +99,12 @@ func Window[T any, K comparable, R any](
 					if !ok {
 						return
 					}
-					p, exists := shardedStore.Get(item.Key())
-					if !exists {
-						p = partitioner.Create(keyedDs.ctx, windowsChan)
-						shardedStore.Set(item.Key(), p)
-					}
+					// GetOrCreate is atomic per key: the same key is always
+					// routed to the same partition, even when multiple input
+					// streams race to create it.
+					p := shardedStore.GetOrCreate(item.Key(), func() Partition[T, K] {
+						return partitioner.Create(keyedDs.ctx, windowsChan)
+					})
 
 					p.Push(NewTimedKeyedElement(item, time.Now()))
 				case <-keyedDs.ctx.Done():
@@ -107,7 +114,12 @@ func Window[T any, K comparable, R any](
 		}(inStream, windowOutChans[i])
 	}
 
+	// The closer is tracked by the pipeline WaitGroup so that Wait() only
+	// returns after the partitioner has flushed every window and all error
+	// records have been handed to the error stream.
+	keyedDs.incrementWaitGroup(1)
 	go func() {
+		defer keyedDs.decrementWaitGroup()
 		dispatchWg.Wait()
 		partitioner.Close()
 		shardedStore.Close()
@@ -123,15 +135,30 @@ func Window[T any, K comparable, R any](
 			for window := range in {
 				result, err := wf(window)
 				if err != nil {
-					keyedDs.errStream <- err
+					keyedDs.errStream <- newWindowError(params.SegmentName, err)
 					continue
 				}
-				out <- result
+				select {
+				case out <- result:
+				case <-keyedDs.ctx.Done():
+					// The result could not be delivered because the pipeline
+					// is shutting down. Leave a locatable record instead of
+					// blocking forever or dropping it silently.
+					keyedDs.errStream <- newWindowError(
+						params.SegmentName,
+						errWindowResultDropped(len(window)),
+					)
+					return
+				}
 			}
 		}(windowIn, outChans[i])
 	}
 
 	return nextPipe
+}
+
+func errWindowResultDropped(windowLen int) error {
+	return fmt.Errorf("window result dropped on shutdown: %d elements in window", windowLen)
 }
 
 type keyedElement[T any, K comparable] struct {

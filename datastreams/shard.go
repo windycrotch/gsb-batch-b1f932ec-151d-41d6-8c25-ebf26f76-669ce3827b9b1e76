@@ -12,6 +12,9 @@ import (
 // The sharding strategy is determined by the provided ShardKeyFunc.
 type ShardedStore[T any, K comparable] struct {
 	store store[K] // The unexported slice of actual shard stores.
+	// locks serializes GetOrCreate per shard so that concurrent creators of
+	// the same key cannot produce duplicate partitions.
+	locks []sync.Mutex
 	*ShardedStoreOpts[K]
 }
 
@@ -34,8 +37,35 @@ func NewShardedPartitionStore[T any, K comparable](
 	}
 	return &ShardedStore[T, K]{
 		store:            make(store[K], opts.ShardCount),
+		locks:            make([]sync.Mutex, opts.ShardCount),
 		ShardedStoreOpts: opts,
 	}
+}
+
+// shardIndex resolves the shard index for a key, clamping out-of-range
+// results from the ShardKeyFunc to a valid shard.
+func (s *ShardedStore[T, K]) shardIndex(k K) int {
+	index := int(s.ShardKeyFunc(k, len(s.locks)))
+	if index < 0 || index >= len(s.locks) {
+		index = 0
+	}
+	return index
+}
+
+// GetOrCreate atomically retrieves the Partition stored under key k, creating
+// and storing exactly one Partition via create if none exists yet. Concurrent
+// callers with the same key are serialized per shard, so a key is always
+// bound to a single Partition no matter how many goroutines race to create it.
+func (s *ShardedStore[T, K]) GetOrCreate(k K, create func() Partition[T, K]) Partition[T, K] {
+	index := s.shardIndex(k)
+	s.locks[index].Lock()
+	defer s.locks[index].Unlock()
+	if p, ok := s.Get(k); ok {
+		return p
+	}
+	p := create()
+	s.Set(k, p)
+	return p
 }
 
 // Get retrieves a Partition[T] by its key K from the store.

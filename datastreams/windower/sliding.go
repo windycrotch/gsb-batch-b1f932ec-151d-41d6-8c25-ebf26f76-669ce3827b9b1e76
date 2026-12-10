@@ -2,6 +2,7 @@ package windower
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -25,7 +26,13 @@ type record[T any] struct {
 
 type SlidingBatch[T any] struct {
 	items []record[T]
-	mu    sync.RWMutex
+	// covered is the number of leading items that have been emitted at least
+	// once. Items at indexes >= covered have been Pushed since the last
+	// emission and must be included in the next emitted window no matter
+	// what their timestamps say — wall-clock granularity and timer lateness
+	// must never silently drop them.
+	covered int
+	mu      sync.RWMutex
 }
 
 // NewSlidingBatch constructs a new Sliding batch.
@@ -42,44 +49,75 @@ func (s *SlidingBatch[T]) Push(item T, now time.Time) {
 	s.items = append(s.items, record[T]{val: item, ts: now})
 }
 
-// Next evicts old records and return the current window.
+// Next returns the current window and evicts expired records.
+//
+// The window contains every record with a timestamp in the half-open
+// interval (now-windowDuration, now], plus any record that has never been
+// emitted (see covered). Records at or before now-windowDuration can no
+// longer appear in a future window and are evicted — but only after any
+// not-yet-emitted records among them have been included in this window.
+//
+// Because emission coverage is tracked by position rather than inferred
+// from timestamps, adjacent non-overlapping windows (SlideInterval ==
+// WindowDuration) emit every record exactly once, and timer drift cannot
+// open a gap that silently drops records.
 func (s *SlidingBatch[T]) Next(
 	windowDuration time.Duration,
 	now time.Time,
-	final bool,
 ) []T {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if final {
-		w := make([]T, len(s.items))
-		for i, rec := range s.items {
-			w[i] = rec.val
-		}
-		return w
-	}
-
 	threshold := now.Add(-windowDuration)
 
-	cut := sort.Search(len(s.items), func(i int) bool {
-		return !s.items[i].ts.Before(threshold)
+	tsCut := sort.Search(len(s.items), func(i int) bool {
+		return s.items[i].ts.After(threshold)
 	})
+	emitCut := tsCut
+	if s.covered < emitCut {
+		emitCut = s.covered
+	}
 
-	if cut > 0 {
-		tail := s.items[cut:]
+	var w []T
+	if emitCut < len(s.items) {
+		w = make([]T, len(s.items)-emitCut)
+		for i, rec := range s.items[emitCut:] {
+			w[i] = rec.val
+		}
+	}
+
+	if tsCut > 0 {
+		tail := s.items[tsCut:]
 		newBuf := make([]record[T], len(tail))
 		copy(newBuf, tail)
 		s.items = newBuf
 	}
+	// Every record still held has been emitted by this window.
+	s.covered = len(s.items)
 
-	if len(s.items) == 0 {
+	return w
+}
+
+// DrainUncovered removes and returns every record that has not been emitted
+// by any previous window, leaving the batch empty. It is used for the final
+// flush on shutdown: already-emitted records are discarded instead of being
+// delivered twice, and not-yet-emitted records are covered exactly once.
+func (s *SlidingBatch[T]) DrainUncovered() []T {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.covered >= len(s.items) {
+		s.items = nil
+		s.covered = 0
 		return nil
 	}
-
-	w := make([]T, len(s.items))
-	for i, rec := range s.items {
+	tail := s.items[s.covered:]
+	w := make([]T, len(tail))
+	for i, rec := range tail {
 		w[i] = rec.val
 	}
+	s.items = nil
+	s.covered = 0
 	return w
 }
 
@@ -94,6 +132,7 @@ func (s *SlidingBatch[T]) Len() int {
 
 func (s *SlidingBatch[T]) release() {
 	s.items = s.items[:0]
+	s.covered = 0
 	slidingBatchPool.Put(s)
 }
 
@@ -129,6 +168,10 @@ type Sliding[T any, K comparable] struct {
 	wg             *sync.WaitGroup
 	done           chan struct{} // Used to signal shutdown
 	closeDone      *sync.Once    // Ensures we only close done once
+	errs           *errReporter  // Optional error stream for dropped elements
+
+	mu     sync.Mutex // Guards closed
+	closed bool       // Set once Close has been called
 }
 
 // NewSliding constructs a Sliding partitioner.
@@ -153,7 +196,15 @@ func NewSliding[T any, K comparable](
 		wg:             &sync.WaitGroup{},
 		done:           make(chan struct{}),
 		closeDone:      &sync.Once{},
+		errs:           &errReporter{},
 	}
+}
+
+// SetErrStream implements datastreams.ErrStreamAware. The Window operator
+// installs the pipeline's error stream automatically; direct users may call
+// it to receive a locatable record for any elements that cannot be emitted.
+func (s *Sliding[T, K]) SetErrStream(errStream chan<- error) {
+	s.errs.set(errStream)
 }
 
 // Create initializes a new partition that will publish items
@@ -170,6 +221,19 @@ func (s *Sliding[T, K]) Create(ctx context.Context, out chan<- []T) datastreams.
 		interval:       s.SlideInterval,
 		wg:             s.wg,
 		done:           s.done,
+		errs:           s.errs,
+	}
+
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		// The partitioner is already closed: stop the timer and return an
+		// inert partition instead of starting a goroutine that would race
+		// with the completed WaitGroup.
+		p.timer.Stop()
+		p.closed = true
+		return p
 	}
 
 	p.wg.Add(1)
@@ -177,8 +241,14 @@ func (s *Sliding[T, K]) Create(ctx context.Context, out chan<- []T) datastreams.
 	return p
 }
 
+// Close signals the Sliding partitioner to stop, flushing any elements that
+// have not been covered by a previously emitted window. Close is idempotent:
+// calling it more than once is safe and has no additional effect.
 func (s *Sliding[T, K]) Close() {
 	s.closeDone.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
 		close(s.done)
 	})
 	s.wg.Wait()
@@ -193,9 +263,15 @@ type slidingPartition[T any, K comparable] struct {
 	interval       time.Duration // SlideInterval defines the cadence at which the window is slid forward
 	wg             *sync.WaitGroup
 	done           chan struct{} // Used to signal shutdown
+	errs           *errReporter
+	closed         bool // Partitioner was already closed at Create time
 }
 
 func (p *slidingPartition[T, K]) Push(item datastreams.TimedKeyableElement[T, K]) {
+	if p.closed {
+		p.errs.reportDropped("sliding", 1, errors.New("push after partitioner close"))
+		return
+	}
 	p.batch.Push(item.Value(), item.Time())
 }
 
@@ -203,28 +279,32 @@ func (p *slidingPartition[T, K]) Close() {
 	p.batch.release()
 }
 
+// emit delivers a window downstream. If the pipeline context is canceled
+// before the window can be sent, the elements are reported on the error
+// stream so they remain locatable instead of silently disappearing.
+func (p *slidingPartition[T, K]) emit(window []T) {
+	select {
+	case p.out <- window:
+	case <-p.ctx.Done():
+		p.errs.reportDropped("sliding", len(window), p.ctx.Err())
+	}
+}
+
 func (p *slidingPartition[T, K]) run() {
 	defer p.wg.Done()
 	for {
 		select {
 		case now := <-p.timer.C:
-			if window := p.batch.Next(p.WindowDuration, now, false); len(window) > 0 {
-				select {
-				case p.out <- window:
-				case <-p.ctx.Done():
-					return
-				}
+			if window := p.batch.Next(p.WindowDuration, now); len(window) > 0 {
+				p.emit(window)
 			}
 			p.timer.Reset(p.interval)
 		case <-p.done:
 			p.timer.Stop()
-			// Flush final window on shutdown
-			if window := p.batch.Next(p.WindowDuration, time.Now(), true); len(window) > 0 {
-				select {
-				case p.out <- window:
-				case <-p.ctx.Done():
-					// Context canceled, skip final flush
-				}
+			// Final flush on shutdown: emit only elements not covered by any
+			// previously emitted window, so shutdown never re-delivers data.
+			if window := p.batch.DrainUncovered(); len(window) > 0 {
+				p.emit(window)
 			}
 			return
 		}
