@@ -1,0 +1,1107 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/nczz/kiro-discord-bot/internal/discordfmt"
+	"github.com/nczz/kiro-discord-bot/internal/discordmention"
+	L "github.com/nczz/kiro-discord-bot/locale"
+)
+
+var dg *discordgo.Session
+
+const discordMessageLimit = 1900
+const discordEmbedDescriptionLimit = 3900
+
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func discordAttachmentMaxBytes() int64 {
+	mb := envInt("ATTACHMENT_MAX_MB", 25)
+	if mb <= 0 {
+		mb = 25
+	}
+	return int64(mb) * 1024 * 1024
+}
+
+func discordDownloadTimeout() time.Duration {
+	seconds := envInt("DOWNLOAD_TIMEOUT_SEC", 120)
+	if seconds <= 0 {
+		seconds = 120
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func copyDiscordAttachmentToFile(dst string, body io.Reader, contentLength, maxBytes int64) (int64, error) {
+	if maxBytes > 0 && contentLength > maxBytes {
+		return 0, fmt.Errorf("attachment exceeds max size")
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return 0, fmt.Errorf("create file: %w", err)
+	}
+	reader := body
+	if maxBytes > 0 {
+		reader = io.LimitReader(body, maxBytes+1)
+	}
+	n, copyErr := io.Copy(f, reader)
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(dst)
+		return n, fmt.Errorf("write file: %w", copyErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(dst)
+		return n, fmt.Errorf("write file: %w", closeErr)
+	}
+	if maxBytes > 0 && n > maxBytes {
+		_ = os.Remove(dst)
+		return n, fmt.Errorf("attachment exceeds max size")
+	}
+	return n, nil
+}
+
+func openDiscordUploadFile(filePath string) (*os.File, string, func(), error) {
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		return nil, "", nil, fmt.Errorf("file_path is required")
+	}
+	absPath, err := filepath.Abs(filePath)
+	if err != nil {
+		absPath = filePath
+	}
+	openPath := absPath
+	if realPath, err := filepath.EvalSymlinks(absPath); err == nil {
+		openPath = realPath
+	}
+	if discordUploadDenied(absPath) || discordUploadDenied(openPath) {
+		return nil, "", nil, errDiscordUploadDenied
+	}
+	f, err := os.Open(openPath)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("open file: %w", err)
+	}
+	cleanup := func() {
+		_ = f.Close()
+	}
+	info, err := f.Stat()
+	if err != nil {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("stat file: %w", err)
+	}
+	if info.IsDir() {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("directories cannot be sent as files")
+	}
+	if maxBytes := discordAttachmentMaxBytes(); maxBytes > 0 && info.Size() > maxBytes {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("file exceeds upload size limit (%d bytes)", maxBytes)
+	}
+	displayName := filepath.Base(filePath)
+	if displayName == "" || displayName == "." || displayName == string(filepath.Separator) {
+		displayName = "attachment"
+	}
+	return f, displayName, cleanup, nil
+}
+
+func safeDiscordUploadError(err error) string {
+	if err == nil {
+		return "file is unavailable for upload"
+	}
+	msg := err.Error()
+	for _, allowed := range []string{
+		"file_path is required",
+		"directories cannot be sent as files",
+		"file exceeds upload size limit",
+		errDiscordUploadDenied.Error(),
+	} {
+		if strings.Contains(msg, allowed) {
+			return allowed
+		}
+	}
+	return "file is unavailable for upload"
+}
+
+func validateDiscordAttachmentURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid url: %w", err)
+	}
+	if u.Scheme != "https" {
+		return nil, fmt.Errorf("attachment url must use https")
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "cdn.discordapp.com", "media.discordapp.net", "attachments.discordapp.net":
+		return u, nil
+	default:
+		return nil, fmt.Errorf("attachment url host %q is not allowed", u.Hostname())
+	}
+}
+
+func discordAttachmentChannelID(u *url.URL) (string, error) {
+	if u == nil {
+		return "", fmt.Errorf("attachment url is required")
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 3 || parts[0] != "attachments" || strings.TrimSpace(parts[1]) == "" {
+		return "", fmt.Errorf("attachment url must include a Discord attachment channel path")
+	}
+	return parts[1], nil
+}
+
+func authorizeAttachmentChannel(channelID string) error {
+	if strings.TrimSpace(channelID) == "" {
+		return fmt.Errorf("attachment channel id is required")
+	}
+	return nil
+}
+
+func resolveDownloadDir(requested string) (string, error) {
+	root := strings.TrimSpace(os.Getenv("MCP_DISCORD_DOWNLOAD_DIR"))
+	if root == "" {
+		return filepath.Abs(requested)
+	}
+	if requested == "" || requested == os.TempDir() {
+		requested = root
+	}
+	absRequested, err := filepath.Abs(requested)
+	if err != nil {
+		return "", err
+	}
+	policyRoot, err := canonicalPathForPolicy(root)
+	if err != nil {
+		return "", err
+	}
+	policyRequested, err := canonicalPathForPolicy(absRequested)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(policyRoot, policyRequested)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
+		return absRequested, nil
+	}
+	return "", fmt.Errorf("save_dir must be inside MCP_DISCORD_DOWNLOAD_DIR")
+}
+
+func canonicalPathForPolicy(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	parent := abs
+	var missing []string
+	for {
+		next := filepath.Dir(parent)
+		if next == parent {
+			return "", fmt.Errorf("no existing parent for %s", abs)
+		}
+		missing = append([]string{filepath.Base(parent)}, missing...)
+		parent = next
+		resolvedParent, err := filepath.EvalSymlinks(parent)
+		if err == nil {
+			parts := append([]string{resolvedParent}, missing...)
+			return filepath.Join(parts...), nil
+		}
+	}
+}
+
+func safeAttachmentFilename(raw string) string {
+	name := filepath.Base(raw)
+	if idx := strings.Index(name, "?"); idx > 0 {
+		name = name[:idx]
+	}
+	name = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z':
+			return r
+		case r >= 'A' && r <= 'Z':
+			return r
+		case r >= '0' && r <= '9':
+			return r
+		case r == '.', r == '-', r == '_':
+			return r
+		default:
+			return '-'
+		}
+	}, name)
+	name = strings.Trim(name, ".-")
+	if name == "" {
+		return "attachment"
+	}
+	return name
+}
+
+func sendDiscordMessageParts(channelID, content string) ([]*discordgo.Message, error) {
+	rendered, mentionRefs := renderDiscordTextMentions(content)
+	parts := discordfmt.SplitPreserveMarkdown(rendered, discordMessageLimit)
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("content is empty")
+	}
+	var sent []*discordgo.Message
+	var firstErr error
+	for i, part := range parts {
+		if len(parts) > 1 {
+			part = discordfmt.WithPartPrefix(part, i, len(parts))
+		}
+		msg, err := dg.ChannelMessageSendComplex(channelID, discordTextMessage(part, mentionRefs))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		sent = append(sent, msg)
+	}
+	return sent, firstErr
+}
+
+func replyDiscordMessageParts(channelID, messageID, content string) ([]*discordgo.Message, error) {
+	rendered, mentionRefs := renderDiscordTextMentions(content)
+	parts := discordfmt.SplitPreserveMarkdown(rendered, discordMessageLimit)
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("content is empty")
+	}
+	var sent []*discordgo.Message
+	var firstErr error
+	for i, part := range parts {
+		if len(parts) > 1 {
+			part = discordfmt.WithPartPrefix(part, i, len(parts))
+		}
+		var (
+			msg *discordgo.Message
+			err error
+		)
+		if i == 0 {
+			send := discordTextMessage(part, mentionRefs)
+			send.Reference = &discordgo.MessageReference{MessageID: messageID, ChannelID: channelID}
+			msg, err = dg.ChannelMessageSendComplex(channelID, send)
+		} else {
+			msg, err = dg.ChannelMessageSendComplex(channelID, discordTextMessage(part, mentionRefs))
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		sent = append(sent, msg)
+	}
+	return sent, firstErr
+}
+
+func messageIDs(messages []*discordgo.Message) string {
+	ids := make([]string, 0, len(messages))
+	for _, msg := range messages {
+		if msg != nil && msg.ID != "" {
+			ids = append(ids, msg.ID)
+		}
+	}
+	return strings.Join(ids, ", ")
+}
+
+func discordTextMessage(content string, mentionRefs []discordmention.Ref) *discordgo.MessageSend {
+	return &discordgo.MessageSend{
+		Content:         content,
+		AllowedMentions: discordmention.AllowedMentionsForRendered(content, mentionRefs),
+		Flags:           discordgo.MessageFlagsSuppressEmbeds,
+	}
+}
+
+func sendDiscordEmbedParts(channelID string, embed *discordgo.MessageEmbed) ([]*discordgo.Message, error) {
+	if embed == nil {
+		return nil, fmt.Errorf("embed is nil")
+	}
+	parts := discordfmt.SplitPreserveMarkdown(embed.Description, discordEmbedDescriptionLimit)
+	if len(parts) == 0 {
+		parts = []string{""}
+	}
+	var sent []*discordgo.Message
+	var firstErr error
+	for i, part := range parts {
+		next := *embed
+		next.Description = part
+		if len(parts) > 1 {
+			next.Description = discordfmt.WithPartPrefix(part, i, len(parts))
+			if i > 0 {
+				next.Fields = nil
+			}
+		}
+		msg, err := dg.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{
+			Embeds:          []*discordgo.MessageEmbed{&next},
+			AllowedMentions: &discordgo.MessageAllowedMentions{},
+			Flags:           discordgo.MessageFlagsSuppressEmbeds,
+		})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		sent = append(sent, msg)
+	}
+	return sent, firstErr
+}
+
+func ensureDiscord() error {
+	if dg != nil {
+		return nil
+	}
+	token := os.Getenv("DISCORD_TOKEN")
+	if token == "" {
+		return fmt.Errorf("DISCORD_TOKEN not set")
+	}
+	var err error
+	dg, err = discordgo.New("Bot " + token)
+	if err != nil {
+		return err
+	}
+	// Only REST API needed, no Gateway connection
+	return nil
+}
+
+func discordReadTool(name string, opts ...mcp.ToolOption) mcp.Tool {
+	return discordAnnotatedTool(name, true, false, true, opts...)
+}
+
+func discordWriteTool(name string, opts ...mcp.ToolOption) mcp.Tool {
+	return discordAnnotatedTool(name, false, false, false, opts...)
+}
+
+func discordDestructiveTool(name string, opts ...mcp.ToolOption) mcp.Tool {
+	return discordAnnotatedTool(name, false, true, false, opts...)
+}
+
+func discordAnnotatedTool(name string, readOnly, destructive, idempotent bool, opts ...mcp.ToolOption) mcp.Tool {
+	annotations := []mcp.ToolOption{
+		mcp.WithReadOnlyHintAnnotation(readOnly),
+		mcp.WithDestructiveHintAnnotation(destructive),
+		mcp.WithIdempotentHintAnnotation(idempotent),
+		mcp.WithOpenWorldHintAnnotation(true),
+	}
+	opts = append(annotations, opts...)
+	return mcp.NewTool(name, opts...)
+}
+
+func main() {
+	L.Load(os.Getenv("BOT_LOCALE"))
+	s := server.NewMCPServer("mcp-discord", "1.0.0", server.WithToolCapabilities(false))
+
+	// 1. List channels
+	s.AddTool(
+		discordReadTool("discord_list_channels",
+			mcp.WithDescription("List every guild channel visible to the Discord bot token; optionally include active threads"),
+			mcp.WithString("guild_id", mcp.Required(), mcp.Description("Guild/server ID")),
+			mcp.WithBoolean("include_active_threads", mcp.Description("Include active threads; archived threads are not included (default false)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			guildID, _ := req.RequireString("guild_id")
+			raw, err := discordGuildChannelInventoryJSON(guildID, req.GetBool("include_active_threads", false))
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(raw), nil
+		},
+	)
+
+	// 2. Read messages
+	s.AddTool(
+		discordReadTool("discord_read_messages",
+			mcp.WithDescription("Read recent messages from a channel"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithNumber("limit", mcp.Description("Number of messages, max 100, default 20")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			limit := int(req.GetFloat("limit", 20))
+			if limit > 100 {
+				limit = 100
+			}
+			msgs, err := dg.ChannelMessages(chID, limit, "", "", "")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			var lines []string
+			for i := len(msgs) - 1; i >= 0; i-- {
+				m := msgs[i]
+				lines = append(lines, fmt.Sprintf("[%s] %s: %s", time.Time(m.Timestamp).Format(time.RFC3339), m.Author.Username, m.Content))
+			}
+			return mcp.NewToolResultText(strings.Join(lines, "\n")), nil
+		},
+	)
+
+	// 3. Send message
+	s.AddTool(
+		discordWriteTool("discord_send_message",
+			mcp.WithDescription("Send a message to a channel"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("content", mcp.Required(), mcp.Description("Message content")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			content, _ := req.RequireString("content")
+			msgs, err := sendDiscordMessageParts(chID, content)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Sent %d message part(s): %s", len(msgs), messageIDs(msgs))), nil
+		},
+	)
+
+	// 4. Reply to message
+	s.AddTool(
+		discordWriteTool("discord_reply_message",
+			mcp.WithDescription("Reply to a specific message"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID to reply to")),
+			mcp.WithString("content", mcp.Required(), mcp.Description("Reply content")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			msgID, _ := req.RequireString("message_id")
+			content, _ := req.RequireString("content")
+			msgs, err := replyDiscordMessageParts(chID, msgID, content)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Replied with %d message part(s): %s", len(msgs), messageIDs(msgs))), nil
+		},
+	)
+
+	// 5. Add reaction
+	s.AddTool(
+		discordWriteTool("discord_add_reaction",
+			mcp.WithDescription("Add a reaction emoji to a message"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID")),
+			mcp.WithString("emoji", mcp.Required(), mcp.Description("Emoji (unicode or name:id)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			msgID, _ := req.RequireString("message_id")
+			emoji, _ := req.RequireString("emoji")
+			if err := dg.MessageReactionAdd(chID, msgID, emoji); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Reacted with %s", emoji)), nil
+		},
+	)
+
+	// 6. List members
+	s.AddTool(
+		discordReadTool("discord_list_members",
+			mcp.WithDescription("List one cursor-paginated page of members from an explicit guild"),
+			mcp.WithString("guild_id", mcp.Required(), mcp.Description("Guild/server ID")),
+			mcp.WithString("after", mcp.Description("Return members after this user ID cursor")),
+			mcp.WithNumber("limit", mcp.Description("Maximum members, default 50, range 1-1000")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			guildID, _ := req.RequireString("guild_id")
+			limit, err := discordPageLimit(req.GetFloat("limit", 50), 1000)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			raw, err := discordListMembersJSON(guildID, strings.TrimSpace(req.GetString("after", "")), limit)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(raw), nil
+		},
+	)
+
+	registerSearchMembersTool(s)
+
+	// 7. Search messages
+	s.AddTool(
+		discordReadTool("discord_search_messages",
+			mcp.WithDescription("Search recent messages in a channel by keyword"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("query", mcp.Required(), mcp.Description("Search keyword")),
+			mcp.WithNumber("limit", mcp.Description("Messages to scan, default 50")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			query, _ := req.RequireString("query")
+			limit := int(req.GetFloat("limit", 50))
+			msgs, err := dg.ChannelMessages(chID, limit, "", "", "")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			q := strings.ToLower(query)
+			var lines []string
+			for i := len(msgs) - 1; i >= 0; i-- {
+				m := msgs[i]
+				if strings.Contains(strings.ToLower(m.Content), q) {
+					t := time.Time(m.Timestamp)
+					lines = append(lines, fmt.Sprintf("[%s] %s: %s", t.Format(time.RFC3339), m.Author.Username, m.Content))
+				}
+			}
+			if len(lines) == 0 {
+				return mcp.NewToolResultText("No matches."), nil
+			}
+			return mcp.NewToolResultText(strings.Join(lines, "\n")), nil
+		},
+	)
+
+	// 8. Channel info
+	s.AddTool(
+		discordReadTool("discord_channel_info",
+			mcp.WithDescription("Get detailed info about a channel"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			ch, err := dg.Channel(chID)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			topic := ch.Topic
+			if topic == "" {
+				topic = "(none)"
+			}
+			info := fmt.Sprintf("name: #%s\nid: %s\ntype: %d\ntopic: %s\nguild_id: %s",
+				ch.Name, ch.ID, ch.Type, topic, ch.GuildID)
+			return mcp.NewToolResultText(info), nil
+		},
+	)
+
+	// 9. Send file
+	s.AddTool(
+		discordWriteTool("discord_send_file",
+			mcp.WithDescription("Upload a local file to a channel as an attachment"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("file_path", mcp.Required(), mcp.Description("Absolute path to the local file")),
+			mcp.WithString("content", mcp.Description("Optional text message to send with the file")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			filePath, _ := req.RequireString("file_path")
+			rawContent := req.GetString("content", "")
+
+			f, displayName, cleanup, err := openDiscordUploadFile(filePath)
+			if err != nil {
+				return mcp.NewToolResultError("file could not be opened for upload: " + safeDiscordUploadError(err)), nil
+			}
+			defer cleanup()
+			content, mentionRefs := renderDiscordTextMentions(rawContent)
+			if len(discordfmt.SplitPreserveMarkdown(content, discordMessageLimit)) > 1 {
+				if _, err := sendDiscordMessageParts(chID, rawContent); err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
+				content = ""
+				mentionRefs = nil
+			}
+			msg, err := dg.ChannelMessageSendComplex(chID, &discordgo.MessageSend{
+				Content:         content,
+				AllowedMentions: discordmention.AllowedMentionsForRendered(content, mentionRefs),
+				Flags:           discordgo.MessageFlagsSuppressEmbeds,
+				Files: []*discordgo.File{{
+					Name:   displayName,
+					Reader: f,
+				}},
+			})
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			var urls []string
+			for _, a := range msg.Attachments {
+				urls = append(urls, a.URL)
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Sent message %s\n%s", msg.ID, strings.Join(urls, "\n"))), nil
+		},
+	)
+
+	// 10. List attachments
+	s.AddTool(
+		discordReadTool("discord_list_attachments",
+			mcp.WithDescription("List file attachments from recent messages in a channel"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithNumber("limit", mcp.Description("Messages to scan, default 50, max 100")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			limit := int(req.GetFloat("limit", 50))
+			if limit > 100 {
+				limit = 100
+			}
+			msgs, err := dg.ChannelMessages(chID, limit, "", "", "")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			var lines []string
+			for i := len(msgs) - 1; i >= 0; i-- {
+				m := msgs[i]
+				for _, a := range m.Attachments {
+					t := time.Time(m.Timestamp).Format(time.RFC3339)
+					lines = append(lines, fmt.Sprintf("[%s] %s | %s | %d bytes | msg:%s | %s",
+						t, a.Filename, a.ContentType, a.Size, m.ID, a.URL))
+				}
+			}
+			if len(lines) == 0 {
+				return mcp.NewToolResultText("No attachments found."), nil
+			}
+			return mcp.NewToolResultText(strings.Join(lines, "\n")), nil
+		},
+	)
+
+	// 11. Download attachment
+	s.AddTool(
+		discordWriteTool("discord_download_attachment",
+			mcp.WithDescription("Download a Discord attachment to a local file"),
+			mcp.WithString("url", mcp.Required(), mcp.Description("Attachment URL (from discord_list_attachments)")),
+			mcp.WithString("save_dir", mcp.Description("Directory to save the file (default: system temp dir)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			url, _ := req.RequireString("url")
+			saveDir := req.GetString("save_dir", os.TempDir())
+			parsedURL, err := validateDiscordAttachmentURL(url)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			attachmentChannelID, err := discordAttachmentChannelID(parsedURL)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			if err := authorizeAttachmentChannel(attachmentChannelID); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			saveDir, err = resolveDownloadDir(saveDir)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			if err := os.MkdirAll(saveDir, 0755); err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("create dir: %v", err)), nil
+			}
+
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			if err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("download: %v", err)), nil
+			}
+			resp, err := (&http.Client{Timeout: discordDownloadTimeout()}).Do(httpReq)
+			if err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("download: %v", err)), nil
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return mcp.NewToolResultError(fmt.Sprintf("download: HTTP %d", resp.StatusCode)), nil
+			}
+
+			name := safeAttachmentFilename(parsedURL.Path)
+			ts := time.Now().Format("20060102-150405")
+			dst := filepath.Join(saveDir, ts+"-"+name)
+
+			n, err := copyDiscordAttachmentToFile(dst, resp.Body, resp.ContentLength, discordAttachmentMaxBytes())
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			abs, _ := filepath.Abs(dst)
+			return mcp.NewToolResultText(fmt.Sprintf("Saved %s (%d bytes)", abs, n)), nil
+		},
+	)
+
+	// 12. Edit message
+	s.AddTool(
+		discordDestructiveTool("discord_edit_message",
+			mcp.WithDescription("Edit a message (bot's own message)"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID to edit")),
+			mcp.WithString("content", mcp.Required(), mcp.Description("New message content")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			msgID, _ := req.RequireString("message_id")
+			content, _ := req.RequireString("content")
+			if len(discordfmt.SplitPreserveMarkdown(content, discordMessageLimit)) > 1 {
+				return mcp.NewToolResultError("content exceeds Discord edit limit; send a new split message instead"), nil
+			}
+			_, err := dg.ChannelMessageEditComplex(&discordgo.MessageEdit{
+				ID:              msgID,
+				Channel:         chID,
+				Content:         &content,
+				AllowedMentions: &discordgo.MessageAllowedMentions{},
+				Flags:           discordgo.MessageFlagsSuppressEmbeds,
+			})
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Edited message %s", msgID)), nil
+		},
+	)
+
+	// 13. Delete message
+	s.AddTool(
+		discordDestructiveTool("discord_delete_message",
+			mcp.WithDescription("Delete a message"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID to delete")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			msgID, _ := req.RequireString("message_id")
+			if err := dg.ChannelMessageDelete(chID, msgID); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Deleted message %s", msgID)), nil
+		},
+	)
+
+	// 14. Get message
+	s.AddTool(
+		discordReadTool("discord_get_message",
+			mcp.WithDescription("Get a single message by ID"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			msgID, _ := req.RequireString("message_id")
+			m, err := dg.ChannelMessage(chID, msgID)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			t := time.Time(m.Timestamp).Format(time.RFC3339)
+			var parts []string
+			parts = append(parts, fmt.Sprintf("id: %s\nauthor: %s (%s)\ntime: %s\ncontent: %s", m.ID, m.Author.Username, m.Author.ID, t, m.Content))
+			for _, a := range m.Attachments {
+				parts = append(parts, fmt.Sprintf("attachment: %s (%d bytes) %s", a.Filename, a.Size, a.URL))
+			}
+			for _, e := range m.Embeds {
+				parts = append(parts, fmt.Sprintf("embed: %s — %s", e.Title, e.Description))
+			}
+			return mcp.NewToolResultText(strings.Join(parts, "\n")), nil
+		},
+	)
+
+	// 15. Send embed
+	s.AddTool(
+		discordWriteTool("discord_send_embed",
+			mcp.WithDescription("Send a rich embed message to a channel"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("title", mcp.Required(), mcp.Description("Embed title")),
+			mcp.WithString("description", mcp.Description("Embed description")),
+			mcp.WithString("color", mcp.Description("Hex color, e.g. #FF5733")),
+			mcp.WithString("footer", mcp.Description("Footer text")),
+			mcp.WithString("url", mcp.Description("Title URL")),
+			mcp.WithString("fields_json", mcp.Description(`JSON array of fields, e.g. [{"name":"k","value":"v","inline":true}]`)),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			title, _ := req.RequireString("title")
+			embed := &discordgo.MessageEmbed{
+				Title:       title,
+				Description: req.GetString("description", ""),
+				URL:         req.GetString("url", ""),
+			}
+			if c := req.GetString("color", ""); c != "" {
+				c = strings.TrimPrefix(c, "#")
+				if v, err := strconv.ParseInt(c, 16, 64); err == nil {
+					embed.Color = int(v)
+				}
+			}
+			if f := req.GetString("footer", ""); f != "" {
+				embed.Footer = &discordgo.MessageEmbedFooter{Text: f}
+			}
+			if fj := req.GetString("fields_json", ""); fj != "" {
+				var fields []*discordgo.MessageEmbedField
+				if err := json.Unmarshal([]byte(fj), &fields); err != nil {
+					return mcp.NewToolResultError(fmt.Sprintf("invalid fields_json: %v", err)), nil
+				}
+				embed.Fields = fields
+			}
+			msgs, err := sendDiscordEmbedParts(chID, embed)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Sent %d embed message part(s): %s", len(msgs), messageIDs(msgs))), nil
+		},
+	)
+
+	// 16. Pin message
+	s.AddTool(
+		discordDestructiveTool("discord_pin_message",
+			mcp.WithDescription("Pin or unpin a message"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID")),
+			mcp.WithBoolean("unpin", mcp.Description("Set true to unpin instead of pin")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			msgID, _ := req.RequireString("message_id")
+			unpin := req.GetBool("unpin", false)
+			if unpin {
+				if err := dg.ChannelMessageUnpin(chID, msgID); err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
+				return mcp.NewToolResultText(fmt.Sprintf("Unpinned message %s", msgID)), nil
+			}
+			if err := dg.ChannelMessagePin(chID, msgID); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Pinned message %s", msgID)), nil
+		},
+	)
+
+	// 17. Create thread
+	s.AddTool(
+		discordWriteTool("discord_create_thread",
+			mcp.WithDescription("Create a thread from a message"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID to start thread from")),
+			mcp.WithString("name", mcp.Required(), mcp.Description("Thread name")),
+			mcp.WithNumber("auto_archive_duration", mcp.Description("Auto-archive in minutes: 60, 1440, 4320, or 10080 (default 1440)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			msgID, _ := req.RequireString("message_id")
+			name, _ := req.RequireString("name")
+			dur := int(req.GetFloat("auto_archive_duration", 1440))
+			th, err := dg.MessageThreadStart(chID, msgID, name, dur)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Created thread #%s (%s)", th.Name, th.ID)), nil
+		},
+	)
+
+	// 18. List threads
+	s.AddTool(
+		discordReadTool("discord_list_threads",
+			mcp.WithDescription("List active threads in a guild"),
+			mcp.WithString("guild_id", mcp.Required(), mcp.Description("Guild/server ID")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			guildID, _ := req.RequireString("guild_id")
+			tl, err := dg.GuildThreadsActive(guildID)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			if len(tl.Threads) == 0 {
+				return mcp.NewToolResultText("No active threads."), nil
+			}
+			var lines []string
+			for _, t := range tl.Threads {
+				lines = append(lines, fmt.Sprintf("#%s (%s) parent:%s", t.Name, t.ID, t.ParentID))
+			}
+			return mcp.NewToolResultText(strings.Join(lines, "\n")), nil
+		},
+	)
+
+	// 19. Remove reaction
+	s.AddTool(
+		discordDestructiveTool("discord_remove_reaction",
+			mcp.WithDescription("Remove a reaction from a message (bot's own reaction, or specify user_id)"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID")),
+			mcp.WithString("emoji", mcp.Required(), mcp.Description("Emoji (unicode or name:id)")),
+			mcp.WithString("user_id", mcp.Description("User ID (default: @me)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			chID = strings.TrimSpace(chID)
+			msgID, _ := req.RequireString("message_id")
+			emoji, _ := req.RequireString("emoji")
+			userID := req.GetString("user_id", "@me")
+			if err := dg.MessageReactionRemove(chID, msgID, emoji, userID); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Removed reaction %s from %s", emoji, msgID)), nil
+		},
+	)
+
+	// 20. Get reactions
+	s.AddTool(
+		discordReadTool("discord_get_reactions",
+			mcp.WithDescription("Get one cursor-paginated page of users who reacted with a specific emoji"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("message_id", mcp.Required(), mcp.Description("Message ID")),
+			mcp.WithString("emoji", mcp.Required(), mcp.Description("Emoji (unicode or name:id)")),
+			mcp.WithString("after", mcp.Description("Return reacting users after this user ID cursor")),
+			mcp.WithNumber("limit", mcp.Description("Maximum users, default 25, range 1-100")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			msgID, _ := req.RequireString("message_id")
+			emoji, _ := req.RequireString("emoji")
+			limit, err := discordPageLimit(req.GetFloat("limit", 25), 100)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			raw, err := discordReactionPageJSON(chID, msgID, emoji, strings.TrimSpace(req.GetString("after", "")), limit)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(raw), nil
+		},
+	)
+
+	// 21. Edit channel topic
+	s.AddTool(
+		discordDestructiveTool("discord_edit_channel_topic",
+			mcp.WithDescription("Edit a channel's topic"),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel ID")),
+			mcp.WithString("topic", mcp.Required(), mcp.Description("New topic text (empty string to clear)")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			chID, _ := req.RequireString("channel_id")
+			topic, _ := req.RequireString("topic")
+			_, err := dg.ChannelEdit(chID, &discordgo.ChannelEdit{Topic: topic})
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(fmt.Sprintf("Updated topic for %s", chID)), nil
+		},
+	)
+
+	// 22. List roles
+	s.AddTool(
+		discordReadTool("discord_list_roles",
+			mcp.WithDescription("List roles in a guild"),
+			mcp.WithString("guild_id", mcp.Required(), mcp.Description("Guild/server ID")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			guildID, _ := req.RequireString("guild_id")
+			roles, err := dg.GuildRoles(guildID)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			var lines []string
+			for _, r := range roles {
+				lines = append(lines, fmt.Sprintf("%s (%s) color:#%06x pos:%d", r.Name, r.ID, r.Color, r.Position))
+			}
+			return mcp.NewToolResultText(strings.Join(lines, "\n")), nil
+		},
+	)
+
+	// 23. Get user
+	s.AddTool(
+		discordReadTool("discord_get_user",
+			mcp.WithDescription("Get a Discord user directly by ID, with optional guild member enrichment"),
+			mcp.WithString("user_id", mcp.Required(), mcp.Description("User ID")),
+			mcp.WithString("guild_id", mcp.Description("Optional guild/server ID for member nickname, roles, and join metadata")),
+			mcp.WithString("channel_id", mcp.Description("Optional channel ID used to derive guild_id when guild_id is omitted")),
+		),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if err := ensureDiscord(); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			userID, _ := req.RequireString("user_id")
+			raw, err := discordUserDetailsJSON(
+				userID,
+				req.GetString("guild_id", ""),
+				req.GetString("channel_id", ""),
+			)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+			return mcp.NewToolResultText(raw), nil
+		},
+	)
+
+	if err := server.ServeStdio(s); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+}

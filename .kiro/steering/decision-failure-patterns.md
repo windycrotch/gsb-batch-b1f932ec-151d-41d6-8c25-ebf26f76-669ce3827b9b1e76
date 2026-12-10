@@ -1,0 +1,986 @@
+---
+name: decision-failure-patterns
+description: Use when a change involves architecture direction, known limitations, recurring production failures, or regression prevention.
+---
+
+# Decision And Failure Patterns
+
+This file records how to avoid repeating known wrong turns. Use it when a task touches architecture direction, multi-bot behavior, cron/thread delivery, MCP tools, cwd/Kiro settings, stuck agents, release/deploy, or any recurring runtime failure.
+
+## When To Update This File
+
+Update this file when any of these happen:
+
+- A proposed fix is rejected because it solves the symptom in the wrong layer.
+- A behavior is intentionally left unsupported or out of scope.
+- A production/runtime issue reveals a reusable debugging pattern.
+- A bug fix adds a regression test for a failure that could return.
+- A release/deploy incident exposes a missing verification signal.
+- A future issue should be opened, but the current change should not start that architecture work.
+- A new architecture layer, shared helper, runtime mode, deployment target, or MCP tool category changes the source of truth documented in steering.
+- The root `AGENTS.md` entrypoint stops matching the active project architecture, security boundaries, verification expectations, or cross-agent source-of-truth map.
+
+Do not hide these decisions only in chat history. Future maintainers need the decision, tradeoff, and trigger conditions in the repository.
+
+## Decision Record Template
+
+Use this shape for significant direction changes:
+
+```text
+Decision:
+- What we decided.
+
+Context:
+- Current behavior and evidence.
+- User goal or operational problem.
+
+Rejected alternatives:
+- Option and why it was rejected.
+
+Current scope:
+- What this change will do now.
+- What this change explicitly will not do.
+
+Future trigger:
+- What evidence or requirement should reopen the decision.
+
+Verification:
+- Tests, logs, docs, or runtime checks that prove the current scope.
+```
+
+## Current Architecture Non-Goals
+
+These are deliberate boundaries unless a new architecture task changes them:
+
+- This project is not currently a single-process orchestrator for multiple Discord bot identities.
+- Multiple deployed bots in one Discord server are independent runtimes. They may share code and configuration patterns, but they do not have a reliable distributed coordination layer through Discord mentions.
+- Do not rely on bot-to-bot tag conversations as a durable task handoff mechanism. Discord delivery order, network delay, thread membership, permissions, and bot filtering can make that unreliable.
+- Do not teach agents to coordinate by recursively asking each other questions in Discord. That creates latency, loop, mention-target, and accountability problems.
+- Do not patch multi-bot coordination by weakening `requiresHumanMention`, peer filtering, MCP policy, or safe egress.
+- If reliable multi-bot orchestration becomes a product goal, design it as an explicit server-side architecture with owned routing, state, audit, and bot identity boundaries.
+
+### Strict Pure mcp-discord
+
+Decision:
+
+- `mcp-discord` is a pure Discord REST MCP server. `/mcp manage` / MCP proxy tool exposure is the local grant boundary; Discord bot token permissions and Discord API responses decide guild/channel resource scope and operation success.
+- Remove local `mcp-discord` guild/channel allowlists, read-only env caps, write-tool env caps, destructive env caps, bot-tools target binding authorization, and target-state mention bridges. Keep direct formatting, inert raw mentions with empty `AllowedMentions`, upload source denylist, and download path root/traversal guard.
+
+Context:
+
+- Local env/session caps made authorized tools fail with `channel ... is not allowed for this mcp-discord session` even when `/mcp manage` exposed the requested `discord_*` tools.
+- Product direction wants strict pure REST semantics: tool exposure is managed at MCP proxy level, and Discord access errors such as `403 Missing Access` reflect token/API permissions.
+
+Rejected alternatives:
+
+- Keeping guild/channel allowlists as defense-in-depth was rejected because it creates a second resource policy that conflicts with `/mcp manage` and obscures Discord permission failures.
+- Keeping `MCP_DISCORD_ALLOWED_WRITE_TOOLS`, `MCP_DISCORD_READ_ONLY`, or `MCP_DISCORD_ALLOW_DESTRUCTIVE` as bot-managed caps was rejected because tool grant belongs to MCP proxy exposure.
+- Reusing `BOT_TOOLS_CHANNEL_ID`, `BOT_TOOLS_TARGET_CHANNEL_ID`, or `BOT_TOOLS_GUILD_ID` for `mcp-discord` was rejected because those bindings belong to bot-owned safe egress/admin `bot-tools`.
+
+Current scope:
+
+- `BOT_TOOLS_TARGET_STATE_PATH` is injected only into `bot-tools`. Bot-owned named mention lookup and task-local placeholder grants use `bot_resolve_mentions`; pure administrative lookup uses read-only `discord_search_members`.
+- `bot-tools` remains binding-sensitive and keeps channel/session target binding, authenticated actor context, safe egress queue, redaction/sanitizer, and audit semantics.
+- Direct `discord_*` writes preserve caller payload semantics and do not gain bot safe-egress redaction or bot-task mention refs.
+- Read tools must preserve the Discord API resource set unless their names and descriptions explicitly declare a narrower query. `discord_list_channels` returns all guild channel types visible to the token; active threads are explicit because Discord's guild-channels endpoint excludes threads. Bounded collection endpoints expose cursor pagination, and `discord_get_user` uses direct Get User with optional guild enrichment rather than a mandatory local membership gate.
+
+Future trigger:
+
+- If product needs resource-level Discord scoping beyond token permissions, design it as an explicit MCP proxy/channel-policy feature with user-visible management and docs, not hidden env caps inside `mcp-discord`.
+- If Discord adds app-level scoped tokens or richer resource grants, revisit whether token provisioning should become the primary least-privilege mechanism.
+
+Verification:
+
+- Regression tests should prove legacy env vars no longer restrict direct helpers, all local/temporary `mcp-discord` injection omits bot binding and target-state keys, URL `mcp-discord` servers are allowed, channel/member/reaction inventory remains pageable and complete within the Discord API contract, direct user lookup does not require a guild, `bot_resolve_mentions` owns task-local grants, and bot-tools binding remains intact.
+
+### Tagged Discord Webhook Prompts Are Explicit Per-Channel Input, Not Bot Handoff
+
+Decision:
+
+- Discord channel webhook messages stay ignored by default. A parent channel must explicitly enable `/webhook mode:on`, and accepted webhook content must start with the bot's real Discord mention shown by `/webhook mode:status`.
+
+Context:
+
+- Discord webhooks are bot-authored messages with spoofable display names and URLs that can leak. Treating all bot-authored or all webhook messages as agent work would weaken the bot-to-bot loop guard in `bot.handleMessage`.
+
+Rejected alternatives:
+
+- Accepting every webhook message in a listening channel was rejected because CI/Zapier/n8n-style webhooks can be noisy and unauthenticated beyond possession of the URL.
+- Reusing ordinary bot-authored Discord messages for webhook ingress was rejected because all non-webhook bot messages are notification-only and never become agent jobs.
+- Letting webhook text execute `!` or slash-style administration commands was rejected because a webhook is not an authenticated Discord actor.
+
+Current scope:
+
+- `/webhook mode:on|off|status` controls a parent-channel allow switch.
+- Matching webhook input is prompt text only; it never becomes a privileged lifecycle/admin command.
+
+Future trigger:
+
+- If webhook IDs, external signatures, or per-integration policy become product requirements, design a dedicated policy store and audit model instead of weakening the current leading-mention gate.
+
+Verification:
+
+- Regression tests should cover default ignore, enabled + leading mention acceptance, missing/non-leading mention rejection, persistence, command status hint, and runtime routing past the bot-authored message gate.
+
+### Deployment Operations Reports Are Transport-Neutral Out-Of-Band Egress
+
+Decision:
+
+- Deployment operations reports use a canonical content-free payload owned by `internal/opsreport`. `discord_webhook` is the default sink adapter, while `http_webhook` posts the same canonical JSON to an operator-controlled endpoint.
+- `OPS_REPORT_DISPLAY_NAME` is the configured source label. No mandatory instance ID is introduced; every scheduled report instead receives a persisted random `event_id` that remains stable across retries.
+
+Context:
+
+- Operators need each independent bot deployment to publish current day/week/month usage and runtime health into a central operations destination.
+- Existing cron and monitor jobs invoke ACP agents, require channel context, consume metering, and produce nondeterministic output. They are the wrong layer for deterministic deployment telemetry.
+- A report endpoint is explicitly configured by the deployment operator and is not associated with a work channel.
+
+Rejected alternatives:
+
+- Hard-coding the report model to Discord webhook `content` or `embeds` was rejected because it prevents generic collectors and future sinks from consuming a stable schema.
+- Reusing cron/monitor prompts was rejected because it adds agent cost, channel/CWD dependencies, and nondeterministic output.
+- A mandatory deployment instance ID was rejected for the current operator-managed model; display name is sufficient for source recognition, while `event_id` handles retry correlation.
+- Applying a work channel's silent state was rejected because the sink is deployment-level and has no authenticated channel owner. An unset endpoint is the explicit disabled state.
+
+Current scope:
+
+- One daily schedule emits day-to-date, week-to-date, and month-to-date usage, deployment runtime counters, Gateway state, and data-quality signals.
+- Reports omit prompts, responses, usernames, Discord IDs, local paths, endpoint credentials, and raw internal errors.
+- Delivery is at-least-once with persisted schedule/pending state, bounded retry, empty Discord allowed mentions, delivery audit events, and no historical flood on first enablement.
+
+Future trigger:
+
+- Add an optional stable source ID only when a collector must correlate renamed or reinstalled deployments.
+- Add another sink as a new `opsreport.Sink` adapter; do not change the canonical report into a destination-specific payload.
+
+Verification:
+
+- Regression tests must cover usage windows, transport payloads, mention suppression, endpoint redaction, retry classification, stable event IDs across retries, first-start suppression, restart state, localized Discord rendering, and bot runtime adaptation.
+
+
+### WebShare Relay Is Delegated Discord Target Control, Not User Identity Emulation
+
+Decision:
+
+- WebShare relay links are capability-bearing delegated sessions scoped to one Discord guild channel/thread target and opener user. The bot may let the link holder act through the opener's permission context inside that target, but it must never use Discord user tokens, selfbot behavior, or unmarked webhook spoofing to impersonate the opener.
+- The relay is a pure Go/self-host service. It routes opaque end-to-end encrypted WebSocket frames between browser clients and the bot's outbound host connection. It does not parse Discord or agent payloads.
+
+Context:
+
+- Product direction requires an OMP-like relay link, bot-initiated relay connection, no default time limit, full channel parity from the web UI, web-side prompt/command/message/thread/attachment capability, and Discord-side lockout for the opener until the share is stopped.
+- Discord does not allow a bot to truly send messages as a normal user account. Webhook display names/avatars are overrideable, but webhook messages remain distinguishable webhook-authored Discord messages.
+- Existing `/webhook mode` is intentionally explicit and prompt-only; WebShare is a separate authenticated/delegated control surface and must not weaken the webhook leading-mention gate or bot-authored loop guard.
+
+Rejected alternatives:
+
+- User token or selfbot integration is rejected because it violates Discord platform boundaries and would collapse audit/accountability.
+- Treating WebShare browser input as fake `discordgo.MessageCreate` or fake slash `InteractionCreate` is rejected because it would forge Discord event identity, IDs, response semantics, and permission evidence.
+- Cloudflare Workers/Durable Objects relay is rejected for this product shape because the selected deployment target is pure Go/self-host behind optional reverse proxies such as nginx.
+- Parse-all mentions from web-originated messages are rejected. WebShare may mention users/bots only through explicit selected `AllowedMentions`; `@everyone`/`@here` stay disabled unless a future decision adds a separate capability.
+
+Current scope:
+
+- Plan source of truth: `docs/webshare-relay-implementation-plan.md`.
+- First implementation is expected to include full channel parity: live view, agent prompt, bot command bridge, normal channel message posting, selected user/bot mentions, thread creation/selection, web upload, scoped Discord attachment fetch, interrupt/control, opener Discord lockout, audit, and reverse-proxy-compatible Go relay deployment.
+- Discord-visible messages must be marked as delegated, for example `Alice via WebShare`; webhook display may be added only if it remains marked and cannot loop back into webhook prompt input.
+
+Future trigger:
+
+- Reopen this decision if Discord exposes an official delegated user/app interaction model, if multi-instance relay scaling becomes required, if `@everyone`/role mention delegation is explicitly required, or if attachment access needs a different per-file approval model.
+
+Verification:
+
+- Regression coverage must prove opener lockout on Discord prompt/command paths, permission recheck on every web action, no fake Discord event injection, explicit `AllowedMentions`, target-scoped attachment fetch, encrypted relay frame routing, host auth outside query strings, no secret/link/path leakage in logs/audit, and unchanged `/webhook mode` behavior.
+
+### WebShare Agent Final Uses The Discord Bot Message As The Canonical Answer
+
+Decision:
+
+- WebShare `agent_event` frames carry lifecycle only (`queued`, `running`, `complete`, `interrupted`, `error`). Final answer content is delivered once through the normal Discord bot reply and mirrored back as a `channel_event` or `thread_event`.
+
+Context:
+
+- The original WebShare path emitted the same final text directly as a `KDB Agent` event and also sent it through Discord. The live mirror then returned the Discord bot message, so the browser rendered two answers even though only one agent job ran.
+- WebShare-owned prompt webhooks already stop at the bot-authored message guard; weakening that guard or changing prompt routing would solve the wrong problem.
+
+Rejected alternatives:
+
+- Filtering bot-authored live events is rejected because it would hide the canonical Discord result and unrelated bot messages that belong in the live target mirror.
+- Content/time-based browser deduplication is rejected because equal text can be legitimate and long Discord replies are split into multiple canonical messages.
+- Keeping a direct content-bearing agent fallback is rejected because it can display a successful-looking answer when Discord delivery failed.
+
+Current scope:
+
+- Parent-channel replies use the existing long Discord reply helper; thread replies remain owned by the worker. A successful lifecycle completion contains no answer content.
+- Discord delivery failure emits a localized WebShare error and does not emit a fallback answer.
+- The browser shows queued/running lifecycle as status, not as a chat author named `KDB Agent`.
+
+Future trigger:
+
+- If WebShare must remain authoritative while the Discord gateway is unavailable, add message-ID-correlated delivery acknowledgements from the Discord send helpers. Do not restore a second uncorrelated answer stream.
+
+Verification:
+
+- Regression coverage must include parent channels, threads, long split replies, delivery failure, lifecycle presentation, and the existing no-webhook-reentry guard.
+
+## Current Safe Egress Decisions
+
+### Document Files Are Extracted To Text, Not Rewritten In Original Format
+
+Decision:
+
+- `bot_send_file` may accept document formats with extractable readable text such as PDF, DOCX, and XLSX, but the bot-side safe egress output is an extracted, redacted `.txt` copy. The original binary document is not uploaded back to Discord.
+
+Context:
+
+- Safe egress is a security boundary for agent-accessible local files. Text files can be redacted directly, but binary document containers may hide content in headers, footers, comments, metadata, formulas, hidden sheets, embedded objects, or compressed streams.
+- Rebuilding a PDF/DOCX/XLSX that preserves original format while proving every secret-bearing location was removed requires format-specific sanitization guarantees this project does not currently own.
+
+Rejected alternatives:
+
+- Rewriting PDF/DOCX/XLSX in place or generating a same-extension sanitized copy was rejected because it can leave unredacted content in unsupported document parts, corrupt the file, or imply a stronger guarantee than tests can prove.
+- Uploading unsupported binary files after filename/content redaction was rejected because the original bytes may contain secrets that the bot cannot inspect safely.
+
+Current scope:
+
+- Text files are redacted and uploaded as sanitized text copies.
+- Supported extractable document formats are converted to readable text, redacted, and uploaded as `.redacted.txt` copies.
+- Unsupported binary files, unreadable files, oversized files, and files that expand beyond the safe extraction limit are refused instead of uploaded.
+
+Future trigger:
+
+- Reopen original-format output only if the project adds a format-specific sanitizer with tests for hidden document parts, comments, metadata, formulas, embedded objects, malformed files, and output-openability for each supported format.
+
+Verification:
+
+- Regression tests should cover extracted document redaction, compressed PDF text extraction, safe display names, temp directory creation, unsupported binary refusal, extraction/output size limits, locale reasons, MCP tool wording, and README behavior alignment.
+
+### Discord MCP Direct Tools Preserve Caller Payloads
+
+Decision:
+
+- `discord_send_message`, `discord_reply_message`, `discord_edit_message`, `discord_send_embed`, and `discord_send_file` are direct Discord REST side-effect tools. They preserve caller-provided text/embed/file content except for established mention-control escaping and split prefixes. They do not apply bot safe-egress secret redaction, document extraction, or sanitized file rewriting.
+
+Context:
+
+- `discord_*` tools exist for operator-approved direct Discord workflows where the caller intentionally chooses the Discord REST surface. MCP proxy policy controls tool exposure; Discord token/API permissions control resource access and action success.
+- `bot_*` tools exist for bot-owned safe egress from ordinary agents and remote/A2A delivery. That path remains redacted, queued, audited, and file-sanitized.
+
+Regression expectation:
+
+- Direct Discord MCP tests should prove payload preservation, proxy exposure semantics, Discord permission boundaries, split behavior, and `AllowedMentions` guards.
+- Bot MCP and safe-egress tests should continue proving redaction, sanitizer behavior, queue semantics, audit, and transient-file cleanup.
+
+### Discord MCP File Upload Has Source Denylist
+
+Decision:
+
+- `discord_send_file` preserves original file bytes only for paths that pass the upload source denylist. Defaults block bot runtime/deployment roots, Kiro config/runtime roots, and OMP config/session roots. `MCP_DISCORD_UPLOAD_DENY_PATHS` appends operator wildcard patterns.
+
+Context:
+
+- Direct Discord MCP upload is intentionally not bot safe egress and should not silently rewrite files. A denylist hit therefore refuses upload instead of producing a redacted copy.
+- The denylist is a source-path exfiltration guard, not a content scanner. Users who need sanitized delivery of sensitive bot files should use `bot_send_file`.
+- `DATA_DIR` must stay bot-owned. Placing `DEFAULT_CWD`, download directories, or other user-content workspaces inside it is not a best practice because later transfer workflows may point at sensitive bot state or pressure operators to weaken denylist coverage.
+
+Regression expectation:
+
+- Tests should cover default `DATA_DIR` blocking, custom wildcard matching, symlink-resolved blocking, ordinary binary pass-through, and deny errors that do not reveal local paths.
+
+
+
+## Current ACP Protocol Decisions
+
+### Prompt stopReason Is Surfaced, Not Used For Success/Error Reclassification
+
+Decision:
+
+- `acp.Agent` parses the `session/prompt` result `stopReason` and exposes it via `StopReason()`, mirroring the turn-scoped `TurnMetrics()`/`ContextUsage()` accessor pattern. The worker reads it inside `OnComplete` and appends a localized notice only for abnormal reasons (`max_tokens`, `refusal`, `cancelled`). `end_turn`/empty is the silent common case.
+
+Context:
+
+- Verified against kiro-cli 2.10.0: the prompt result is `{"stopReason":"end_turn"}`. Previously `AskAsyncMulti` discarded it with `_ = raw`, so a token-limited or refused turn looked identical to a clean completion.
+- This ties to the failure pattern "Agent Produced Output But Worker Did Not Finish".
+
+Rejected alternatives:
+
+- Changing the `OnComplete(response, err)` signature to add stopReason was rejected: it would touch both worker delivery paths plus every test fake, for data that fits the existing accessor pattern.
+- Reclassifying `max_tokens`/`refusal` as errors was rejected: it would entangle the delicate `suppressGenericKiroErrorAfterEgress` logic. Current scope only appends a user-visible notice and records `stop_reason` in `agent_job_completed` audit metadata.
+
+Current scope:
+
+- Surface + notice + audit across the three delivery paths (thread async, inline async, sync fallback). No change to success/error classification or suppression logic.
+
+Future trigger:
+
+- If product needs to retry-on-`max_tokens` or block-on-`refusal`, design explicit turn-outcome handling rather than overloading the notice.
+
+Verification:
+
+- `acp` unit tests for reset/parse; `channel` runtime-path tests asserting the inline final reply contains the notice on `max_tokens` and omits it on `end_turn`.
+
+### Subagent List Update Is Rendered Count-First, Best-Effort On Element Fields
+
+Decision:
+
+- `_kiro.dev/subagent/list_update` is parsed into `SubagentState` using only the verified top-level arrays (`subagents`, `pendingStages`). Element fields (`name`/`status`/`description`) are extracted best-effort from common key names and may be empty. The thread path renders a one-line progress message when there is activity; inline/silent skip it.
+
+Context:
+
+- kiro-cli 2.10.0 (default `--agent-engine v2`) emits the notification proactively, but the observed payload was always `{"subagents":[],"pendingStages":[]}`. Multiple probes (including a prompt explicitly asking for parallel subagents) never populated the arrays, so element shapes are unverified.
+
+Rejected alternatives:
+
+- Building a fully-typed parser for element fields was rejected per the project rule against speculative parsers for unobservable structures. Counts come from verified keys; field extraction is guarded and degrades to empty.
+
+Current scope:
+
+- Defensive parse + count-based progress line + best-effort entry labels. No assumption about element field semantics.
+
+Future trigger:
+
+- Once a populated payload is captured at runtime, enrich `SubagentEntry` with the real field names and add a parser test for that shape.
+
+### Agent Engine v3 Is Out Of Scope Until Client Terminal Is Implemented
+
+Decision:
+
+- The bot continues to run the default `--agent-engine v2`. `v3` is not adopted.
+
+Context:
+
+- Probing `kiro-cli acp --agent-engine v3` (2.10.0) showed the agent issues a `_kiro/terminal/shell_type` server-to-client request and then stalls. The bot's generic `OnRequest` handler answers every server request with a permission outcome (`approved`/`denied`), which is the wrong response shape for a terminal-type query, so the v3 session does not progress.
+
+Rejected alternatives:
+
+- Special-casing `_kiro/terminal/shell_type` in the generic permission handler was rejected as a partial patch. v3 requires real client-side terminal capability handling, not a single hard-coded reply.
+
+Current scope:
+
+- Stay on v2. Do not pass `--agent-engine`.
+
+Future trigger:
+
+- If v3 features (e.g. richer subagent staging) become desirable, implement the ACP client `terminal/*` and `fs/*` request handlers properly (the bot already advertises `terminal` and `fs` capabilities it does not currently serve), then re-test the full v3 turn lifecycle.
+
+Verification:
+
+- Runtime probe of v2 vs v3 handshake + first prompt turn against kiro-cli 2.10.0.
+
+### Dual-Engine: omp Integrated As An ACP Dialect, Not A Second Agent Type
+
+Decision:
+
+- omp (Oh My Pi) is integrated via `omp acp` as a SECOND ACP dialect of the existing `acp.Agent`, not
+  a separate agent type. A `dialectProfile` (acp/dialect.go) captures the only points that differ from
+  kiro-cli: launch args, model setter, cancel framing, session/new result parsing, and metrics source.
+  Transport, handshake, streaming, tool_call, `session/request_permission` (+ TRUST policy / OnRequest
+  approved/denied shape — verified accepted by omp), MCP injection, stopReason, and session/load are shared.
+- The dialect is carried in `AgentOptions.Dialect` (zero value `DialectKiro`), NOT a new positional
+  `StartAgent` parameter. This keeps the `StartAgent` signature stable for all ~15 call sites (prod +
+  tests + preflight) and is idiomatic (the project already extends spawn behavior via AgentOptions).
+
+Context:
+
+- Verified (kiro 2.10.0 + omp 16.1.23): omp model switch = `session/set_config_option{configId:"model"}`
+  (not session/set_model); cancel must be a NOTIFICATION (no id); session/new returns `configOptions[]`
+  (not modes/models); usage = cumulative USD `cost` + tokens via `usage_update` + prompt-result `usage`
+  (kiro uses credits via `_kiro.dev/metadata`); omp reads `AGENTS.md` (so does kiro) but not `.kiro/steering`;
+  MCP per-channel policy is enforced by the bot's mcp-proxy at transport level (engine-agnostic — both
+  engines forward injected env to the MCP subprocess). Full plan: docs/dual-engine-integration-plan.md.
+
+Rejected alternatives:
+
+- A positional `StartAgent(dialect)` param (breaks 15 call sites; no benefit over AgentOptions).
+- A separate `ompAgent` type / interface explosion across manager/cron (rejected: both engines ARE
+  `*acp.Agent`; only the dialect field varies, so `*acp.Agent` stays everywhere).
+- Sharing one DATA_DIR / SQLite across two bot runtimes to allow multi-identity (rejected: violates the
+  independent-runtime non-goal; the chosen product shape is M2 = single bot, single DATA_DIR, switchable
+  engine, so the concern is moot).
+
+Current scope:
+
+- Implemented across all stages: kiroProfile keeps kiro byte-identical; ompProfile drives `omp acp`
+  (configOptions→models/modes, set_config_option model switch, session/cancel as notification, USD
+  usage via usage_update + prompt usage). `AGENT_ENGINE`/`AGENT_ENGINES_ENABLED`/`OMP_PATH` config with
+  engine-aware preflight and KIRO_* gating (pure-omp runs without kiro-cli). `Session.Engine` resolves
+  per scope (default→channel→thread→/engine override) and is preserved across all session reconstructions.
+  `/engine` (slash+bang) switches engine via stop→fresh-session→restart→history-prefix replay. Usage is
+  per-engine: credits (kiro) vs USD cost (omp), never cross-summed; footer + /usage render both. Steering
+  is mirrored into a managed block in `AGENTS.md` (cross-engine) while `.kiro/steering` stays kiro-rich.
+  Product shape is M2 (single bot identity, switchable engine, single DATA_DIR).
+
+Future trigger:
+
+- If a third ACP engine appears, add another dialect profile; do not fork the agent.
+
+Verification:
+
+- `go build ./...`, `go vet`, and `go test ./acp ./channel ./bot` pass with kiro behavior unchanged at
+  each stage commit; omp dialect gets its own parse/cost/cancel tests + a gated ACP smoke.
+
+### Dynamic Agent Capacity Replaces Fixed Deployment Counts
+
+Decision:
+
+- Agent startup capacity is controlled by live host pressure, not by a deployment-time fixed count. `THREAD_AGENT_MAX=0` is the default and means no legacy thread-only hard cap; channel, thread, model-list, cron/monitor, and audit temp agents all pass through `channel.Manager` capacity checks before spawning an ACP child.
+- When capacity is constrained, the manager first reclaims idle non-active channel/thread agents. It never kills active work to make room. If resources remain constrained, the new start is refused with a localized capacity error and `/doctor` shows capacity signals.
+- Default thresholds are intentionally small-host friendly: require roughly 256 MiB free reserve plus the measured average RSS of currently live ACP agents for the next ACP child. If no live agent measurement is available yet, fall back to a 256 MiB cold-start estimate. CPU is pressured only around load1 >= 3x logical CPUs. These thresholds are guards, not exact sizing claims; the check re-runs before each start.
+- `AGENT_CAPACITY_MODE=auto` is the default. `AGENT_CAPACITY_MODE=off` is an operator escape hatch that disables the dynamic host-resource gate without disabling explicit legacy limits such as `THREAD_AGENT_MAX>0`.
+- If operators set `THREAD_AGENT_MAX>0`, that legacy cap still follows the same policy: close inactive thread agents automatically before refusal, then list the remaining working thread agents so users know to wait instead of manually closing idle agents.
+
+Context:
+
+- Deployment hosts vary widely. Requiring operators to guess a safe `THREAD_AGENT_MAX` is unfriendly and left channel agents without any global resource guard.
+- The owning layer is `channel.Manager`, because it already owns ACP lifecycle, worker maps, and idle cleanup. Bot and heartbeat adapters must remain thin.
+
+Rejected alternatives:
+
+- Starting more Discord bot processes for one token is rejected by the gateway runtime invariant.
+- Keeping a fixed thread-only cap is rejected because it underuses strong hosts and does not protect weak hosts from channel or temp agents.
+- Auto-killing active agents is rejected because it loses user work and breaks the existing capacity/cleanup safety model.
+
+Regression expectation:
+
+- Tests must prove healthy resource signals allow a start, unknown signals fall back to CPU-derived capacity, constrained capacity reclaims idle agents without evicting active work, explicit thread caps auto-close inactive thread agents before refusal, refusal messages list working threads, and `AGENT_CAPACITY_MODE=off` bypasses only the dynamic resource gate.
+
+### One-Time Reminder Updates Use The Scheduler-Owned Mutation Path
+
+Decision:
+
+- `heartbeat.CronTask.UpdateReminder` is the single mutation path for pending one-time reminders. It serializes updates with due-job selection, rejects a reminder that is already running, validates a future `next_run` when enabled, and persists through `CronStore`.
+- `bot_create_reminder` derives creator identity from authenticated local Discord context; tool arguments cannot self-assert ownership. `bot_update_reminder` is a default-enabled, non-destructive, idempotent bot-tool. It requires the exact reminder delivery target and either creator ownership or Manage Channels permission. Create and update MCP calls write pending actions; the maintenance loop applies them before scanning due jobs.
+- `/cron-list` exposes reminder pause/resume and editing through the same scheduler-owned service instead of mutating the store directly. Thread reminders remain exact-thread scoped; recurring cron jobs remain parent-channel scoped.
+- A one-time reminder is terminal after any execution attempt. The existing scheduler completion path removes it from storage, so completed reminders do not remain in `/cron-list`.
+
+Context:
+
+- Delete-and-recreate loses identity and creates an avoidable gap where no reminder exists. Direct store writes race the scheduler's due scan and can execute stale reminder data.
+- MCP requests and Discord component interactions need one authorization and race boundary rather than separate implementations.
+
+Rejected alternatives:
+
+- Adding only a delete tool and teaching the agent to recreate reminders is rejected because it is not atomic and changes reminder identity.
+- Letting MCP or bot handlers edit `cron.json` directly is rejected because `heartbeat` owns scheduler lifecycle and execution state.
+- Keeping completed one-time reminders disabled in the list is rejected because they are terminal events, not recurring job history.
+
+Regression expectation:
+
+- Tests must cover immutable-field preservation, past-time rejection, exact-target and creator/manager authorization, running-update rejection, pending-action ingestion before due selection, `/cron-list` edit controls, default-policy migration, and removal after one-shot execution.
+
+## Known Failure Patterns
+
+### Manual Thread Loses Parent Listen Mode
+
+Symptoms:
+
+- `/pause` is active on a parent channel, but an unmentioned message in a manually created thread still triggers the bot.
+- The thread message is handled as a parent-channel message instead of being routed through the thread listen policy.
+- `/doctor` and persisted parent settings show mention-only while the new thread has no creation-time listen snapshot.
+
+First checks:
+
+- `bot/handler.go` `handleThreadCreate`, `resolveThreadParent`, and `handleMessage`.
+- `channel.Manager` thread snapshot and parent pause state.
+- Discord gateway state for the thread and the `ThreadCreate` event's `ParentID`.
+- Whether a resolver failure or an empty `ThreadCreate` parent was cached as a non-thread.
+
+Root cause:
+
+- Manual `ThreadCreate` handling cached only the parent mapping; it did not capture the effective listen mode.
+- Parent resolution used the Discord REST endpoint before checking gateway state. A transient REST failure could return an empty parent, so the message bypassed thread mention gating.
+
+Fix pattern:
+
+- Resolve thread parents from `discordgo.State` first, keep REST as fallback, and never cache an empty parent from an incomplete thread event.
+- Capture the effective parent listen mode exactly once when every thread is created. Preserve that snapshot over later parent `/pause` or `/back` changes.
+- Keep parent pause as a direct mention-only fallback when no snapshot exists; thread-local overrides and snapshots retain precedence.
+
+Regression expectation:
+
+- Tests must cover manually created threads under `/pause`, state-first parent resolution without REST, immutable creation-time snapshots, and old full-listen snapshots surviving later parent mode changes.
+
+
+### Duplicate Gateway Runtime For One Bot Identity
+
+Symptoms:
+
+- One Discord prompt receives two bot replies from the same bot identity.
+- Usage/audit records for the same channel show different engines, for example Kiro credits and OMP USD, at the same time.
+- Process inspection shows more than one `kiro-discord-bot`/local test bot gateway process using the same Discord token; one may have `kiro-cli acp` while another has `omp acp`.
+
+First checks:
+
+- Process/service metadata on every host and VM that may run the bot.
+- Token identity by hash only; never print or paste token values.
+- `Session.Engine` for the affected channel/thread and `/status` effective engine.
+- Whether deploy or rollback started a replacement runtime before stopping the old runtime.
+
+Regression expectation:
+
+- Deployment docs and release handoff must state the invariant: one Discord bot token/identity maps to one online gateway runtime. Dual-engine switching happens inside one bot process through `Session.Engine`, not through parallel Kiro and OMP bot processes.
+
+
+### CWD Or Kiro Settings Pollution
+
+Symptoms:
+
+- Agent appears to understand the wrong project.
+- `.kiro/settings`, `mcp.json`, `cli.json`, or steering files are read or written under an unexpected root.
+- `/doctor` and runtime behavior disagree about the effective cwd.
+
+First checks:
+
+- `channel.Manager.ValidateCWD`
+- `internal/paths`
+- `internal/kirosettings`
+- manager `agentOptsForTarget`
+- `/doctor` output
+- startup cwd/default-cwd logs
+
+Regression expectation:
+
+- Cover `/cwd`, thread agents, cron temp agents, and project steering paths through the Manager path, not handler-local path joins.
+
+### Cron Owner And Delivery Target Drift
+
+Symptoms:
+
+- A cron job is created successfully but does not appear in `/cron-list`.
+- Manual trigger sends to the parent channel instead of the thread.
+- Scheduled execution and manual execution disagree about the target.
+
+First checks:
+
+- `heartbeat/cron.go`
+- `internal/cronpolicy`
+- `bot/cron_adapter.go`
+- stored job owner channel vs delivery thread metadata
+- `DATA_DIR/cron/<jobID>/history.jsonl`
+
+Regression expectation:
+
+- Test creation from channel and thread, `/cron-list`, manual trigger, scheduled execution, timezone, and history persistence.
+
+### Agent Produced Output But Worker Did Not Finish
+
+Symptoms:
+
+- Discord shows tool output or safe egress output, then the job remains processing.
+- The agent reports a generic Kiro internal error after a useful tool result was already delivered.
+- Worker completion, final response, and pending safe egress state disagree.
+
+First checks:
+
+- `channel/worker.go`
+- `acp/agent.go`
+- `bot/safe_egress.go`
+- `internal/botegress`
+- ACP stderr ring buffer
+- timeout/cancel paths
+
+Regression expectation:
+
+- Test delivered safe egress followed by agent error separately from true undelivered failure. Do not hide real failures just because any tool ran.
+
+
+### Timeout Owns The Terminal Reason Across ACP Shutdown
+
+Decision:
+
+- A job context timeout or explicit cancellation outranks later ACP pipe, transport, or child-process errors when selecting the user-visible terminal reason and audit `reason`.
+- Child-process exit closes the ACP transport exactly once so every pending request completes promptly. The worker keeps cancel/interrupt/stop escalation active and does not release the queue until the backend request has returned or the process has exited.
+- Every started thread, inline, or fallback job records one terminal job event plus response and usage evidence where those stores are configured. Folded progress becomes immutable after its terminal update.
+- `ASK_TIMEOUT_SEC=0` is the default and gives interactive channel, thread, fallback, and audit requests no deadline. A positive value restores the same terminal timeout/cancel/escalation contract. A2A follows the same rule through `A2A_TASK_TIMEOUT_SEC=0`.
+- Unlimited interactive/A2A execution does not weaken lifecycle or resource safety: explicit cancellation, service shutdown, backend exit, usage limits, and the dynamic agent-capacity gate still apply. Scheduled cron/monitor work keeps its separate bounded `CRON_TIMEOUT_MIN` default because repeated background work must not occupy a slot indefinitely without a user waiting on it.
+
+Context:
+
+- A request reached `ASK_TIMEOUT_SEC`, cancellation and process escalation ran, and the child process exited, but the pending ACP request stayed blocked until the stdout read loop later returned a closed-file error. That secondary error replaced the timeout in Discord, and the read-error path omitted terminal job, response, and usage audit events.
+
+Rejected alternatives:
+
+- Increasing `ASK_TIMEOUT_SEC` was rejected as a fix for this lifecycle bug because it only delays the same failure. The later unlimited-by-default policy is a UX choice made after terminal ownership was corrected, not a substitute for that correction.
+- Hiding only the closed-file text was rejected because the pending request, incomplete audit trail, and duplicate terminal race would remain.
+- Releasing the worker queue immediately at the deadline was rejected because the backend could still be running; it would disable escalation and allow overlapping work on one agent.
+
+Regression expectation:
+
+- ACP tests must prove process exit unblocks an in-flight asynchronous prompt with `ErrAgentProcessExited` and leaves agent state stopped.
+- Worker tests must prove a timeout followed by a read/process error remains timeout, emits one terminal audit sequence, does not expose the secondary transport cause to Discord, and rejects late completion/progress updates.
+
+### Unlimited Agent Turn Remains Live But Loses Effective Progress
+
+Symptoms:
+
+- A folded progress card keeps updating, but `Latest` shows isolated word fragments rather than a readable activity description.
+- Tool-call count is unusually high or no tool has run recently, yet the card gives no indication whether the agent is still reasoning or which operator controls are safe.
+
+Decision:
+
+- ACP `agent_thought_chunk` notifications are streamed deltas, not complete messages. Preserve the optional message identity, accumulate deltas in a bounded UTF-8 buffer, and reset that buffer on a new identified thought, tool activity, plan update, or subagent update.
+- Folded cards refresh periodically while a request remains active. They show the latest tool-activity age, warn after 15 minutes without tool activity, warn at 100 tool calls, and point to `/cancel` plus `/interrupt`.
+- These diagnostics never auto-cancel work. An unlimited interactive task remains unlimited until the agent finishes, the user cancels or interrupts it, the service shuts down, or the backend exits.
+
+Rejected alternatives:
+
+- Restoring a default timeout or tool-call budget was rejected because it would silently undo the unlimited-runtime contract and can terminate valid long work.
+- Rendering every thought delta as a complete status was rejected because ACP explicitly streams partial text.
+- Unbounded accumulation was rejected because a long reasoning stream would retain memory indefinitely.
+
+Regression expectation:
+
+- ACP parsing preserves thought text and optional message identity.
+- Folded runtime-path tests prove chunk reconstruction, semantic-boundary reset, bounded valid UTF-8, periodic stale-activity refresh, localized controls, and no automatic terminal transition.
+
+### Completed Job Retains Processing Reactions
+
+Symptoms:
+
+- An inline or thread job sends its final response and records `agent_job_completed`, but the source message still shows `🔄`, `🔁`, `💭`, `⚙️`, or another progress reaction beside the terminal reaction.
+- A WebShare prompt gains `⏳` after the worker has already switched to a running reaction.
+- Reaction REST failures leave no evidence, so a missing or stale terminal indicator looks like unfinished agent work.
+
+First checks:
+
+- `channel/reaction.go`: every job must use one serialized reaction state machine; do not issue independent remove/add pairs from callbacks.
+- `channel/worker.go`: inline, thread, fallback, timeout, read-error, cancellation, and delivery-failure paths must share the same per-job state.
+- `channel/manager.go` and `bot/handler.go`: queued-reaction ownership must be established before worker enqueue and rolled back when enqueue fails.
+- `bot_audit_events`: compare `agent_job_completed` or `agent_job_failed` with raw gateway reaction ordering before concluding that the agent is still active.
+
+Regression expectation:
+
+- Runtime-path tests must delay a progress-reaction add across completion and prove that only the terminal reaction remains.
+- Terminal reconciliation must retry transient cleanup, log unresolved REST failures, and reject late callback transitions.
+- Remote A2A jobs must not treat an origin runtime message ID as a local Discord reaction target.
+- Delivery failure may intentionally retain `❌` plus one classified hint reaction; no processing reaction may coexist with that terminal pair.
+
+### Engine-Scoped Model Leakage
+
+Symptoms:
+
+- A channel or thread works on one engine, then fails after switching to another engine with an unavailable model error.
+- Kiro receives an OMP-only model such as `openai-codex/gpt-5.6-luna` after `/engine kiro` or `/reset`.
+- Creating or reopening a thread repeatedly fails until the parent channel runs `/model <kiro-model>` again.
+
+First checks:
+
+- `channel/engine.go`: `/engine` must clear persisted `Session.Model` when changing engine.
+- `channel/manager.go`: channel/thread startup must validate or clear persisted startup models before `acp.StartAgent`.
+- `channel/manager.go`: thread spawn model precedence is default → parent channel → thread override → explicit command override.
+- `acp/dialect.go`: Kiro passes model at launch; OMP selects model via `session/set_config_option`.
+
+Regression expectation:
+
+- Test channel and thread engine switches clear persisted model and session reuse state.
+- Test startup clears an unavailable persisted Kiro model and starts without `--model`.
+- Test OMP startup retries without a configured model when `session/set_config_option` reports the model unavailable.
+- Test thread engine overrides do not inherit or clear the parent channel's model from another engine.
+- Test explicit `/model` startup failures remain user-visible instead of falling back silently.
+
+### MCP Tool Used For Normal Replies
+
+Symptoms:
+
+- Agent calls `bot_send_message`, `discord_send_message`, or `discord_reply_message` for a normal final answer.
+- Message lands in the wrong channel/thread.
+- Long content fails with Discord 400 because a tool path skipped shared splitting.
+
+First checks:
+
+- `.kiro/steering/discord-mcp.md`
+- `cmd/mcp-discord`
+- `mcpproxy`
+- `internal/botmcp`
+- `internal/botegress`
+- `internal/discordfmt`
+
+Regression expectation:
+
+- Normal replies should flow through the bot delivery path. Tool write paths remain available when the task needs Discord side effects, but they must preserve their owning semantics: `bot_*` safe egress uses redaction/sanitization/queue/audit; `discord_*` direct REST tools avoid redaction/sanitization while keeping policy, splitting, mention suppression, and error handling.
+
+### Multi-Bot Mention Confusion
+
+Symptoms:
+
+- A bot answers a prompt intended for another bot.
+- Bots ask each other follow-up questions instead of completing the user's task.
+- Thread mode changes who responds.
+- Peer discovery logs look correct at startup but behavior differs in a channel or thread.
+- Agent prompt lists guild-wide bots as same-channel `peer_bot` entries or retains a peer after its target permissions are revoked.
+
+First checks:
+
+- `bot/peers.go`
+- mention parsing in `bot/handler.go`
+- `BOT_PEERS`
+- startup `user_peers` / `role_only_peers` logs
+- channel and thread member visibility
+- prompt mention refs and persisted worker/session mention refs
+- `docs/listen-mode-matrix.md`
+
+Regression expectation:
+
+- Guild discovery remains a catalog only. Cover direct human mention, bot-only mention, mixed mentions, channel mode, thread mode, role-only peers, effective target permission denial, permission revocation after a cached check, and stale session/dynamic mention ref removal. A peer without current target view and response permissions must not appear in agent prompt context or render as an allowed mention. Do not make bot-to-bot coordination a hidden side effect.
+
+#### Human Conversation Leases Extend A Turn, Not Authority
+
+Decision:
+
+- Full-listen ignores a human message that starts with another human's structured mention or replies to another human unless the message also explicitly mentions this bot.
+- Mention-only still requires explicit activation to start a conversation. After activation, a runtime-only 10-minute sliding participant lease permits that actor's unmentioned follow-ups; replying to a Discord-confirmed agent final response may add another actor.
+- An active bot task thread uses a 10-minute sliding room lease so another human may join without a mention. `/pause`, runtime/agent cleanup, thread archive/delete, or inactivity closes the applicable lease.
+
+Context:
+
+- Shared-channel users commonly address each other with leading mentions or Discord replies. Treating those messages as agent work makes the bot interrupt human conversation and consumes tokens.
+- Requiring every participant to mention the bot on every follow-up makes legitimate group collaboration unnatural.
+
+Rejected alternatives:
+
+- Sending every message to the ACP agent for an answer/no-answer classification was rejected because input context and inference cost are already incurred before the decision.
+- A channel-wide lease that admits every human in a shared parent channel was rejected because unrelated conversation would become agent work.
+- Raw `@name` parsing, unresolved `<@...>` text, and per-message member REST lookup were rejected in favor of Discord's structured mentions and tracked delivered message IDs.
+
+Current scope:
+
+- Lease admission changes queue eligibility only. Each admitted message retains its own Discord actor for command authorization, confirmations, MCP policy, usage, and audit; no participant inherits the activator's authority.
+- Leading-human and reply-to-human intent guards override participant and room leases. An explicit self mention overrides those guards.
+- Lease state and tracked response IDs are content-free, bounded by the lease TTL, and intentionally not persisted across runtime restart.
+
+Regression expectation:
+
+- Cover leading standard/nickname human mentions, explicit self-mention override, human reply suppression, participant renewal/expiry, tracked reply joining, untracked reply rejection, room joining, `/pause` clearing, archive/delete cleanup, Discord-delivery-only reply anchors, and content-free `/doctor` output.
+
+#### Discord Bot Mentions Are Notification-Only; A2A Owns Delegation
+
+Decision:
+
+- Bot-authored Discord messages never enter agent job ingress, regardless of thread state, mentions, reactions, peer catalog membership, or target permissions. Explicitly enabled tagged webhooks remain a separate, earlier-gated ingress path.
+- Peer mention references are only for an explicitly human-requested visible notification. A Discord mention does not delegate work or trigger the peer. Cross-runtime delegation, review, comparison, and collaboration must use A2A task state, policy, audit, deduplication, and quotas.
+
+Context:
+
+- For this incident, the delegator runtime is the bot/channel runtime that initiated the original A2A task, and the executor runtime is the peer that handled it. In a production Discord thread, the task had already completed when both runtimes began accepting the other bot's Discord result mention as a fresh job.
+- Both agents repeatedly wrote acknowledgements such as "No reply" or "ending the loop", but each final answer still rendered an allowed mention to the other bot. The completed thread origin kept the result gate open, producing an unbounded ping-pong loop.
+- Prompt wording and enqueue-time peer revocation were not safety boundaries. Worker-time suppression could close ordinary final delivery, but the ACP job could still use exposed pure `discord_*` MCP tools to resolve and send a bot mention.
+- Adding a hidden per-job authorization cap to `mcp-discord` was rejected because that server intentionally preserves pure Discord REST semantics. Accepting bot-authored Discord jobs therefore could not provide an end-to-end non-recursion guarantee without violating an existing architecture boundary.
+
+Rejected alternatives:
+
+- Content filters for "No reply", punctuation, empty acknowledgements, or loop-related wording were rejected because arbitrary model text can still mention a peer.
+- Cooldowns, per-thread counters, duplicate-text detection, and hop metadata were rejected because they delay or hide the loop while preserving a second, weaker coordination protocol.
+- Known-peer checks, completed-origin checks, terminal prompt instructions, and `Job.Handoff` mention suppression were rejected because direct Discord MCP writes remain an independent egress path.
+- Removing or weakening pure `discord_*` tools was rejected; A2A already owns authenticated, policy-gated cross-runtime work.
+
+Regression expectation:
+
+- A bot-authored message that mentions this bot in a completed thread must cause no origin lookup, reaction, queue entry, ACP turn, bot-tools target-state write, or Discord reply.
+- Tagged webhook ingress must remain separately gated before the generic bot-authored guard. Human messages and A2A tasks must retain their existing paths.
+- No `Job.Handoff`, `bot_handoff` source, or bot-result acceptance gate may recreate Discord mentions as a delegation protocol.
+
+### A2A Receiver Consent Versus Sender Delegation
+
+Symptoms:
+
+- `bot_a2a_trust_peer` on the receiver says a peer may delegate into the channel, but `bot_a2a_delegate` on the sender returns `unauthorized_target`.
+- `bot_a2a_peers` shows the receiver runtime online and inbound-allowed, but `peerPolicy.outboundDelegateTargets` is empty.
+- Direct human requests to delegate feel blocked by an extra sender-side setup step, while cron or remote A2A delegation still needs durable policy.
+
+First checks:
+
+- Sender channel policy `delegate_targets`: durable outbound authorization for scheduled, cron, remote A2A, or recurring delegation.
+- Bot-tools target state `source` and `remote_a2a`: direct `message`, `thread`, and slash `/a2a ask` may use an ephemeral one-shot runtime target; `cron` and `remote_a2a` must fail closed without persistent `delegate_targets`.
+- Audit metadata `authorization_mode` and `persistent_delegate_target` on `a2a_task_send_requested`.
+
+Regression expectation:
+
+- Cover direct human one-shot delegation without mutating `delegate_targets`, plus cron/remote rejection without persistent outbound policy.
+
+### Release Artifact Or Runtime Version Mismatch
+
+Symptoms:
+
+- Host service is active but still running an old binary.
+- Local build was deployed when the user asked for the GitHub-built artifact.
+- Different hosts run different versions after a release.
+
+First checks:
+
+- GitHub release/tag identity
+- downloaded artifact name, architecture, and checksum when available
+- service unit or launchd plist executable path
+- startup version banner
+- `/doctor`
+- journal/launchd logs
+
+Regression expectation:
+
+- Deployment handoff must report each target separately and include artifact identity plus runtime version evidence.
+
+
+### macOS TMPDIR Go Module Cache Preflight Failure
+
+Symptoms:
+
+- `scripts/release-preflight.sh` fails during `go test ./...`.
+- Errors say `no required module provides package ...` for dependencies already listed in `go.mod`.
+- The same `go test ./...` passes outside the script or passes when using `/tmp` for `GOMODCACHE`.
+
+Cause:
+
+- macOS per-app `TMPDIR` under `/var/folders/...` can produce a bad release-preflight module cache state.
+- The failure is cache/environment related, not a missing dependency or `go.mod` problem.
+
+Fix:
+
+- Prefer a stable cache base for release preflight: `TMP_BASE=/tmp scripts/release-preflight.sh`.
+- The preflight script should normalize `/var/folders/...` `TMPDIR` to `/tmp` unless `TMP_BASE`, `GOCACHE`, or `GOMODCACHE` are explicitly set.
+
+### MCP Server Binary Installed As Main Bot
+
+Symptoms:
+
+- `mcp-discord` or another MCP server process starts a full `kiro-discord-bot` runtime instead of a stdio MCP server.
+- Process tree shows recursion such as `kiro-discord-bot -> kiro-cli -> kiro-cli-chat -> mcp-discord-server -> kiro-cli`.
+- The same Discord `message_create` raw event appears multiple times with identical payload hashes, and one user message is enqueued/answered multiple times.
+- Memory climbs quickly and OOM kills `kiro-cli-chat` or the service after an agent uses the MCP server.
+
+First checks:
+
+- Compare release artifact binary hashes on the host: the main bot, `mcp-discord`, and `mcp-media` must be distinct; compatibility paths such as `mcp-discord-server` and `mcp-media-server` must match their corresponding MCP binary, never the main bot.
+- Read the active MCP config (`KIRO_MCP_CONFIG`) and verify each command path points to the matching MCP binary.
+- Inspect process ancestry after startup and after a lightweight MCP initialize smoke; MCP servers must not spawn a new full bot or gateway listener.
+- Check `discord_events` and `bot_audit_events` for duplicate counts grouped by `message_id` after restart.
+
+Regression expectation:
+
+- Deployment handoff must include per-binary checksums for the main bot and MCP binaries, plus process-tree evidence that MCP server commands do not recurse into another bot runtime.
+
+### User-Visible Timestamp Shows Wrong Timezone
+
+Symptoms:
+
+- Cron thread title shows UTC or server-local time instead of the configured `CRON_TIMEZONE`.
+- `/cron-list` last_run/next_run times do not match the user's expected timezone.
+- Cron execution separator lines in threads use a different timezone than the schedule.
+
+First checks:
+
+- `bot/cron_adapter.go`: all `time.Now().Format(...)` must use `.In(loc)`.
+- `bot/handler_cron.go`: `buildCronCard` must receive and apply a `*time.Location`.
+- `heartbeat/cron.go`: history display must use `.In(c.location)`.
+- `CRON_TIMEZONE` env var value and whether it was loaded correctly at startup.
+- `/doctor` runtime overview.
+
+Root cause pattern:
+
+- `time.Now().Format("01/02 15:04")` uses the process-local timezone (often UTC on servers), not the user-configured `CRON_TIMEZONE`.
+- `time.Parse(time.RFC3339, ...)` preserves the stored offset but does not convert to the display timezone — correct only by accident when the writer and reader use the same location.
+
+Fix pattern:
+
+- Always call `.In(loc)` before `.Format(...)` for any user-visible timestamp.
+- Obtain location from `CRON_TIMEZONE` via the shared Bot helper (`cronLocationOrLocal`) or `c.location` inside CronTask.
+- Do not rely on RFC3339 offset preservation as a substitute for explicit timezone conversion.
+
+Regression expectation:
+
+- All user-visible time outputs in cron/thread/slash responses must show in `CRON_TIMEZONE`.
+- Test with a non-UTC `CRON_TIMEZONE` to catch implicit local-time bugs.
+
+### Discord Gateway Session Wedged While Process Stays Alive
+
+Symptoms:
+
+- Bot process remains active under systemd/launchd/Docker, but Discord users get no response.
+- Service manager does not restart because the process never exits.
+- Discord Gateway WebSocket heartbeat/session is stale, but discordgo does not surface a fatal error or complete automatic reconnect.
+
+First checks:
+
+- `/doctor` Gateway watchdog section: heartbeat ACK age, stale threshold, reconnect attempts, last reconnect error.
+- Service logs for `[discord-gateway] stale gateway detected`, recovery attempts, and process-manager restart.
+- Confirm there is still exactly one gateway runtime for the Discord token before testing replies.
+
+Fix pattern:
+
+- Detect Gateway health from Discord heartbeat ACK freshness, not from user message traffic.
+- Let `heartbeat.GatewayTask` own stale detection and escalation through `GatewayDeps`; keep discordgo session operations inside `bot`.
+- On stale Gateway, close and reopen the Discord session once per watchdog attempt, wait for `Open()` to return, and reset state on Ready/Resumed handlers.
+- After repeated failed reconnects, exit non-zero so the process manager restarts the bot. Do not call `systemctl` from inside the bot.
+- On systemd hosts, prefer `Type=notify` + `WatchdogSec`; the bot should send `READY=1` after Gateway open and `WATCHDOG=1` only while Gateway heartbeat ACKs are fresh.
+
+- Tests must cover fresh heartbeat no-op, stale ACK reconnect, repeated recovery failure escalation, disabled watchdog no-op, and `/doctor` Gateway status output.
+- Deployment docs must keep a restart policy example beside the default-on Gateway watchdog env vars.
+
+### Deployment Stops Active Agent Work Without A Terminal Discord State
+
+Symptoms:
+
+- A progress card remains in a running state after a service deployment or host restart.
+- Audit history contains `agent_job_started` and tool events but no `agent_job_completed` or `agent_job_failed`.
+- Partial tool side effects remain even though no final agent response was delivered.
+
+Root cause pattern:
+
+- The process stops workers and ACP children before the active callback writes Discord, reaction, usage, and audit terminal state.
+- In-memory progress message ownership is lost on process exit, so a new process cannot identify the stale card.
+
+Fix pattern:
+
+- `channel.Manager` owns shutdown ordering: stop accepting work, terminalize queued and active jobs through `Worker`, then stop ACP processes, then close stores.
+- Persist only the minimum recovery identifiers for accepted jobs. Remove a record only after terminal handling succeeds under the job's Discord-egress policy; retain it for restart reconciliation when required delivery fails.
+- After Discord Gateway startup, reconcile leftover records as interrupted. Never replay the prompt because prior tool calls may already have caused side effects.
+- Gate deployments with `scripts/deployment-drain-check.sh` and give the service manager enough stop time for Discord and audit finalization.
+
+Rejected shortcuts:
+
+- Increasing ACP process kill delay does not create a terminal callback or recover progress ownership.
+- Editing one known stale Discord message does not fix future deployments.
+- Automatically replaying interrupted prompts can duplicate writes, uploads, notifications, or other side effects.
+- Deleting the recovery journal to force a deployment hides accepted work and is not a valid drain.
+
+Regression expectation:
+
+- Graceful shutdown rejects new work, terminalizes active and queued work, reconciles source reactions, and records a reason-coded terminal audit event before agent stop.
+- Process-restart reconciliation terminalizes persisted progress without invoking an agent or replaying a prompt.
+- The recovery journal contains no prompt, attachment, CWD, token, or tool payload and is removed when no accepted jobs remain.
+
+## Architecture Decision Checklist
+
+Before implementing a structural change, answer:
+
+1. Is the change solving the root problem or only suppressing a symptom?
+2. Which layer owns the concern today?
+3. Which existing helper or policy would be bypassed by the easy fix?
+4. What current limitation should be documented instead of patched around?
+5. What future issue should own larger architecture work?
+6. What regression test proves the chosen boundary?
+7. What evidence would make this decision wrong later?
+
+If these answers are unclear, stop at a design proposal instead of editing code.
+
+## Regression Test Standard
+
+Every recurring failure should leave a test or an explicit reason why a runtime-only verification is the best available guard.
+
+A good regression test:
+
+- Exercises the runtime path, not just a new private helper.
+- Covers the original failure symptom and at least one nearby edge case.
+- Proves the shared helper or policy layer is used.
+- Fails clearly when ownership, target, or policy is wrong.
+- Avoids real Discord, secrets, or local machine paths unless explicitly marked as integration-only.
+
+## Handoff Standard For Known Failures
+
+When closing a fix for a known failure pattern, include:
+
+- the failure pattern name
+- the root cause layer
+- the rejected shortcut
+- the shared helper or policy used
+- the regression test or runtime signal
+- whether docs, steering, and i18n changed
+- whether a larger architecture issue remains out of scope

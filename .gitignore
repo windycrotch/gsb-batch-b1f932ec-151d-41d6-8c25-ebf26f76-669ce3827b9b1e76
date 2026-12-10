@@ -1,0 +1,16 @@
+.env
+.env.local
+data/
+/mcp-discord
+/mcp-discord-server
+kiro-discord-bot
+kiro-discord-bot-local
+data-local/
+/mcp-media
+/mcp-media-server
+logs/
+dist/
+.tmp/
+*/kiro-agent-runtime/
+/bin/
+node_modules/
