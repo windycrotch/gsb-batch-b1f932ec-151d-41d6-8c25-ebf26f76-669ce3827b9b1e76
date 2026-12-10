@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	walletdto "twitter_clone/internal/modules/wallet/dto"
@@ -18,10 +19,26 @@ type Repository interface {
 
 type WalletRepository struct {
 	db *pgxpool.Pool
+	// schemaOnce makes the repository self-provision the wallet schema on the
+	// first transfer/page use when the server bootstrap path (or a test
+	// setup) has not run EnsureSchema yet. The DDL is idempotent.
+	schemaOnce sync.Once
 }
 
 func NewWalletRepository(db *pgxpool.Pool) *WalletRepository {
-	return &WalletRepository{db}
+	return &WalletRepository{db: db}
+}
+
+// ensureSchemaOnce runs the idempotent schema provisioning at most once per
+// repository instance. Errors are intentionally not returned here: the
+// subsequent SQL statements surface any real database problem with a clear
+// AppError; production boot already calls EnsureSchema and fatals on failure.
+func (r *WalletRepository) ensureSchemaOnce() {
+	r.schemaOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = r.EnsureSchema(ctx)
+	})
 }
 
 // GetBalance returns current balance
@@ -118,7 +135,7 @@ func (r *WalletRepository) GetLedgerEntries(userID int64, limit, offset int) ([]
 		SELECT id, user_id, related_user_id, amount, entry_type, meta, created_at
 		FROM ledger_entries
 		WHERE user_id=$1
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, id DESC
 		LIMIT $2 OFFSET $3`, userID, limit, offset)
 	if err != nil {
 		return nil, apperror.DB("failed to query ledger entries", err)

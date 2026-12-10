@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"log"
 	internalMiddleware "twitter_clone/internal/middleware"
 	"twitter_clone/internal/modules/auth"
@@ -100,6 +101,11 @@ func RegisterRoutes(e *echo.Echo, db *pgxpool.Pool) {
 
 	// wallet
 	walletRepo := wallet.NewWalletRepository(db)
+	// Ensure the wallet/ledger/transfer tables and the idempotency indexes
+	// exist. Idempotent; the canonical DDL is migrations/000002_wallet_transfer.up.sql.
+	if appErr := walletRepo.EnsureSchema(context.Background()); appErr != nil {
+		log.Fatalf("failed to ensure wallet schema: %v", appErr)
+	}
 	walletService := wallet.NewWalletService(walletRepo)
 	walletHandler := wallet.NewWalletHandler(walletService)
 

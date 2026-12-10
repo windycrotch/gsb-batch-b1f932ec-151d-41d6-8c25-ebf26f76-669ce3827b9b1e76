@@ -37,8 +37,9 @@ type LedgerEntry struct {
 
 // LedgerRes represents a paginated list of ledger entries
 type LedgerRes struct {
-	Total   int64         `json:"total" example:"2"`
-	Entries []LedgerEntry `json:"entries"`
+	Total      int64         `json:"total" example:"2"`
+	Entries    []LedgerEntry `json:"entries"`
+	NextCursor string        `json:"next_cursor,omitempty" example:"MTcwMDAwMDAwMDAwMDAwMHw="`
 }
 
 //
@@ -65,9 +66,18 @@ type TransferReq struct {
 	ToUserID     int64  `json:"to_user_id" example:"123"`
 	Amount       int64  `json:"amount" example:"100000"`
 	CurrencyCode string `json:"currency_code" example:"COIN"` // الزامی
+	// IdempotencyKey is optional. When omitted, the server deduplicates
+	// identical (from,to,amount,currency) requests within a short window.
+	// When supplied (or sent as the Idempotency-Key header), the key is the
+	// idempotency identity and retries with the same key apply once.
+	IdempotencyKey string `json:"idempotency_key,omitempty" example:"8f14e45fceea167a"`
 }
 
 // TransferRes — پاسخ موفق انتقال
 type TransferRes struct {
-	Message string `json:"message" example:"Transfer successful"`
+	Message    string `json:"message" example:"Transfer successful"`
+	TransferID int64  `json:"transfer_id,omitempty" example:"42"`
+	// Duplicated is true when the request was an idempotent replay and no new
+	// transfer or ledger pair was created.
+	Duplicated bool `json:"duplicated,omitempty" example:"false"`
 }
