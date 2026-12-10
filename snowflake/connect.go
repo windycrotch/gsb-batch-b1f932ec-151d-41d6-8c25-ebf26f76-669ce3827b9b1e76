@@ -13,6 +13,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	homedir "github.com/mitchellh/go-homedir"
 	"github.com/pkg/errors"
@@ -21,109 +23,230 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
+
+	"github.com/turbot/steampipe-plugin-snowflake/snowflake/session"
 )
 
-func connect(ctx context.Context, d *plugin.QueryData) (*sql.DB, error) {
+// cacheKey is the ConnectionCache key (the SDK namespaces it per connection).
+const cacheKey = "snowflake"
 
-	// have we already created and cached the session?
-	cacheKey := "snowflake"
-	if cachedData, ok := d.ConnectionCache.Get(ctx, cacheKey); ok {
-		return cachedData.(*sql.DB), nil
-	}
+// connectInflight coalesces concurrent cache misses for the same plugin
+// connection so that a burst of first queries creates a single ManagedConnection
+// and performs a single initial OAuth token exchange. The Manager itself
+// coalesces runtime token refreshes (see session.Manager).
+var connectInflight sync.Map // string -> *connectCall
 
-	config := GetConfig(d.Connection)
-	var account, user, password, oauthAccessToken, privateKeyPath, privateKey, privateKeyPassphrase, region, role, oauthEndpoint, oauthClientSecret, oauthClientID, oauthRefreshToken, oauthRedirectURL, database, schema, warehouse string
-	var browserAuth bool
+type connectCall struct {
+	done chan struct{}
+	mgr  *session.Manager
+	err  error
+}
+
+// openSnowflakeDB is an indirection over sql.Open with the real Snowflake
+// driver. Tests override it to inject the hermetic fake driver.
+var openSnowflakeDB = func(dsn string) (*sql.DB, error) {
+	return sql.Open("snowflake", dsn)
+}
+
+// connectionParams is the resolved string/bool form of snowflakeConfig used to
+// build DSNs and OAuth requests.
+type connectionParams struct {
+	account              string
+	user                 string
+	password             string
+	browserAuth          bool
+	privateKeyPath       string
+	privateKey           string
+	privateKeyPassphrase string
+	oauthAccessToken     string
+	oauthClientID        string
+	oauthClientSecret    string
+	oauthEndpoint        string
+	oauthRedirectURL     string
+	oauthRefreshToken    string
+	region               string
+	role                 string
+	database             string
+	schema               string
+	warehouse            string
+}
+
+func resolveConnectionParams(config snowflakeConfig) connectionParams {
+	p := connectionParams{}
 	if config.Account != nil {
-		account = *config.Account
+		p.account = *config.Account
 	}
 	if config.User != nil {
-		user = *config.User
+		p.user = *config.User
 	}
 	if config.Password != nil {
-		password = *config.Password
+		p.password = *config.Password
 	}
 	if config.BrowserAuth != nil {
-		browserAuth = *config.BrowserAuth
+		p.browserAuth = *config.BrowserAuth
 	}
 	if config.PrivateKeyPath != nil {
-		privateKeyPath = *config.PrivateKeyPath
+		p.privateKeyPath = *config.PrivateKeyPath
 	}
 	if config.PrivateKey != nil {
-		privateKey = *config.PrivateKey
+		p.privateKey = *config.PrivateKey
 	}
 	if config.PrivateKeyPassphrase != nil {
-		privateKeyPassphrase = *config.PrivateKeyPassphrase
+		p.privateKeyPassphrase = *config.PrivateKeyPassphrase
 	}
 	if config.Region != nil {
-		region = *config.Region
+		p.region = *config.Region
 	}
 	if config.Role != nil {
-		role = *config.Role
+		p.role = *config.Role
 	}
 	if config.OAuthEndpoint != nil {
-		oauthEndpoint = *config.OAuthEndpoint
+		p.oauthEndpoint = *config.OAuthEndpoint
 	}
 	if config.OAuthClientSecret != nil {
-		oauthClientSecret = *config.OAuthClientSecret
+		p.oauthClientSecret = *config.OAuthClientSecret
 	}
 	if config.OAuthClientID != nil {
-		oauthClientID = *config.OAuthClientID
+		p.oauthClientID = *config.OAuthClientID
 	}
 	if config.OAuthRefreshToken != nil {
-		oauthRefreshToken = *config.OAuthRefreshToken
+		p.oauthRefreshToken = *config.OAuthRefreshToken
 	}
 	if config.OAuthRedirectURL != nil {
-		oauthRedirectURL = *config.OAuthRedirectURL
+		p.oauthRedirectURL = *config.OAuthRedirectURL
 	}
 	if config.OAuthAccessToken != nil {
-		oauthAccessToken = *config.OAuthAccessToken
+		p.oauthAccessToken = *config.OAuthAccessToken
 	}
 	// TODO - Required to query general tables through steampipe
 	// if config.Database != nil {
-	// 	database = *config.Database
+	// 	p.database = *config.Database
 	// }
 	// if config.Schema != nil {
-	// 	schema = *config.Schema
+	// 	p.schema = *config.Schema
 	// }
 	if config.Warehouse != nil {
-		warehouse = *config.Warehouse
+		p.warehouse = *config.Warehouse
+	}
+	return p
+}
+
+// connect returns the cached resilient session manager for the connection,
+// creating it on first use. All table hydrates call this and then invoke
+// Manager.QueryContext; the manager handles token-expiry recovery, refresh
+// deduplication and cancellation-safe pooling.
+func connect(ctx context.Context, d *plugin.QueryData) (*session.Manager, error) {
+	// Have we already created and cached the session?
+	if cachedData, ok := d.ConnectionCache.Get(ctx, cacheKey); ok {
+		if mgr, ok := cachedData.(*session.Manager); ok {
+			return mgr, nil
+		}
+		// Unexpected cached value (e.g. from an older plugin version); drop it
+		// and rebuild rather than type-asserting blindly.
+		d.ConnectionCache.Delete(ctx, cacheKey)
 	}
 
+	flightKey := cacheKey
+	if d.Connection != nil && d.Connection.Name != "" {
+		flightKey = d.Connection.Name + "/" + cacheKey
+	}
+
+	for {
+		actual, loaded := connectInflight.LoadOrStore(flightKey, &connectCall{done: make(chan struct{})})
+		call := actual.(*connectCall)
+		if loaded {
+			select {
+			case <-call.done:
+				if call.err != nil {
+					return nil, call.err
+				}
+				return call.mgr, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		// We are the leader for this connection's cold start.
+		mgr, err := buildManagedConnection(ctx, d)
+		call.mgr = mgr
+		call.err = err
+		close(call.done)
+		connectInflight.Delete(flightKey)
+		return mgr, err
+	}
+}
+
+// buildManagedConnection resolves config, performs the initial OAuth token
+// exchange when a refresh token is configured, constructs the resilient
+// manager and stores it in the connection cache.
+func buildManagedConnection(ctx context.Context, d *plugin.QueryData) (*session.Manager, error) {
+	config := GetConfig(d.Connection)
+	p := resolveConnectionParams(config)
+
+	initialToken := p.oauthAccessToken
+	var refresher session.TokenRefresher
+
+	// Preserve the historical behavior: when an OAuth refresh token is
+	// configured, exchange it once up front so a bad refresh credential fails
+	// connection setup (and is not cached) instead of failing every query.
 	if config.OAuthRefreshToken != nil {
-		accessToken, err := GetOauthAccessToken(oauthEndpoint, oauthClientID, oauthClientSecret, GetOauthData(oauthRefreshToken, oauthRedirectURL))
+		accessToken, err := GetOauthAccessTokenWithContext(ctx, p.oauthEndpoint, p.oauthClientID, p.oauthClientSecret, GetOauthData(p.oauthRefreshToken, p.oauthRedirectURL))
 		if err != nil {
 			return nil, fmt.Errorf("could not retreive access token from refresh token: %w", err)
 		}
-		oauthAccessToken = accessToken
+		initialToken = accessToken
+
+		endpoint := p.oauthEndpoint
+		clientID := p.oauthClientID
+		clientSecret := p.oauthClientSecret
+		refreshData := GetOauthData(p.oauthRefreshToken, p.oauthRedirectURL)
+		refresher = func(refreshCtx context.Context) (string, error) {
+			return GetOauthAccessTokenWithContext(refreshCtx, endpoint, clientID, clientSecret, refreshData)
+		}
 	}
 
-	dsn, err := DSN(ctx,
-		account,
-		user,
-		password,
-		browserAuth,
-		privateKeyPath,
-		privateKey,
-		privateKeyPassphrase,
-		oauthAccessToken,
-		region,
-		role,
-		database,
-		schema,
-		warehouse,
+	establish := func(establishCtx context.Context, accessToken string) (session.QueryExecutor, error) {
+		dsn, err := DSN(establishCtx,
+			p.account,
+			p.user,
+			p.password,
+			p.browserAuth,
+			p.privateKeyPath,
+			p.privateKey,
+			p.privateKeyPassphrase,
+			accessToken,
+			p.region,
+			p.role,
+			p.database,
+			p.schema,
+			p.warehouse,
+		)
+		if err != nil {
+			plugin.Logger(ctx).Error("DSN", "could not build DSN for snowflake connection", err)
+			return nil, fmt.Errorf("could not build DSN for snowflake connection: %w", err)
+		}
+
+		db, err := openSnowflakeDB(dsn)
+		if err != nil {
+			return nil, fmt.Errorf("could not open snowflake database: %w", err)
+		}
+		return db, nil
+	}
+
+	mgr := session.New(establish,
+		session.WithInitialToken(initialToken),
+		session.WithTokenRefresher(refresher),
+		session.WithAuthClassifier(classifySnowflakeAuthError),
+		// Bound the shared recovery so a hung OAuth endpoint returns an
+		// explicit error instead of pinning queries indefinitely.
+		session.WithRecoveryTimeout(15*time.Second),
 	)
-	if err != nil {
-		plugin.Logger(ctx).Error("DSN", "could not build DSN for snowflake connection", err)
-		return nil, fmt.Errorf("could not build DSN for snowflake connection: %w", err)
-	}
 
-	db, err := sql.Open("snowflake", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("could not open snowflake database: %w", err)
+	if err := d.ConnectionCache.Set(ctx, cacheKey, mgr); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("could not cache snowflake connection: %w", err)
 	}
-	_ = d.ConnectionCache.Set(ctx, cacheKey, db)
-	return db, nil
+	return mgr, nil
 }
 
 func DSN(ctx context.Context, account, user,
@@ -257,32 +380,52 @@ func GetOauthRequest(dataContent io.Reader, endPoint, clientId, clientSecret str
 
 }
 
+// GetOauthAccessToken exchanges a refresh token for an access token using a
+// background context and a bounded HTTP client. It preserves the original
+// exported signature; new callers (and the recovery path) should use
+// GetOauthAccessTokenWithContext.
 func GetOauthAccessToken(
 	endPoint,
 	client_id,
 	client_secret string,
 	data url.Values) (string, error) {
 
-	client := &http.Client{}
-	request, err := GetOauthRequest(strings.NewReader(data.Encode()), endPoint, client_id, client_secret)
+	return GetOauthAccessTokenWithContext(context.Background(), endPoint, client_id, client_secret, data)
+}
+
+// GetOauthAccessTokenWithContext performs the OAuth refresh-token exchange
+// honoring ctx. The HTTP client has a 30s overall timeout as a backstop even
+// if the caller context is unbounded.
+func GetOauthAccessTokenWithContext(
+	ctx context.Context,
+	endPoint,
+	clientID,
+	clientSecret string,
+	data url.Values) (string, error) {
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	request, err := GetOauthRequest(strings.NewReader(data.Encode()), endPoint, clientID, clientSecret)
 	if err != nil {
 		return "", fmt.Errorf("oauth request returned error: %w", err)
 	}
+	request = request.WithContext(ctx)
 
-	var result Result
-
+	client := &http.Client{Timeout: 30 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {
 		return "", fmt.Errorf("response status returned error: %w", err)
 	}
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != 200 {
 		return "", fmt.Errorf("response status code: %s: %s", strconv.Itoa(response.StatusCode), http.StatusText(response.StatusCode))
 	}
-	defer func() { _ = response.Body.Close() }()
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
 		return "", fmt.Errorf("response body was not able to be parsed: %w", err)
 	}
+	var result Result
 	err = json.Unmarshal(body, &result)
 	if err != nil {
 		return "", fmt.Errorf("error parsing JSON from Snowflake: %w", err)
