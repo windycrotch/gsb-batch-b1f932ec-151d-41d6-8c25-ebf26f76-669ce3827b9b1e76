@@ -561,13 +561,19 @@ func replacePagedWithCommitHookAndHooks(
 		return errors.Join(fmt.Errorf("coordinate paged project update: %w", err), removePagedPages(path, next.Pages))
 	}
 	publishErr := publishPagedManifestWithCommit(path, next, passphrase, true, afterCommit)
-	if publishErr != nil {
+	if publishErr == nil {
+		cleanupErr := cleanupPagedPages(path, next.Pages)
 		guardErr := guard.Close()
-		return errors.Join(publishErr, guardErr)
+		return errors.Join(cleanupErr, guardErr)
 	}
-	cleanupErr := cleanupPagedPages(path, next.Pages)
+	// Publication ran the commit hook after the manifest rename, so a failure
+	// can leave the new manifest (and its new pages) published. Restore the
+	// previous manifest and discard the new pages. The previous pages are still
+	// on disk because cleanupPagedPages only runs after a successful publish.
+	rollbackManifestErr := publishPagedManifestWithCommit(path, previous, passphrase, true, nil)
+	rollbackPagesErr := removePagedPages(path, next.Pages)
 	guardErr := guard.Close()
-	return errors.Join(cleanupErr, guardErr)
+	return errors.Join(publishErr, rollbackManifestErr, rollbackPagesErr, guardErr)
 }
 
 func removePagedPages(path string, pageIDs []string) error {

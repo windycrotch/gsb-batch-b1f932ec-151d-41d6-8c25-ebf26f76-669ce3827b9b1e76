@@ -76,9 +76,24 @@ mutation is an object with an `operation` and the fields that operation needs:
 or `yap.update` (`lobbyId`, `yapId`, `data`), and `yap.delete`
 (`lobbyId`, `yapId`). Lobby IDs are supplied by the caller for batch creation;
 Lobby updates replace only the name. Mutations execute in order and see prior
-mutations in the same batch. Any validation or operation error leaves both
-project contents and the sync journal unchanged. The batch does not include
-Events, project metadata, membership, or sync exchange.
+mutations in the same batch.
+
+A batch is one transaction under the project lock: the project snapshot, the
+sync journal, the batch commit receipt and the encrypted index sidecar are
+published together as far as the file protocol allows, and any validation,
+conflict, encryption or index-commit failure restores the exact pre-batch
+state (the previous snapshot and sidecar are compensated, and paged projects
+restore their previous manifest and pages). A failed batch leaves no
+temporary files or lock directory. Retrying the exact same batch is safe:
+each committed batch records a content-addressed receipt inside the encrypted
+project, so a replay after an ambiguous failure is recognized and applied as
+a no-op instead of creating duplicate Lobbies, Yaps or journal operations.
+Concurrent batches on one project serialize on the `<path>.lock` directory
+lock; with `lockWaitMs` the late caller waits only for the bounded interval
+and then fails with `PROJECT_BUSY` (typed `storage.ErrBusy`) without touching
+the project, while a caller that acquires the lock commits the whole batch.
+The batch does not include standalone Events, project metadata, membership,
+or sync exchange.
 
 Failure shape:
 

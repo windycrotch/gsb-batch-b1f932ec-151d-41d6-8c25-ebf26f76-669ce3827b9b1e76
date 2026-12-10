@@ -21,13 +21,29 @@ import (
 
 // Project stores encrypted project metadata and its Lobby collection.
 type Project struct {
-	Version   int              `json:"version"`
-	ProjectID string           `json:"projectId,omitempty"`
-	Name      string           `json:"name"`
-	CreatedAt time.Time        `json:"createdAt"`
-	Lobbies   map[string]Lobby `json:"lobbies"`
-	Events    []Event          `json:"events,omitempty"`
-	Sync      *ProjectSync     `json:"sync,omitempty"`
+	Version      int                  `json:"version"`
+	ProjectID    string               `json:"projectId,omitempty"`
+	Name         string               `json:"name"`
+	CreatedAt    time.Time            `json:"createdAt"`
+	Lobbies      map[string]Lobby     `json:"lobbies"`
+	Events       []Event              `json:"events,omitempty"`
+	BatchCommits []BatchCommitReceipt `json:"batchCommits,omitempty"`
+	Sync         *ProjectSync         `json:"sync,omitempty"`
+}
+
+// MaxProjectBatchCommits bounds the content-addressed batch commit receipts
+// retained inside the encrypted project. Receipts make a retried batch
+// idempotent even when the caller only learns about a commit failure after
+// the snapshot was published.
+const MaxProjectBatchCommits = 4096
+
+// BatchCommitReceipt records that one exact batch mutation sequence was
+// committed atomically. Key is the lowercase hex SHA-256 of the canonical
+// batch encoding.
+type BatchCommitReceipt struct {
+	Key         string    `json:"key"`
+	CommittedAt time.Time `json:"committedAt"`
+	Mutations   int       `json:"mutations"`
 }
 
 type Event struct {
@@ -40,12 +56,13 @@ type Event struct {
 
 func marshalProject(project *Project) ([]byte, error) {
 	document := projectDocument{
-		Version:   project.Version,
-		ProjectID: project.ProjectID,
-		Name:      project.Name,
-		CreatedAt: project.CreatedAt,
-		Lobbies:   project.Lobbies,
-		Events:    project.Events,
+		Version:      project.Version,
+		ProjectID:    project.ProjectID,
+		Name:         project.Name,
+		CreatedAt:    project.CreatedAt,
+		Lobbies:      project.Lobbies,
+		Events:       project.Events,
+		BatchCommits: project.BatchCommits,
 	}
 	if project.Sync != nil {
 		document.Sync = &projectSyncDocument{
@@ -83,13 +100,14 @@ type ProjectSync struct {
 }
 
 type projectDocument struct {
-	Version   int                  `json:"version"`
-	ProjectID string               `json:"projectId,omitempty"`
-	Name      string               `json:"name"`
-	CreatedAt time.Time            `json:"createdAt"`
-	Lobbies   map[string]Lobby     `json:"lobbies"`
-	Events    []Event              `json:"events,omitempty"`
-	Sync      *projectSyncDocument `json:"sync,omitempty"`
+	Version      int                  `json:"version"`
+	ProjectID    string               `json:"projectId,omitempty"`
+	Name         string               `json:"name"`
+	CreatedAt    time.Time            `json:"createdAt"`
+	Lobbies      map[string]Lobby     `json:"lobbies"`
+	Events       []Event              `json:"events,omitempty"`
+	BatchCommits []BatchCommitReceipt `json:"batchCommits,omitempty"`
+	Sync         *projectSyncDocument `json:"sync,omitempty"`
 }
 
 type projectSyncDocument struct {
@@ -742,9 +760,15 @@ func getLobby(path, passphrase, lobbyID string) (Lobby, error) {
 	return lobby, nil
 }
 
+// indexCatalogCommit is the single path used by the commit hook to publish a
+// rebuilt index catalog. Tests replace it to simulate an index rebuild or
+// publish failure; production uses writeIndexCatalog.
+var indexCatalogCommit = writeIndexCatalog
+
 func modifyProject(path, passphrase string, change func(*Project) error, lockWait ...time.Duration) error {
 	var indexedDefinitions []IndexDefinition
 	var indexSidecarExists bool
+	var previousIndexRaw []byte
 	var changedProject *Project
 	return storage.ModifyWithCommitHook(path, passphrase, func(data []byte) ([]byte, error) {
 		catalog, found, err := readIndexCatalog(path, passphrase)
@@ -752,8 +776,16 @@ func modifyProject(path, passphrase string, change func(*Project) error, lockWai
 			return nil, err
 		}
 		indexSidecarExists = found
+		previousIndexRaw = nil
 		if found {
 			indexedDefinitions = indexDefinitions(catalog)
+			// Keep the exact pre-commit sidecar bytes so a failed index
+			// publication can be compensated back to the before-batch state.
+			raw, readErr := os.ReadFile(indexSidecarPath(path))
+			if readErr != nil {
+				return nil, readErr
+			}
+			previousIndexRaw = raw
 		}
 		project, err := decodeProject(data)
 		if err != nil {
@@ -781,8 +813,56 @@ func modifyProject(path, passphrase string, change func(*Project) error, lockWai
 		} else if err != nil {
 			return err
 		}
-		return writeIndexCatalog(path, passphrase, catalog)
+		if err := indexCatalogCommit(path, passphrase, catalog); err != nil {
+			// The sidecar write is itself atomic, but a failure reported after
+			// the rename (for example a directory sync error) may have left
+			// the new catalog in place. Restore the previous sidecar before
+			// returning so storage can roll the project snapshot back; the
+			// failed transaction then leaves data and index at their
+			// pre-commit state.
+			if restoreErr := restoreIndexCatalogRaw(path, previousIndexRaw, true); restoreErr != nil {
+				return errors.Join(err, fmt.Errorf("restore previous index catalog: %w", restoreErr))
+			}
+			return err
+		}
+		return nil
 	}, lockWait...)
+}
+
+// restoreIndexCatalogRaw reinstates the exact encrypted index sidecar bytes
+// captured before a commit, or removes the sidecar when none existed.
+func restoreIndexCatalogRaw(path string, previousRaw []byte, existed bool) error {
+	sidecar := indexSidecarPath(path)
+	if !existed || len(previousRaw) == 0 {
+		if err := os.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return storage.WriteAuxiliaryAtomic(sidecar, previousRaw)
+}
+
+func validateBatchCommitReceipts(receipts []BatchCommitReceipt) error {
+	seen := make(map[string]struct{}, len(receipts))
+	for _, receipt := range receipts {
+		if len(receipt.Key) != 64 {
+			return errors.New("invalid batch commit receipt")
+		}
+		if _, err := hex.DecodeString(receipt.Key); err != nil {
+			return errors.New("invalid batch commit receipt")
+		}
+		if receipt.CommittedAt.IsZero() || receipt.Mutations < 1 || receipt.Mutations > MaxProjectBatchMutations {
+			return errors.New("invalid batch commit receipt")
+		}
+		if _, exists := seen[receipt.Key]; exists {
+			return errors.New("duplicate batch commit receipt")
+		}
+		seen[receipt.Key] = struct{}{}
+	}
+	if len(receipts) > MaxProjectBatchCommits {
+		return errors.New("batch commit receipt limit exceeded")
+	}
+	return nil
 }
 
 func Diagnose(path, passphrase string) storage.Diagnostics {
@@ -826,12 +906,13 @@ func decodeProject(data []byte) (*Project, error) {
 		return nil, errors.New("invalid project metadata")
 	}
 	project := &Project{
-		Version:   document.Version,
-		ProjectID: document.ProjectID,
-		Name:      document.Name,
-		CreatedAt: document.CreatedAt,
-		Lobbies:   document.Lobbies,
-		Events:    document.Events,
+		Version:      document.Version,
+		ProjectID:    document.ProjectID,
+		Name:         document.Name,
+		CreatedAt:    document.CreatedAt,
+		Lobbies:      document.Lobbies,
+		Events:       document.Events,
+		BatchCommits: document.BatchCommits,
 	}
 	if document.Sync != nil {
 		project.Sync = &ProjectSync{
@@ -858,6 +939,9 @@ func decodeProject(data []byte) (*Project, error) {
 			return nil, errors.New("invalid event data")
 		}
 		eventIDs[event.ID] = struct{}{}
+	}
+	if err := validateBatchCommitReceipts(project.BatchCommits); err != nil {
+		return nil, err
 	}
 	if err := validateProjectSync(project.Sync); err != nil {
 		return nil, err

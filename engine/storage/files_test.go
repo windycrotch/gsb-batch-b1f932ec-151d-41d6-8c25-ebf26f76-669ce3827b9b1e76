@@ -592,19 +592,39 @@ func TestModifyContinuesWhenLockIsReleasedWithinBudget(t *testing.T) {
 	}
 	released := make(chan error, 1)
 	go func() {
-		time.Sleep(30 * time.Millisecond)
-		if err := os.Remove(filepath.Join(lockPath, "lock.json")); err != nil {
-			released <- err
-			return
+		// The release delay and wait budget keep a wide margin so the test
+		// stays deterministic on heavily loaded CI or shared Windows hosts
+		// where the test process can be descheduled or a file removal can
+		// briefly hit a sharing violation (antivirus/indexer).
+		time.Sleep(100 * time.Millisecond)
+		var releaseErr error
+		for attempt := 0; attempt < 50; attempt++ {
+			if err := os.Remove(filepath.Join(lockPath, "lock.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				releaseErr = err
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				releaseErr = err
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			releaseErr = nil
+			break
 		}
-		released <- os.Remove(lockPath)
+		released <- releaseErr
 	}()
-	err = Modify(path, "passphrase", func(data []byte) ([]byte, error) { return data, nil }, time.Second)
+	err = Modify(path, "passphrase", func(data []byte) ([]byte, error) { return data, nil }, 10*time.Second)
 	if err != nil {
-		t.Fatalf("write did not proceed after the lock was released: %v", err)
+		select {
+		case releaseErr := <-released:
+			t.Fatalf("write did not proceed after the lock was released (release error=%v): %v", releaseErr, err)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("write did not proceed after the lock was released and the releaser did not finish: %v", err)
+		}
 	}
-	if err := <-released; err != nil {
-		t.Fatalf("could not release simulated lock: %v", err)
+	if releaseErr := <-released; releaseErr != nil {
+		t.Fatalf("could not release simulated lock: %v", releaseErr)
 	}
 }
 

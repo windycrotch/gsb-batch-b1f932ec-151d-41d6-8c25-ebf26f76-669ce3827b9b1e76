@@ -211,6 +211,14 @@ func ModifyWithCommitHook(
 	if info.IsDir() {
 		return replacePagedWithCommitHook(path, manifest, passphrase, next, afterCommit)
 	}
+	// Capture the exact published snapshot before replacing it. If publication
+	// or the commit hook fails after the atomic rename, this bytes are used to
+	// restore the pre-modification project so a failed Modify leaves no
+	// committed half-state.
+	previousRaw, err := readPublishedSnapshot(path)
+	if err != nil {
+		return err
+	}
 	envelope, err := rizzcrypto.Seal(next, passphrase)
 	if err != nil {
 		return err
@@ -219,7 +227,46 @@ func ModifyWithCommitHook(
 	if len(text) > MaxFileSize {
 		return errors.New("project exceeds the V1 file-size limit")
 	}
-	return writeAtomicallyWithCallbacks(path, text, true, nil, afterCommit)
+	publishErr := writeAtomicallyWithCallbacks(path, text, true, nil, afterCommit)
+	if publishErr == nil {
+		return nil
+	}
+	if restoreErr := restorePublishedSnapshot(path, previousRaw); restoreErr != nil {
+		return errors.Join(publishErr, fmt.Errorf("rollback project snapshot after failed commit: %w", restoreErr))
+	}
+	return publishErr
+}
+
+// readPublishedSnapshot returns the exact encrypted bytes currently published
+// at a regular project path, bounded by the V1 file-size limit.
+func readPublishedSnapshot(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > MaxFileSize {
+		return nil, errors.New("project snapshot is invalid or too large")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, MaxFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxFileSize {
+		return nil, errors.New("project snapshot exceeds the V1 file-size limit")
+	}
+	return data, nil
+}
+
+// restorePublishedSnapshot atomically writes a previously captured project
+// snapshot back to its path as compensation for a failed commit. The caller
+// must hold the project lock.
+func restorePublishedSnapshot(path string, previousRaw []byte) error {
+	return writeAtomicallyWithCallbacks(path, previousRaw, true, nil, nil)
 }
 
 // AcquireProjectLock excludes engine writers while callers inspect a Project

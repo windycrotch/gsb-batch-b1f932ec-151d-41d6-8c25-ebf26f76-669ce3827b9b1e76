@@ -64,7 +64,13 @@ unexpected entry and symlink checkpoint locks fail closed.
 
 This is single-host file locking, not a distributed lock or multi-user
 database. The bounded `project.batch` operation groups 1–100 ordered Lobby
-and Yap mutations into one commit; it does not provide general transactions
-across arbitrary requests or operations. Do not share a project over a
-network filesystem or expect a process that bypasses the engine protocol to
-honor the lock.
+and Yap mutations into one transaction: all mutations share one locked
+read-modify-write cycle, the project snapshot and its index sidecar commit
+together with compensation rollback on failure, and a content-addressed
+batch receipt inside the encrypted project makes an exact retry idempotent
+(no duplicate documents or journal operations). Two batches contending for
+one project serialize on the lock; the late caller either commits after the
+bounded `lockWaitMs` or receives `PROJECT_BUSY` with no partial effect. It
+does not provide general transactions across arbitrary requests or
+operations. Do not share a project over a network filesystem or expect a
+process that bypasses the engine protocol to honor the lock.

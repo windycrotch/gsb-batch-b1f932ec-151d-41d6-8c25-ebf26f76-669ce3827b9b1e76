@@ -487,6 +487,9 @@ func scanPagedProject(reader io.Reader, lobbyID string, visit func(Yap) error) (
 			hasLobby, foundLobby, err = scanPagedLobbies(decoder, lobbyID, visit)
 		case "events":
 			err = scanPagedEvents(decoder)
+		case "batchCommits":
+			// Batch receipts are irrelevant to query scanning; skip the array.
+			err = skipJSONValue(decoder)
 		case "sync":
 			conflicted, err = scanPagedSync(decoder, lobbyID)
 		default:
