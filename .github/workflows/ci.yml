@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: torrin_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d torrin_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/torrin_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: true
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; echo "above files need gofmt"; exit 1; }
+      - name: max 350 lines per Go file (house style)
+        run: |
+          fail=0
+          while read -r f; do
+            head -3 "$f" | grep -q 'Code generated' && continue   # skip generated files
+            n=$(wc -l < "$f")
+            [ "$n" -gt 350 ] && { printf '  %4d  %s\n' "$n" "$f"; fail=1; }
+          done < <(find . -name '*.go' -not -path './vendor/*')
+          [ "$fail" = 1 ] && { echo "::error::Go files above 350 lines — split them (house style)."; exit 1; }
+          echo "All Go files within 350 lines ✅"
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Race test direct Cairn streaming packages
+        run: go test -race ./shared/usenet/... ./stream/... ./api/...
+
+  staticcheck:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: true
+      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+  govulncheck:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: true
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  semgrep:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install semgrep
+      - name: error-leak scan (new findings only)
+        run: semgrep --config .semgrep/ --error --baseline-commit "${{ github.event.pull_request.base.sha }}"
+
+  edge-images:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-images.yml
+    with:
+      tags: edge

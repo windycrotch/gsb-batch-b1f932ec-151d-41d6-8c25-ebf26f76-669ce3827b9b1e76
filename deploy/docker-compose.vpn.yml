@@ -1,0 +1,50 @@
+services:
+  gluetun:
+    image: qmcgaw/gluetun
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    environment:
+      VPN_SERVICE_PROVIDER: "${VPN_PROVIDER:-airvpn}"
+      VPN_TYPE: "${VPN_TYPE:-wireguard}"
+      WIREGUARD_PRIVATE_KEY: "${VPN_PRIVATE_KEY:-}"
+      WIREGUARD_PRESHARED_KEY: "${VPN_PRESHARED_KEY:-}"
+      WIREGUARD_ADDRESSES: "${VPN_ADDRESSES:-}"
+      SERVER_COUNTRIES: "${VPN_COUNTRIES:-Germany}"
+      FIREWALL_VPN_INPUT_PORTS: "${QBIT_TORRENT_PORT:-6881}"
+      WIREGUARD_MTU: "1320"
+      HEALTH_TARGET_ADDRESSES: "1.1.1.1:443"
+      HTTPPROXY: "on"
+    ports:
+      - "127.0.0.1:8088:8080"
+    restart: unless-stopped
+
+  qbittorrent:
+    network_mode: "service:gluetun"
+    ports: !reset []
+    depends_on:
+      gluetun:
+        condition: service_healthy
+
+  hdencode-solver:
+    image: "${GHCR_REPO:-ghcr.io/torrin-app/torrin}/hdencode-solver:${SOLVER_TAG:-latest}"
+    network_mode: "service:gluetun"
+    shm_size: 1gb
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ingest:
+    environment:
+      HDENCODE_SOLVER_URL: "http://gluetun:8090"
+      AD_PROXY_URL: "http://gluetun:8888"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+
+  api:
+    environment:
+      AD_PROXY_URL: "http://gluetun:8888"
+    depends_on:
+      gluetun:
+        condition: service_healthy
