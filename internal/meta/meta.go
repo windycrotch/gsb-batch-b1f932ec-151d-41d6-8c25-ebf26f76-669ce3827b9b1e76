@@ -4,6 +4,7 @@
 package meta
 
 import (
+	"github.com/claytono/go-unifi-mcp/internal/lifecycle"
 	"github.com/claytono/go-unifi-mcp/internal/resolve"
 	"github.com/claytono/go-unifi-mcp/internal/tools/generated"
 	"github.com/filipowm/go-unifi/unifi"
@@ -12,7 +13,7 @@ import (
 )
 
 // RegisterMetaTools registers the 3 meta-tools for lazy mode operation.
-func RegisterMetaTools(s *server.MCPServer, client unifi.Client, resolver *resolve.Resolver) {
+func RegisterMetaTools(s *server.MCPServer, client unifi.Client, resolver *resolve.Resolver, lc *lifecycle.Lifecycle) {
 	registry := generated.GetHandlerRegistry()
 
 	// tool_index - Returns filtered tool catalog
@@ -27,11 +28,11 @@ func RegisterMetaTools(s *server.MCPServer, client unifi.Client, resolver *resol
 		mcp.WithDescription("Executes any UniFi tool by name. Use tool_index first to discover available tools."),
 		mcp.WithString("tool", mcp.Required(), mcp.Description("Name of the tool to execute (e.g., 'list_network')")),
 		mcp.WithObject("arguments", mcp.Description("Arguments to pass to the tool")),
-	), ExecuteHandler(client, registry, resolver))
+	), ExecuteHandler(client, registry, resolver, lc))
 
-	// batch - Executes multiple tools in parallel
+	// batch - Executes multiple tools concurrently as one bounded unit
 	s.AddTool(mcp.NewTool("batch",
-		mcp.WithDescription("Executes multiple UniFi tools in parallel. Each call specifies a tool name and its arguments."),
+		mcp.WithDescription("Executes multiple UniFi tools concurrently. Each call specifies a tool name and its arguments. Results are returned in request order; individual failures are isolated per item and each sub-call is bounded by a timeout."),
 		mcp.WithArray("calls", mcp.Required(), mcp.Description("Array of tool calls, each with 'tool' (string) and 'arguments' (object)")),
-	), BatchHandler(client, registry, resolver))
+	), BatchHandler(client, registry, resolver, lc))
 }

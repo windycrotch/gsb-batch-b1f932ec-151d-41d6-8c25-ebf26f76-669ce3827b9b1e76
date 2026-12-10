@@ -153,7 +153,7 @@ func TestToolIndex_CaseInsensitiveFilters(t *testing.T) {
 
 func TestExecute_UnknownToolReturnsError(t *testing.T) {
 	registry := make(map[string]generated.HandlerFunc)
-	handler := ExecuteHandler(nil, registry, nil)
+	handler := ExecuteHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -172,7 +172,7 @@ func TestExecute_UnknownToolReturnsError(t *testing.T) {
 
 func TestExecute_MissingToolNameReturnsError(t *testing.T) {
 	registry := make(map[string]generated.HandlerFunc)
-	handler := ExecuteHandler(nil, registry, nil)
+	handler := ExecuteHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{}
@@ -199,7 +199,7 @@ func TestExecute_CallsUnderlyingTool(t *testing.T) {
 		},
 	}
 
-	handler := ExecuteHandler(nil, registry, nil)
+	handler := ExecuteHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -216,7 +216,7 @@ func TestExecute_CallsUnderlyingTool(t *testing.T) {
 
 func TestBatch_EmptyCallsReturnsError(t *testing.T) {
 	registry := make(map[string]generated.HandlerFunc)
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -234,7 +234,7 @@ func TestBatch_EmptyCallsReturnsError(t *testing.T) {
 
 func TestBatch_MissingCallsReturnsError(t *testing.T) {
 	registry := make(map[string]generated.HandlerFunc)
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{}
@@ -261,7 +261,7 @@ func TestBatch_ParallelExecution(t *testing.T) {
 		},
 	}
 
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -304,7 +304,7 @@ func TestBatch_PartialFailure(t *testing.T) {
 		},
 	}
 
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -354,7 +354,7 @@ func TestBatch_PanicReturnsItemError(t *testing.T) {
 		},
 	}
 
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -384,7 +384,7 @@ func TestBatch_PanicReturnsItemError(t *testing.T) {
 
 func TestBatch_InvalidCallFormat(t *testing.T) {
 	registry := make(map[string]generated.HandlerFunc)
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -412,7 +412,7 @@ func TestBatch_InvalidCallFormat(t *testing.T) {
 
 func TestBatch_MissingToolName(t *testing.T) {
 	registry := make(map[string]generated.HandlerFunc)
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -490,7 +490,7 @@ func TestRegisterMetaTools(t *testing.T) {
 	s := server.NewMCPServer("test", "1.0", server.WithToolCapabilities(true))
 
 	// Register meta tools (client can be nil for this test)
-	RegisterMetaTools(s, nil, nil)
+	RegisterMetaTools(s, nil, nil, nil)
 
 	// We can't easily inspect registered tools without accessing internal state,
 	// but we can verify the function doesn't panic with nil client
@@ -508,7 +508,7 @@ func TestExecute_NilArguments(t *testing.T) {
 		},
 	}
 
-	handler := ExecuteHandler(nil, registry, nil)
+	handler := ExecuteHandler(nil, registry, nil, nil)
 
 	// Call without arguments field - should use empty map
 	req := mcp.CallToolRequest{}
@@ -534,7 +534,7 @@ func TestBatch_NilArguments(t *testing.T) {
 		},
 	}
 
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -567,7 +567,7 @@ func TestBatch_HandlerReturnsError(t *testing.T) {
 		},
 	}
 
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -600,7 +600,7 @@ func TestExecute_SkipsResolveForDeleteTools(t *testing.T) {
 		},
 	}
 
-	handler := ExecuteHandler(nil, registry, nil)
+	handler := ExecuteHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -629,7 +629,7 @@ func TestBatch_SkipsResolveForDeleteTools(t *testing.T) {
 		},
 	}
 
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{
@@ -662,7 +662,7 @@ func TestBatch_NonJSONResult(t *testing.T) {
 		},
 	}
 
-	handler := BatchHandler(nil, registry, nil)
+	handler := BatchHandler(nil, registry, nil, nil)
 
 	req := mcp.CallToolRequest{}
 	req.Params.Arguments = map[string]any{

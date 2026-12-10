@@ -205,11 +205,31 @@ UniFi operations (generated from the controller API):
 
 - `tool_index` - Search/filter the tool catalog by category or resource
 - `execute` - Execute any tool by name with arguments
-- `batch` - Execute multiple tools in parallel
+- `batch` - Execute multiple tools concurrently as one bounded unit
 
 This dramatically reduces context window usage while preserving full
 functionality. The LLM first queries the index to find relevant tools, then
 executes them via the dispatcher.
+
+**Reliability guarantees (lazy mode):**
+
+- `batch` runs sub-calls concurrently but returns results in request order; a
+  single failing call is isolated to its own item and never drops or reorders
+  the others.
+- Every sub-call is bounded by a 2-second per-item timeout. An overdue call
+  returns a typed `timeout` error item, so a batch of 20 calls with one blocked
+  call still completes around 2s (within a 3s P95 budget).
+- Client cancellation stops the underlying calls and returns the completed
+  items; pending items are marked `canceled` rather than dropped. `execute`
+  likewise cancels its underlying UniFi call and returns a `canceled` error.
+- Each error item carries a machine-readable `errorType` (`timeout`,
+  `canceled`, `not_executed`, `server_shutting_down`, `handler_error`,
+  `panic`, `invalid_request`) and `isError: true`; successful items are never
+  tagged as errors.
+- On `SIGTERM`/`SIGINT` the server stops accepting new requests, gives in-flight
+  work up to 5 seconds to converge (forcing an exit after that), and exits with
+  code 0. Sub-calls accepted but never started return an explicit
+  `not_executed` error instead of being silently lost.
 
 **Eager mode** registers all 252 tools directly, which may be useful for non-LLM
 clients or debugging but consumes significant context.

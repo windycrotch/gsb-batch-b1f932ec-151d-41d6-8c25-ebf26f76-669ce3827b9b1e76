@@ -12,7 +12,7 @@ import (
 )
 
 func TestNew_RequiresClient(t *testing.T) {
-	_, err := New(Options{Client: nil})
+	_, _, err := New(Options{Client: nil})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "client is required")
 }
@@ -21,7 +21,7 @@ func TestNew_CreatesServer(t *testing.T) {
 	client := servermocks.NewClient(t)
 	t.Setenv("UNIFI_TOOL_MODE", "")
 
-	s, err := New(Options{Client: client})
+	s, _, err := New(Options{Client: client})
 	assert.NoError(t, err)
 	assert.NotNil(t, s)
 	assert.Len(t, s.ListTools(), 3)

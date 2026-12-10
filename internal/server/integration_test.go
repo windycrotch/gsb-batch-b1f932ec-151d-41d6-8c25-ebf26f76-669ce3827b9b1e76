@@ -19,7 +19,7 @@ import (
 func TestServerToolCount(t *testing.T) {
 	client := servermocks.NewClient(t)
 
-	s, err := New(Options{Client: client, Mode: ModeEager})
+	s, _, err := New(Options{Client: client, Mode: ModeEager})
 	assert.NoError(t, err)
 	assert.NotNil(t, s)
 	assert.Len(t, s.ListTools(), 252)
@@ -32,7 +32,7 @@ func TestLazyModeEndToEnd(t *testing.T) {
 	client.On("ListDevice", mock.Anything, "default").Return([]unifi.Device{}, nil).Once()
 
 	// Build a lazy-mode server and in-process MCP client for end-to-end calls.
-	s, err := New(Options{Client: client, Mode: ModeLazy})
+	s, _, err := New(Options{Client: client, Mode: ModeLazy})
 	require.NoError(t, err)
 	require.NotNil(t, s)
 
@@ -134,7 +134,7 @@ func TestToolHandlerPanicIsRecovered(t *testing.T) {
 		Panic("reflect: Bad field type []string for field WLANBands").Once()
 	client.On("ListDevice", mock.Anything, "default").Return([]unifi.Device{}, nil).Once()
 
-	s, err := New(Options{Client: client, Mode: ModeEager})
+	s, _, err := New(Options{Client: client, Mode: ModeEager})
 	require.NoError(t, err)
 	require.NotNil(t, s)
 
@@ -182,7 +182,7 @@ func TestLazyBatchPanicIsRecovered(t *testing.T) {
 	client.On("ListNetwork", mock.Anything, "default").Panic("test panic").Once()
 	client.On("ListDevice", mock.Anything, "default").Return([]unifi.Device{}, nil).Twice()
 
-	s, err := New(Options{Client: client, Mode: ModeLazy})
+	s, _, err := New(Options{Client: client, Mode: ModeLazy})
 	require.NoError(t, err)
 	require.NotNil(t, s)
 
@@ -251,7 +251,7 @@ func TestEagerModeEndToEnd(t *testing.T) {
 	client.On("ListDevice", mock.Anything, "default").Return([]unifi.Device{}, nil).Once()
 
 	// Build an eager-mode server with full tool registration.
-	s, err := New(Options{Client: client, Mode: ModeEager})
+	s, _, err := New(Options{Client: client, Mode: ModeEager})
 	require.NoError(t, err)
 	require.NotNil(t, s)
 

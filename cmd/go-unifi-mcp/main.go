@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/claytono/go-unifi-mcp/internal/config"
+	"github.com/claytono/go-unifi-mcp/internal/lifecycle"
 	"github.com/claytono/go-unifi-mcp/internal/server"
 	"github.com/filipowm/go-unifi/unifi"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -23,8 +24,8 @@ func main() {
 type runner struct {
 	loadConfig func() (*config.Config, error)
 	newClient  func(*config.Config) (unifi.Client, error)
-	newServer  func(server.Options) (*mcpserver.MCPServer, error)
-	serve      func(*mcpserver.MCPServer) error
+	newServer  func(server.Options) (*mcpserver.MCPServer, *lifecycle.Lifecycle, error)
+	serve      func(*mcpserver.MCPServer, *lifecycle.Lifecycle) error
 }
 
 func defaultRunner() runner {
@@ -81,6 +82,13 @@ func mainWith(r runner, exit func(int), logger *log.Logger, args []string, outpu
 	}
 
 	if err := runWith(r); err != nil {
+		// A forced shutdown means in-flight work was given the full drain
+		// window and then canceled; the process still exits cleanly with 0.
+		if errors.Is(err, server.ErrShutdownTimeout) {
+			logger.Printf("forced shutdown after drain timeout, exiting cleanly")
+			exit(0)
+			return
+		}
 		var cfgErr *configError
 		if errors.As(err, &cfgErr) {
 			printUsage(output)
@@ -112,7 +120,7 @@ func runWith(r runner) error {
 	}
 
 	// Create MCP server
-	s, err := r.newServer(server.Options{
+	s, lc, err := r.newServer(server.Options{
 		Client:   client,
 		LogLevel: cfg.LogLevel,
 	})
@@ -121,5 +129,5 @@ func runWith(r runner) error {
 	}
 
 	// Start serving
-	return r.serve(s)
+	return r.serve(s, lc)
 }

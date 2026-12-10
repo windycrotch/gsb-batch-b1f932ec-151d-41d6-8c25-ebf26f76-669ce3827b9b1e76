@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/claytono/go-unifi-mcp/internal/config"
+	"github.com/claytono/go-unifi-mcp/internal/lifecycle"
 	"github.com/claytono/go-unifi-mcp/internal/server"
 	"github.com/filipowm/go-unifi/unifi"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -39,8 +40,8 @@ func TestRunNewClientError(t *testing.T) {
 func TestRunNewServerError(t *testing.T) {
 	expectedErr := errors.New("server")
 	r := baseRunner()
-	r.newServer = func(opts server.Options) (*mcpserver.MCPServer, error) {
-		return nil, expectedErr
+	r.newServer = func(opts server.Options) (*mcpserver.MCPServer, *lifecycle.Lifecycle, error) {
+		return nil, nil, expectedErr
 	}
 
 	err := runWith(r)
@@ -50,7 +51,7 @@ func TestRunNewServerError(t *testing.T) {
 func TestRunServeError(t *testing.T) {
 	expectedErr := errors.New("serve")
 	r := baseRunner()
-	r.serve = func(s *mcpserver.MCPServer) error {
+	r.serve = func(s *mcpserver.MCPServer, lc *lifecycle.Lifecycle) error {
 		return expectedErr
 	}
 
@@ -61,7 +62,7 @@ func TestRunServeError(t *testing.T) {
 func TestRunSuccess(t *testing.T) {
 	r := baseRunner()
 	called := false
-	r.serve = func(s *mcpserver.MCPServer) error {
+	r.serve = func(s *mcpserver.MCPServer, lc *lifecycle.Lifecycle) error {
 		called = true
 		return nil
 	}
@@ -69,6 +70,23 @@ func TestRunSuccess(t *testing.T) {
 	err := runWith(r)
 	require.NoError(t, err)
 	require.True(t, called)
+}
+
+func TestMainForcedShutdownExitsZero(t *testing.T) {
+	r := baseRunner()
+	// A forced shutdown means the drain window elapsed with in-flight work
+	// that ignored cancellation. The process must still exit cleanly.
+	r.serve = func(s *mcpserver.MCPServer, lc *lifecycle.Lifecycle) error {
+		return server.ErrShutdownTimeout
+	}
+	buf := &bytes.Buffer{}
+	logger := log.New(buf, "", 0)
+	exitCode := -1
+	exitFn := func(code int) { exitCode = code }
+
+	mainWith(r, exitFn, logger, []string{"go-unifi-mcp"}, buf)
+	require.Equal(t, 0, exitCode, "forced shutdown must terminate with exit code 0")
+	require.Contains(t, buf.String(), "forced shutdown")
 }
 
 func TestMainLogsAndExitsOnError(t *testing.T) {
@@ -154,7 +172,7 @@ func TestUnknownFlagExitsWithCode2(t *testing.T) {
 
 func TestMainNoUsageOnRuntimeError(t *testing.T) {
 	r := baseRunner()
-	r.serve = func(s *mcpserver.MCPServer) error {
+	r.serve = func(s *mcpserver.MCPServer, lc *lifecycle.Lifecycle) error {
 		return errors.New("connection lost")
 	}
 	buf := &bytes.Buffer{}
@@ -206,10 +224,10 @@ func baseRunner() runner {
 		newClient: func(cfg *config.Config) (unifi.Client, error) {
 			return nil, nil
 		},
-		newServer: func(opts server.Options) (*mcpserver.MCPServer, error) {
-			return nil, nil
+		newServer: func(opts server.Options) (*mcpserver.MCPServer, *lifecycle.Lifecycle, error) {
+			return nil, nil, nil
 		},
-		serve: func(s *mcpserver.MCPServer) error {
+		serve: func(s *mcpserver.MCPServer, lc *lifecycle.Lifecycle) error {
 			return nil
 		},
 	}
