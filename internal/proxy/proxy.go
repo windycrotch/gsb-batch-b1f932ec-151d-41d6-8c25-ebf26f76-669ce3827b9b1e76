@@ -20,12 +20,17 @@ import (
 
 const (
 	SSLRequestCode = 80877103
+
+	// noDataMessage is the backend 'n' (NoData) response to a Describe.
+	noDataMessage byte = 'n'
 )
 
 type Proxy struct {
 	poolManager  *pool.PoolManager
 	router       *router.Router
 	queryTimeout time.Duration
+	readTimeout  time.Duration
+	writeTimeout time.Duration
 	tlsConfig    *tls.Config
 }
 
@@ -33,6 +38,8 @@ type ProxyConfig struct {
 	PoolManager  *pool.PoolManager
 	Router       *router.Router
 	QueryTimeout time.Duration
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
 	TLSConfig    *tls.Config
 }
 
@@ -41,28 +48,87 @@ func NewProxy(cfg ProxyConfig) *Proxy {
 		poolManager:  cfg.PoolManager,
 		router:       cfg.Router,
 		queryTimeout: cfg.QueryTimeout,
+		readTimeout:  cfg.ReadTimeout,
+		writeTimeout: cfg.WriteTimeout,
 		tlsConfig:    cfg.TLSConfig,
 	}
 }
 
+// Session is the per-client-connection state machine. A Session is driven by a
+// single goroutine (Run), so its fields need no locking; the pools it borrows
+// from are safe for concurrent use across sessions.
 type Session struct {
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	clientConn          net.Conn
-	backendRWConn       net.Conn
-	backendROConn       net.Conn
-	backendROPool       *pool.Pool
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	clientConn net.Conn
+
+	// Owned backend connections. A slot is non-nil exactly while the session
+	// has checked the connection out of its pool and has not yet released or
+	// discarded it. backendROPool records which pool owns backendROConn —
+	// read-only acquisition may fall back to the primary pool.
+	backendRWConn net.Conn
+	backendROConn net.Conn
+	backendROPool *pool.Pool
+
+	// Routing state. inTransaction is the effective pinning flag and is the
+	// OR of two independent signals:
+	//   - txText:   transaction intent parsed from the SQL text (BEGIN/COMMIT…),
+	//               which also works against minimal mock backends that always
+	//               report ReadyForQuery status 'I';
+	//   - txBackend: the transaction-status byte of the backend's last
+	//               ReadyForQuery ('T' in tx block, 'E' in failed tx block,
+	//               'I' idle). This is authoritative for real PostgreSQL and
+	//               covers the extended protocol and failed COMMIT cases.
 	inTransaction       bool
-	extendedDest        router.Destination
-	hasSessionVariables bool
-	proxy               *Proxy
-	requestID           string
+	txText              bool
+	txBackend           bool
+	hasSessionVariables bool // sticky pin after SET/RESET for the session lifetime
+
+	// Extended protocol sequence state.
+	extendedDest  router.Destination // routing decision from the Parse SQL
+	extendedSlot  router.Destination // slot actually holding the sequence conn (may be Primary on replica fallback)
+	extQuery      string             // query text of the current Parse
+	extLastAction byte               // last frontend extended message forwarded (for Flush draining)
+
+	proxy     *Proxy
+	requestID string
 }
 
 func generateRequestID() string {
 	b := make([]byte, 8)
-	rand.Read(b)
+	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// pinned reports whether the session must stay on the primary for the next
+// statement: an open (or failed) transaction, or a session-variable pin.
+func (s *Session) pinned() bool {
+	return s.inTransaction || s.hasSessionVariables
+}
+
+// applyTxText folds SQL-level transaction intent into the effective state.
+func (s *Session) applyTxText(query string) {
+	switch {
+	case router.IsTransactionStart(query):
+		s.txText = true
+	case router.IsTransactionEnd(query):
+		s.txText = false
+	}
+	s.inTransaction = s.txText || s.txBackend
+}
+
+// applyReadyStatus folds the ReadyForQuery transaction status byte into the
+// effective state. 'T' and 'E' both mean the session is still inside a
+// transaction block (a failed transaction still needs ROLLBACK on primary).
+func (s *Session) applyReadyStatus(status byte) {
+	switch status {
+	case 'T', 'E':
+		s.txBackend = true
+	case 'I':
+		s.txBackend = false
+	}
+	s.inTransaction = s.txText || s.txBackend
 }
 
 // sendErrorToClient sends a PostgreSQL ErrorResponse message to the client.
@@ -92,14 +158,42 @@ func (s *Session) sendErrorToClient(severity, code, message string) {
 	binary.BigEndian.PutUint32(msg[1:5], uint32(length))
 	copy(msg[5:], body)
 
-	s.clientConn.Write(msg)
+	_, _ = s.writeClient(msg)
 }
 
 // sendReadyForQuery sends a ReadyForQuery message indicating idle state.
 func (s *Session) sendReadyForQuery() {
 	// ReadyForQuery: 'Z' + int32(5) + byte('I' = idle)
 	msg := []byte{'Z', 0, 0, 0, 5, 'I'}
-	s.clientConn.Write(msg)
+	_, _ = s.writeClient(msg)
+}
+
+// readClientFull reads exactly len(buf) bytes from the client with an idle
+// read deadline renewed per call. Unlike a single deadline set at accept
+// time, this never expires a long-lived idle connection after a fixed
+// lifetime and never shortens an in-progress message read beyond the timeout.
+func (s *Session) readClientFull(buf []byte) error {
+	if s.proxy.readTimeout > 0 {
+		_ = s.clientConn.SetReadDeadline(time.Now().Add(s.proxy.readTimeout))
+	}
+	_, err := io.ReadFull(s.clientConn, buf)
+	if s.proxy.readTimeout > 0 {
+		_ = s.clientConn.SetReadDeadline(time.Time{})
+	}
+	return err
+}
+
+// writeClient writes to the client with a per-write deadline so a stalled
+// client cannot pin a session (and its backend connection) indefinitely.
+func (s *Session) writeClient(data []byte) (int, error) {
+	if s.proxy.writeTimeout > 0 {
+		_ = s.clientConn.SetWriteDeadline(time.Now().Add(s.proxy.writeTimeout))
+	}
+	n, err := s.clientConn.Write(data)
+	if s.proxy.writeTimeout > 0 {
+		_ = s.clientConn.SetWriteDeadline(time.Time{})
+	}
+	return n, err
 }
 
 func (p *Proxy) HandleClient(ctx context.Context, clientConn net.Conn) {
@@ -107,7 +201,11 @@ func (p *Proxy) HandleClient(ctx context.Context, clientConn net.Conn) {
 	ctx = logging.WithRequestID(ctx, reqID)
 	log := logging.FromContext(ctx)
 
+	if p.readTimeout > 0 {
+		_ = clientConn.SetReadDeadline(time.Now().Add(p.readTimeout))
+	}
 	startupMsg, err := HandleHandshake(clientConn, p.tlsConfig)
+	_ = clientConn.SetReadDeadline(time.Time{})
 	if err != nil {
 		log.Error("handshake failed", "error", err)
 		metrics.IncErrors("handshake")
@@ -135,7 +233,7 @@ func (p *Proxy) HandleClient(ctx context.Context, clientConn net.Conn) {
 }
 
 func (s *Session) Init(startupMsg []byte) error {
-	conn, err := s.getBackendConn(router.Primary)
+	conn, err := s.acquireConn(router.Primary)
 	if err != nil {
 		return fmt.Errorf("failed to get primary connection for init: %w", err)
 	}
@@ -156,7 +254,7 @@ func (s *Session) Run() {
 		default:
 		}
 
-		if _, err := io.ReadFull(s.clientConn, headerBuf[:1]); err != nil {
+		if err := s.readClientFull(headerBuf[:1]); err != nil {
 			if err != io.EOF {
 				log.Debug("client read error", "error", err)
 			}
@@ -164,7 +262,7 @@ func (s *Session) Run() {
 		}
 
 		msgType := headerBuf[0]
-		if _, err := io.ReadFull(s.clientConn, headerBuf[1:5]); err != nil {
+		if err := s.readClientFull(headerBuf[1:5]); err != nil {
 			log.Error("error reading message length", "error", err)
 			return
 		}
@@ -183,7 +281,7 @@ func (s *Session) Run() {
 
 		msgBody := make([]byte, length-4)
 		if len(msgBody) > 0 {
-			if _, err := io.ReadFull(s.clientConn, msgBody); err != nil {
+			if err := s.readClientFull(msgBody); err != nil {
 				log.Error("error reading message body", "error", err)
 				return
 			}
@@ -239,61 +337,77 @@ func (s *Session) Run() {
 	}
 }
 
+// handleSimpleQuery processes a Simple Query ('Q') message: route the SQL,
+// acquire the matching backend connection, forward the message and stream the
+// response back. Transaction/session state is updated from both the SQL text
+// and the backend ReadyForQuery status before connections are multiplexed
+// back to their pools.
 func (s *Session) handleSimpleQuery(fullMsg, msgBody []byte) error {
 	metrics.IncTotalQueries()
 	query := string(msgBody[:len(msgBody)-1])
 	log := logging.FromContext(s.ctx)
 	log.Debug("query", "sql", query)
 
-	dest := s.proxy.router.Route(query, s.inTransaction || s.hasSessionVariables)
+	dest := s.proxy.router.Route(query, s.pinned())
 	if dest == router.Primary {
 		metrics.IncPrimaryQueries()
 	} else {
 		metrics.IncReplicaQueries()
 	}
 
-	conn, err := s.getBackendConn(dest)
-	if err != nil {
-		metrics.IncErrors("backend_conn")
-		s.sendErrorToClient("ERROR", "08006", fmt.Sprintf("backend connection failed: %v", err))
-		s.sendReadyForQuery()
-		return nil // don't kill session — client can retry
+	// Only a parser-classified read-only query on the replica path is safe to
+	// retry transparently when the first connection is unusable. Writes and
+	// transaction-bound statements must never be replayed.
+	retryableRead := dest == router.Replica
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		conn, usedSlot, err := s.acquireForQuery(dest)
+		if err != nil {
+			metrics.IncErrors("backend_conn")
+			s.sendErrorToClient("ERROR", "08006", fmt.Sprintf("backend connection failed: %v", err))
+			s.sendReadyForQuery()
+			return nil // don't kill session — client can retry
+		}
+
+		if s.proxy.queryTimeout > 0 {
+			_ = conn.SetDeadline(time.Now().Add(s.proxy.queryTimeout))
+		}
+
+		start := time.Now()
+		if _, err := conn.Write(fullMsg); err != nil {
+			_ = conn.SetDeadline(time.Time{})
+			metrics.IncErrors("backend_write")
+			s.discardConn(usedSlot)
+			lastErr = fmt.Errorf("error forwarding query to backend: %w", err)
+			if retryableRead && attempt == 0 {
+				log.Debug("read-only query hit a dead connection, retrying once", "error", err)
+				continue
+			}
+			return s.handleBackendFailure(usedSlot, lastErr)
+		}
+
+		respErr := s.proxyResponse(conn)
+		_ = conn.SetDeadline(time.Time{})
+		if respErr != nil {
+			metrics.IncErrors("proxy_response")
+			return s.handleBackendFailure(usedSlot, fmt.Errorf("error proxying response: %w", respErr))
+		}
+		metrics.ObserveQueryDuration(dest.String(), time.Since(start))
+
+		// Fold SQL intent and the backend's ReadyForQuery status into state.
+		s.applyTxText(query)
+		if router.IsSessionModification(query) {
+			s.hasSessionVariables = true
+		}
+
+		// Cycle completed at ReadyForQuery: return connections when the session
+		// is not pinned by a transaction or session variables.
+		s.releaseConnsIfSafe()
+		return nil
 	}
 
-	if s.proxy.queryTimeout > 0 {
-		deadline := time.Now().Add(s.proxy.queryTimeout)
-		conn.SetDeadline(deadline)
-		defer conn.SetDeadline(time.Time{})
-	}
-
-	start := time.Now()
-	if _, err := conn.Write(fullMsg); err != nil {
-		metrics.IncErrors("backend_write")
-		return s.handleBackendDisconnect(dest, fmt.Errorf("error forwarding query to backend: %w", err))
-	}
-
-	if err := s.proxyResponse(conn); err != nil {
-		metrics.IncErrors("proxy_response")
-		return s.handleBackendDisconnect(dest, fmt.Errorf("error proxying response: %w", err))
-	}
-	metrics.ObserveQueryDuration(dest.String(), time.Since(start))
-
-	if router.IsTransactionStart(query) {
-		s.inTransaction = true
-	} else if router.IsTransactionEnd(query) {
-		s.inTransaction = false
-		s.releaseROIfSafe()
-	}
-
-	if router.IsSessionModification(query) {
-		s.hasSessionVariables = true
-		s.releaseROIfSafe()
-	}
-
-	// Connection multiplexing: release connections back to pool when safe
-	s.releaseConnsIfSafe()
-
-	return nil
+	return s.handleBackendFailure(router.Primary, lastErr)
 }
 
 func (s *Session) handleParse(fullMsg, msgBody []byte) error {
@@ -302,49 +416,59 @@ func (s *Session) handleParse(fullMsg, msgBody []byte) error {
 	log := logging.FromContext(s.ctx)
 	log.Debug("parse", "sql", query)
 
-	s.extendedDest = s.proxy.router.Route(query, s.inTransaction || s.hasSessionVariables)
-	if s.extendedDest == router.Primary {
+	s.extQuery = query
+	s.extLastAction = config.ParseMessage
+
+	dest := s.proxy.router.Route(query, s.pinned())
+	s.extendedDest = dest
+	if dest == router.Primary {
 		metrics.IncPrimaryQueries()
 	} else {
 		metrics.IncReplicaQueries()
 	}
 
+	// SET/RESET in the extended protocol pins the session to the primary.
 	if router.IsSessionModification(query) {
 		s.hasSessionVariables = true
-		s.releaseROIfSafe()
 		s.extendedDest = router.Primary
 	}
 
-	conn, err := s.getBackendConn(s.extendedDest)
+	conn, slot, err := s.acquireForQuery(s.extendedDest)
 	if err != nil {
 		metrics.IncErrors("backend_conn")
 		s.sendErrorToClient("ERROR", "08006", fmt.Sprintf("backend connection failed: %v", err))
 		s.sendReadyForQuery()
 		return nil
 	}
+	s.extendedSlot = slot
 
 	if _, err := conn.Write(fullMsg); err != nil {
 		metrics.IncErrors("backend_write")
-		return s.handleBackendDisconnect(s.extendedDest, fmt.Errorf("error forwarding Parse to backend: %w", err))
+		s.discardConn(s.extendedSlot)
+		return s.handleBackendFailure(s.extendedSlot, fmt.Errorf("error forwarding Parse to backend: %w", err))
 	}
 	return nil
 }
 
 func (s *Session) forwardExtended(fullMsg []byte) error {
-	conn, err := s.getBackendConn(s.extendedDest)
+	msgType := fullMsg[0]
+	s.extLastAction = msgType
+	conn, err := s.acquireConn(s.extendedSlot)
 	if err != nil {
 		s.sendErrorToClient("ERROR", "08006", fmt.Sprintf("backend connection failed: %v", err))
 		s.sendReadyForQuery()
 		return nil
 	}
 	if _, err := conn.Write(fullMsg); err != nil {
-		return s.handleBackendDisconnect(s.extendedDest, fmt.Errorf("error forwarding extended message: %w", err))
+		s.discardConn(s.extendedSlot)
+		return s.handleBackendFailure(s.extendedSlot, fmt.Errorf("error forwarding extended message: %w", err))
 	}
 	return nil
 }
 
 func (s *Session) handleSyncFlush(fullMsg []byte) error {
-	conn, err := s.getBackendConn(s.extendedDest)
+	msgType := fullMsg[0]
+	conn, err := s.acquireConn(s.extendedSlot)
 	if err != nil {
 		s.sendErrorToClient("ERROR", "08006", fmt.Sprintf("backend connection failed: %v", err))
 		s.sendReadyForQuery()
@@ -352,49 +476,76 @@ func (s *Session) handleSyncFlush(fullMsg []byte) error {
 	}
 
 	if s.proxy.queryTimeout > 0 {
-		deadline := time.Now().Add(s.proxy.queryTimeout)
-		conn.SetDeadline(deadline)
-		defer conn.SetDeadline(time.Time{})
+		_ = conn.SetDeadline(time.Now().Add(s.proxy.queryTimeout))
 	}
 
 	if _, err := conn.Write(fullMsg); err != nil {
-		return s.handleBackendDisconnect(s.extendedDest, fmt.Errorf("error forwarding Sync/Flush: %w", err))
-	}
-	if err := s.proxyResponse(conn); err != nil {
-		return s.handleBackendDisconnect(s.extendedDest, fmt.Errorf("error proxying Sync/Flush response: %w", err))
+		_ = conn.SetDeadline(time.Time{})
+		s.discardConn(s.extendedSlot)
+		return s.handleBackendFailure(s.extendedSlot, fmt.Errorf("error forwarding Sync/Flush: %w", err))
 	}
 
-	// Connection multiplexing: release after extended protocol cycle completes
-	s.releaseConnsIfSafe()
+	if msgType == config.SyncMessage {
+		// Sync forces the backend to finish the extended sequence and send
+		// ReadyForQuery. Drain the whole cycle, update routing state and only
+		// then multiplex connections back.
+		if err := s.proxyResponse(conn); err != nil {
+			_ = conn.SetDeadline(time.Time{})
+			return s.handleBackendFailure(s.extendedSlot, fmt.Errorf("error proxying Sync response: %w", err))
+		}
+		_ = conn.SetDeadline(time.Time{})
 
+		s.applyTxText(s.extQuery)
+		if router.IsSessionModification(s.extQuery) {
+			s.hasSessionVariables = true
+		}
+		s.releaseConnsIfSafe()
+		return nil
+	}
+
+	// Flush ('H') asks the backend to flush responses for the messages already
+	// sent, but it does NOT produce ReadyForQuery. Drain exactly the response
+	// batch up to the terminator of the last forwarded extended action so the
+	// session loop can read the client's next message (typically Sync).
+	if err := s.proxyFlushBatch(conn, s.extLastAction); err != nil {
+		_ = conn.SetDeadline(time.Time{})
+		return s.handleBackendFailure(s.extendedSlot, fmt.Errorf("error proxying Flush response: %w", err))
+	}
+	_ = conn.SetDeadline(time.Time{})
 	return nil
 }
 
 func (s *Session) forwardToPrimary(fullMsg []byte) error {
-	conn, err := s.getBackendConn(router.Primary)
+	conn, err := s.acquireConn(router.Primary)
 	if err != nil {
 		s.sendErrorToClient("ERROR", "08006", fmt.Sprintf("backend connection failed: %v", err))
 		s.sendReadyForQuery()
 		return nil
 	}
 	if _, err := conn.Write(fullMsg); err != nil {
-		return s.handleBackendDisconnect(router.Primary, fmt.Errorf("error forwarding message to RW backend: %w", err))
+		s.discardConn(router.Primary)
+		return s.handleBackendFailure(router.Primary, fmt.Errorf("error forwarding message to RW backend: %w", err))
 	}
-	return s.proxyResponse(conn)
+	if err := s.proxyResponse(conn); err != nil {
+		return s.handleBackendFailure(router.Primary, fmt.Errorf("error proxying response: %w", err))
+	}
+	s.releaseConnsIfSafe()
+	return nil
 }
 
 // forwardCopyFromClient forwards COPY data messages (CopyData, CopyDone, CopyFail)
 // from the client to the backend during a COPY FROM STDIN operation.
 func (s *Session) forwardCopyFromClient(fullMsg []byte) error {
 	// COPY always goes to primary (it's a write operation)
-	conn, err := s.getBackendConn(router.Primary)
+	conn, err := s.acquireConn(router.Primary)
 	if err != nil {
 		s.sendErrorToClient("ERROR", "08006", fmt.Sprintf("backend connection failed: %v", err))
 		s.sendReadyForQuery()
 		return nil
 	}
 	if _, err := conn.Write(fullMsg); err != nil {
-		return s.handleBackendDisconnect(router.Primary, fmt.Errorf("error forwarding COPY data: %w", err))
+		s.discardConn(router.Primary)
+		return s.handleBackendFailure(router.Primary, fmt.Errorf("error forwarding COPY data: %w", err))
 	}
 
 	// After CopyDone or CopyFail, the backend sends CommandComplete + ReadyForQuery
@@ -402,8 +553,9 @@ func (s *Session) forwardCopyFromClient(fullMsg []byte) error {
 	msgType := fullMsg[0]
 	if msgType == config.CopyDone || msgType == config.CopyFail {
 		if err := s.proxyResponse(conn); err != nil {
-			return s.handleBackendDisconnect(router.Primary, fmt.Errorf("error proxying COPY response: %w", err))
+			return s.handleBackendFailure(router.Primary, fmt.Errorf("error proxying COPY response: %w", err))
 		}
+		s.releaseConnsIfSafe()
 	}
 	return nil
 }
@@ -431,7 +583,7 @@ func (s *Session) proxyCopyToClient(backendConn net.Conn) error {
 		}
 
 		resp := buildMessage(msgType, headerBuf[1:5], body)
-		if _, err := s.clientConn.Write(resp); err != nil {
+		if _, err := s.writeClient(resp); err != nil {
 			return err
 		}
 		metrics.BytesTransferred.WithLabelValues("proxy_to_client").Add(float64(len(resp)))
@@ -444,32 +596,22 @@ func (s *Session) proxyCopyToClient(backendConn net.Conn) error {
 	}
 }
 
-// handleBackendDisconnect handles a backend connection failure.
-// If not in a transaction, it drops the broken connection and sends an error to the client.
-// If in a transaction, the session must end because transaction state is lost.
-func (s *Session) handleBackendDisconnect(dest router.Destination, originalErr error) error {
+// handleBackendFailure deals with a backend connection error on a checked-out
+// slot. The broken/dirty connection is always discarded through pool accounting
+// (closed, never reused). Inside a transaction the session cannot continue
+// because transaction state lived on that backend connection, so a FATAL is
+// sent and the Run loop exits; otherwise an ERROR+ReadyForQuery lets the client
+// retry on a fresh connection.
+func (s *Session) handleBackendFailure(dest router.Destination, originalErr error) error {
 	log := logging.FromContext(s.ctx)
-	log.Warn("backend disconnected", "destination", dest.String(), "error", originalErr)
+	log.Warn("backend failure", "destination", dest.String(), "in_transaction", s.inTransaction, "error", originalErr)
+
+	s.discardConn(dest)
 
 	if s.inTransaction {
 		// Transaction state is lost — must kill session
 		s.sendErrorToClient("FATAL", "08006", fmt.Sprintf("backend disconnected during transaction: %v", originalErr))
 		return originalErr
-	}
-
-	// Not in transaction — we can drop the broken connection and let
-	// the next query acquire a fresh one
-	if dest == router.Primary {
-		if s.backendRWConn != nil {
-			s.backendRWConn.Close()
-			s.backendRWConn = nil
-		}
-	} else {
-		if s.backendROConn != nil {
-			s.backendROConn.Close()
-			s.backendROConn = nil
-			s.backendROPool = nil
-		}
 	}
 
 	s.sendErrorToClient("ERROR", "08006", fmt.Sprintf("backend connection lost: %v", originalErr))
@@ -485,21 +627,71 @@ func buildMessage(msgType byte, lengthBytes, body []byte) []byte {
 	return msg
 }
 
-func (s *Session) getBackendConn(dest router.Destination) (net.Conn, error) {
-	var err error
+// acquireConn returns the cached backend connection for dest, checking one
+// out of the pool on first use. The session owns the returned connection until
+// releaseConn (clean cycle) or discardConn (failure/teardown).
+func (s *Session) acquireConn(dest router.Destination) (net.Conn, error) {
 	if dest == router.Primary {
 		if s.backendRWConn == nil {
-			s.backendRWConn, err = s.proxy.poolManager.GetRW(s.ctx)
+			conn, err := s.proxy.poolManager.GetRW(s.ctx)
+			if err != nil {
+				return nil, err
+			}
+			s.backendRWConn = conn
 		}
-		return s.backendRWConn, err
+		return s.backendRWConn, nil
 	}
+
 	if s.backendROConn == nil {
-		s.backendROConn, s.backendROPool, err = s.proxy.poolManager.GetRO(s.ctx)
+		conn, pool, err := s.proxy.poolManager.GetRO(s.ctx)
+		if err != nil {
+			return nil, err
+		}
+		s.backendROConn = conn
+		s.backendROPool = pool
 	}
-	return s.backendROConn, err
+	return s.backendROConn, nil
 }
 
-func (s *Session) releaseROIfSafe() {
+// acquireForQuery resolves the connection for a query with routing decision
+// dest and reports the slot that actually owns it. A Replica decision first
+// tries a healthy replica pool; when no replica is available it falls back to
+// the session's primary slot — usually the Init connection already checked
+// out for this session. Reusing that slot (instead of checking a second
+// primary connection from the pool) gives the fast primary fallback required
+// when replicas are down and avoids a circular pool wait during a concurrent
+// handshake storm.
+func (s *Session) acquireForQuery(dest router.Destination) (net.Conn, router.Destination, error) {
+	if dest == router.Primary {
+		conn, err := s.acquireConn(router.Primary)
+		return conn, router.Primary, err
+	}
+
+	conn, pool, ok, err := s.proxy.poolManager.GetReplicaRO(s.ctx)
+	if err != nil {
+		return nil, router.Replica, err
+	}
+	if ok {
+		s.backendROConn = conn
+		s.backendROPool = pool
+		return conn, router.Replica, nil
+	}
+
+	// No replica available: pin this read to the session primary slot.
+	primaryConn, err := s.acquireConn(router.Primary)
+	return primaryConn, router.Primary, err
+}
+
+// releaseConn returns a clean connection to its owning pool and clears the
+// session slot.
+func (s *Session) releaseConn(dest router.Destination) {
+	if dest == router.Primary {
+		if s.backendRWConn != nil {
+			s.proxy.poolManager.PutRW(s.backendRWConn)
+			s.backendRWConn = nil
+		}
+		return
+	}
 	if s.backendROConn != nil {
 		s.proxy.poolManager.PutRO(s.backendROConn, s.backendROPool)
 		s.backendROConn = nil
@@ -507,18 +699,32 @@ func (s *Session) releaseROIfSafe() {
 	}
 }
 
-// releaseConnsIfSafe releases both RW and RO connections back to the pool
-// when the session is not in a transaction and has no session variables.
-// This enables connection multiplexing: other sessions can reuse these connections.
-func (s *Session) releaseConnsIfSafe() {
-	if s.inTransaction || s.hasSessionVariables {
+// discardConn closes a broken or protocol-dirty connection via its pool so the
+// pool's active accounting and backend socket counts stay correct.
+func (s *Session) discardConn(dest router.Destination) {
+	if dest == router.Primary {
+		if s.backendRWConn != nil {
+			s.proxy.poolManager.DiscardRW(s.backendRWConn)
+			s.backendRWConn = nil
+		}
 		return
 	}
-	if s.backendRWConn != nil {
-		s.proxy.poolManager.PutRW(s.backendRWConn)
-		s.backendRWConn = nil
+	if s.backendROConn != nil {
+		s.proxy.poolManager.DiscardRO(s.backendROConn, s.backendROPool)
+		s.backendROConn = nil
+		s.backendROPool = nil
 	}
-	s.releaseROIfSafe()
+}
+
+// releaseConnsIfSafe returns both slots to their pools when the session is not
+// pinned. This is the connection-multiplexing path that keeps active backend
+// connections bounded by pool sizes under high client concurrency.
+func (s *Session) releaseConnsIfSafe() {
+	if s.pinned() {
+		return
+	}
+	s.releaseConn(router.Primary)
+	s.releaseConn(router.Replica)
 }
 
 func (s *Session) extractQueryFromParse(msgBody []byte) string {
@@ -544,6 +750,68 @@ func (s *Session) extractQueryFromParse(msgBody []byte) string {
 	return string(msgBody[i:j])
 }
 
+// flushBatchTerminators returns the backend message types that end the
+// response batch produced by the last forwarded extended-protocol action.
+func flushBatchTerminators(lastAction byte) map[byte]bool {
+	switch lastAction {
+	case config.ParseMessage:
+		return map[byte]bool{'1': true, config.ErrorResponse: true} // ParseComplete / ErrorResponse
+	case config.BindMessage:
+		return map[byte]bool{'2': true, config.ErrorResponse: true} // BindComplete / ErrorResponse
+	case config.ExecuteMessage:
+		return map[byte]bool{config.CommandComplete: true, config.EmptyQuery: true, config.ErrorResponse: true}
+	case config.DescribeMessage:
+		return map[byte]bool{config.RowDescription: true, noDataMessage: true, config.ErrorResponse: true}
+	case config.CloseMessage:
+		return map[byte]bool{'3': true, config.ErrorResponse: true} // CloseComplete / ErrorResponse
+	default:
+		// Unknown action: fall back to draining until ReadyForQuery.
+		return map[byte]bool{config.ReadyForQuery: true}
+	}
+}
+
+// proxyFlushBatch forwards backend messages until the terminator of the
+// current Flush response batch. It mirrors proxyResponse's framing and
+// metrics but stops at the batch boundary instead of waiting for Z.
+func (s *Session) proxyFlushBatch(backendConn net.Conn, lastAction byte) error {
+	headerBuf := make([]byte, 5)
+	terminators := flushBatchTerminators(lastAction)
+
+	for {
+		if _, err := io.ReadFull(backendConn, headerBuf[:1]); err != nil {
+			return err
+		}
+		msgType := headerBuf[0]
+
+		if _, err := io.ReadFull(backendConn, headerBuf[1:5]); err != nil {
+			return err
+		}
+		length := int32(binary.BigEndian.Uint32(headerBuf[1:5]))
+		if length < 4 || length > config.MaxMessageSize {
+			return fmt.Errorf("invalid backend message length %d", length)
+		}
+
+		body := make([]byte, length-4)
+		if len(body) > 0 {
+			if _, err := io.ReadFull(backendConn, body); err != nil {
+				return err
+			}
+		}
+
+		resp := buildMessage(msgType, headerBuf[1:5], body)
+		if _, err := s.writeClient(resp); err != nil {
+			return err
+		}
+		metrics.BytesTransferred.WithLabelValues("proxy_to_client").Add(float64(len(resp)))
+
+		if terminators[msgType] {
+			return nil
+		}
+	}
+}
+
+// proxyResponse reads a complete backend response cycle, forwards every
+// message to the client and returns when ReadyForQuery is received.
 func (s *Session) proxyResponse(backendConn net.Conn) error {
 	headerBuf := make([]byte, 5)
 	for {
@@ -556,6 +824,9 @@ func (s *Session) proxyResponse(backendConn net.Conn) error {
 			return err
 		}
 		length := int32(binary.BigEndian.Uint32(headerBuf[1:5]))
+		if length < 4 || length > config.MaxMessageSize {
+			return fmt.Errorf("invalid backend message length %d", length)
+		}
 
 		body := make([]byte, length-4)
 		if len(body) > 0 {
@@ -565,7 +836,7 @@ func (s *Session) proxyResponse(backendConn net.Conn) error {
 		}
 
 		resp := buildMessage(msgType, headerBuf[1:5], body)
-		if _, err := s.clientConn.Write(resp); err != nil {
+		if _, err := s.writeClient(resp); err != nil {
 			return err
 		}
 
@@ -602,6 +873,9 @@ func (s *Session) proxyResponse(backendConn net.Conn) error {
 		}
 
 		if msgType == config.ReadyForQuery {
+			if len(body) >= 1 {
+				s.applyReadyStatus(body[0])
+			}
 			return nil
 		}
 	}
@@ -609,19 +883,19 @@ func (s *Session) proxyResponse(backendConn net.Conn) error {
 
 func (s *Session) handleAuthResponse(backendConn net.Conn) error {
 	headerBuf := make([]byte, 5)
-	if _, err := io.ReadFull(s.clientConn, headerBuf[:1]); err != nil {
+	if err := s.readClientFull(headerBuf[:1]); err != nil {
 		return err
 	}
 	msgType := headerBuf[0]
 
-	if _, err := io.ReadFull(s.clientConn, headerBuf[1:5]); err != nil {
+	if err := s.readClientFull(headerBuf[1:5]); err != nil {
 		return err
 	}
 	length := int32(binary.BigEndian.Uint32(headerBuf[1:5]))
 
 	body := make([]byte, length-4)
 	if len(body) > 0 {
-		if _, err := io.ReadFull(s.clientConn, body); err != nil {
+		if err := s.readClientFull(body); err != nil {
 			return err
 		}
 	}
@@ -634,14 +908,16 @@ func (s *Session) handleAuthResponse(backendConn net.Conn) error {
 	return nil
 }
 
+// Cleanup releases every resource still owned by the session. Any backend
+// connection still held at this point is in an uncertain protocol state
+// (client disconnected mid-cycle, transaction aborted, or init failed), so it
+// is closed through pool accounting rather than returned to the idle pool:
+// this guarantees no connection/accounting leak and prevents a dirty
+// connection from being reused by another session.
 func (s *Session) Cleanup() {
 	s.cancel()
-	if s.backendRWConn != nil {
-		s.proxy.poolManager.PutRW(s.backendRWConn)
-	}
-	if s.backendROConn != nil {
-		s.proxy.poolManager.PutRO(s.backendROConn, s.backendROPool)
-	}
+	s.discardConn(router.Primary)
+	s.discardConn(router.Replica)
 }
 
 func HandleHandshake(clientConn net.Conn, tlsConfig *tls.Config) ([]byte, error) {

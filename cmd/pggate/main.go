@@ -80,6 +80,8 @@ func main() {
 		PoolManager:  pm,
 		Router:       r,
 		QueryTimeout: cfg.Pool.QueryTimeout,
+		ReadTimeout:  cfg.Listener.ReadTimeout,
+		WriteTimeout: cfg.Listener.WriteTimeout,
 		TLSConfig:    clientTLS,
 	})
 

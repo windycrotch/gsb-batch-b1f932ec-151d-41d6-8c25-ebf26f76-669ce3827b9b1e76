@@ -88,6 +88,39 @@ PgGate exposes a monitoring endpoint (default port 8080) providing standard metr
 - Query distribution metrics (Primary vs. Replica routing).
 - Error rates and backend health statistics.
 
+## Testing and Acceptance
+
+The unit suites cover routing, the connection pool (cap enforcement, circuit
+breaker, retry/backoff, context cancellation) and configuration. The
+`internal/proxy` package additionally contains an end-to-end acceptance suite
+(`e2e_*_test.go`) that runs the real listener → proxy → pool stack against an
+in-process PostgreSQL wire-protocol mock cluster (one primary + two replicas)
+and verifies:
+
+- read/write split and transaction pinning (`BEGIN`/`COMMIT`/`ROLLBACK`) on
+  both the Simple and Extended Query protocols;
+- session-variable (`SET`) pinning;
+- fast primary fallback when replicas are marked unhealthy or their processes
+  are killed (fallback P99 budget 500ms);
+- connection reclamation after abrupt client disconnects (in a transaction,
+  after a query, and mid-query on a slow backend);
+- isolation across 50 concurrent mixed-read/write/transaction sessions;
+- a 50-client read-only stress with P95 ≤ 200ms and active backend connections
+  never exceeding the sum of the configured pool sizes.
+
+```bash
+go test ./... -count=1 -race
+go test ./internal/proxy/ -run TestE2E -count=1 -v
+# Long stability run (default stress window is 2s; this selects 30s):
+PGGATE_STRESS_SECONDS=30 go test ./internal/proxy/ -run TestE2E_A6_A7_Stress50 -count=1 -v
+```
+
+The pool benchmark probe used by CI:
+
+```bash
+go test ./internal/pool/... -bench=. -benchtime=10s -count=3 -run='^$'
+```
+
 ---
 
 *PgGate: Reliable, protocol-aware database orchestration.*

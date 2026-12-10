@@ -22,6 +22,8 @@ type ListenerConfig struct {
 type Server struct {
 	cfg         ListenerConfig
 	listener    net.Listener
+	listenMu    sync.RWMutex
+	ready       chan struct{}
 	proxy       *proxy.Proxy
 	rateLimiter *ratelimit.IPRateLimiter
 
@@ -31,27 +33,41 @@ type Server struct {
 }
 
 func NewServer(cfg ListenerConfig, p *proxy.Proxy, rl *ratelimit.IPRateLimiter) *Server {
+	if cfg.MaxConnections <= 0 {
+		cfg.MaxConnections = 1000
+	}
 	return &Server{
 		cfg:         cfg,
 		proxy:       p,
 		rateLimiter: rl,
 		sem:         make(chan struct{}, cfg.MaxConnections),
 		quit:        make(chan struct{}),
+		ready:       make(chan struct{}),
 	}
 }
 
+// Ready returns a channel that is closed once the listener has bound its
+// socket (or Start has returned with a bind error, in which case the channel
+// is also closed and Addr stays nil).
+func (s *Server) Ready() <-chan struct{} { return s.ready }
+
 func (s *Server) Start() error {
-	var err error
-	s.listener, err = net.Listen("tcp", s.cfg.Address)
+	ln, err := net.Listen("tcp", s.cfg.Address)
 	if err != nil {
+		close(s.ready)
 		return err
 	}
 
+	s.listenMu.Lock()
+	s.listener = ln
+	s.listenMu.Unlock()
+	close(s.ready)
+
 	log := logging.L()
-	log.Info("listener started", "address", s.cfg.Address)
+	log.Info("listener started", "address", ln.Addr().String())
 
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-s.quit:
@@ -88,12 +104,25 @@ func (s *Server) Start() error {
 	}
 }
 
+// Addr returns the underlying listener address once Start has bound it.
+func (s *Server) Addr() net.Addr {
+	s.listenMu.RLock()
+	defer s.listenMu.RUnlock()
+	if s.listener == nil {
+		return nil
+	}
+	return s.listener.Addr()
+}
+
 func (s *Server) Stop(timeout time.Duration) {
 	log := logging.L()
 	close(s.quit)
 
-	if s.listener != nil {
-		_ = s.listener.Close()
+	s.listenMu.RLock()
+	ln := s.listener
+	s.listenMu.RUnlock()
+	if ln != nil {
+		_ = ln.Close()
 	}
 
 	// Wait for existing connections with timeout
@@ -122,12 +151,9 @@ func (s *Server) handleConnection(conn net.Conn) {
 		_ = conn.Close()
 	}()
 
-	if s.cfg.ReadTimeout > 0 {
-		_ = conn.SetReadDeadline(time.Now().Add(s.cfg.ReadTimeout))
-	}
-	if s.cfg.WriteTimeout > 0 {
-		_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
-	}
+	// Idle read/write deadlines are applied per protocol read/write inside the
+	// proxy session (renewed for every message), so a long-lived connection is
+	// not killed by a single absolute deadline set at accept time.
 
 	log := logging.L()
 	log.Debug("accepted connection", "remote", conn.RemoteAddr())

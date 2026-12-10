@@ -20,6 +20,11 @@ type PoolManager struct {
 	maxReplicaLag int64
 }
 
+// roReplicaAcquireBudget bounds the time spent sweeping replica pools before
+// falling back to the primary. Local mock/refused failures are immediate; the
+// budget only prevents a black-holed replica from eating the failover SLA.
+const roReplicaAcquireBudget = 250 * time.Millisecond
+
 type PoolManagerConfig struct {
 	PrimaryAddr     string
 	ReplicaAddrs    []string
@@ -69,43 +74,99 @@ func (pm *PoolManager) PutRW(conn net.Conn) {
 	pm.RWPool.Put(conn)
 }
 
-func (pm *PoolManager) GetRO(ctx context.Context) (net.Conn, *Pool, error) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+// DiscardRW closes a broken/dirty primary connection with pool accounting.
+func (pm *PoolManager) DiscardRW(conn net.Conn) {
+	pm.RWPool.Discard(conn)
+}
 
+// GetReplicaRO tries healthy replica pools with fast, non-blocking
+// acquisition in round-robin order. It never touches the primary pool.
+// ok is false when no replica exists or every replica fails fast; the caller
+// then performs primary fallback itself (for a proxy session this reuses
+// the session's already-authenticated primary connection, avoiding a nested
+// primary checkout that could deadlock under a connection-pool storm).
+func (pm *PoolManager) GetReplicaRO(ctx context.Context) (net.Conn, *Pool, bool, error) {
+	pm.mu.Lock()
 	if len(pm.ROPool) == 0 {
-		conn, err := pm.RWPool.Get(ctx)
-		return conn, pm.RWPool, err
+		pm.mu.Unlock()
+		return nil, nil, false, nil
 	}
 
-	// Try healthy replicas first, round-robin
-	tried := 0
-	for tried < len(pm.ROPool) {
-		pool := pm.ROPool[pm.nextRO]
-		pm.nextRO = (pm.nextRO + 1) % len(pm.ROPool)
-		tried++
+	start := pm.nextRO
+	pm.nextRO = (start + 1) % len(pm.ROPool)
+	pools := make([]*Pool, len(pm.ROPool))
+	copy(pools, pm.ROPool)
+	pm.mu.Unlock()
 
+	replicaCtx, cancel := context.WithTimeout(ctx, roReplicaAcquireBudget)
+	defer cancel()
+
+	for off := 0; off < len(pools); off++ {
+		pool := pools[(start+off)%len(pools)]
 		if !pool.Healthy() {
 			continue
 		}
-
-		conn, err := pool.Get(ctx)
+		conn, err := pool.GetFast(replicaCtx)
 		if err != nil {
-			pool.RecordFailure()
-			logging.L().Warn("replica get failed, trying next", "address", pool.Address(), "error", err)
+			// GetFast already records dial failures on the pool circuit; log
+			// and try the next replica without retry amplification.
+			logging.L().Warn("replica acquire failed, trying next", "address", pool.Address(), "error", err)
 			continue
 		}
+		return conn, pool, true, nil
+	}
+	return nil, nil, false, nil
+}
+
+// GetRO acquires a read-only connection. Healthy replicas are tried in
+// round-robin order with a fast, non-blocking acquisition per replica; the
+// manager mutex is never held during network I/O so concurrent sessions do
+// not serialize on pool acquisition. When every replica is unhealthy or
+// fails fast, the request falls back to the primary immediately. The returned
+// *Pool is the pool that owns the connection (which may be RWPool for a
+// fallback), so PutRO/DiscardRO must be called with it.
+func (pm *PoolManager) GetRO(ctx context.Context) (net.Conn, *Pool, error) {
+	if conn, pool, ok, err := pm.GetReplicaRO(ctx); err == nil && ok {
 		return conn, pool, nil
 	}
 
-	// All replicas unhealthy — fallback to primary
+	// All replicas unavailable — fallback to primary.
 	logging.L().Warn("all replicas unhealthy, falling back to primary")
 	conn, err := pm.RWPool.Get(ctx)
-	return conn, pm.RWPool, err
+	if err != nil {
+		return nil, pm.RWPool, fmt.Errorf("read fallback to primary failed: %w", err)
+	}
+	return conn, pm.RWPool, nil
 }
 
 func (pm *PoolManager) PutRO(conn net.Conn, pool *Pool) {
+	if pool == nil {
+		pool = pm.RWPool
+	}
 	pool.Put(conn)
+}
+
+// ROPoolActive returns the total checked-out connection count across all
+// replica pools.
+func (pm *PoolManager) ROPoolActive() int64 {
+	pm.mu.Lock()
+	pools := make([]*Pool, len(pm.ROPool))
+	copy(pools, pm.ROPool)
+	pm.mu.Unlock()
+	var total int64
+	for _, p := range pools {
+		total += p.ActiveCount()
+	}
+	return total
+}
+
+// DiscardRO closes a broken/dirty read-only connection (possibly a primary
+// fallback connection) with the owning pool's accounting.
+func (pm *PoolManager) DiscardRO(conn net.Conn, pool *Pool) {
+	if pool == nil {
+		pool = pm.RWPool
+	}
+	pool.Discard(conn)
 }
 
 func (pm *PoolManager) Close() {

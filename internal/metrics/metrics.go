@@ -96,11 +96,11 @@ func init() {
 	)
 }
 
-func IncActiveConnections()  { ActiveClientConnections.Inc() }
-func DecActiveConnections()  { ActiveClientConnections.Dec() }
-func IncTotalQueries()       { TotalQueries.Inc() }
-func IncPrimaryQueries()     { PrimaryQueries.Inc() }
-func IncReplicaQueries()     { ReplicaQueries.Inc() }
+func IncActiveConnections()    { ActiveClientConnections.Inc() }
+func DecActiveConnections()    { ActiveClientConnections.Dec() }
+func IncTotalQueries()         { TotalQueries.Inc() }
+func IncPrimaryQueries()       { PrimaryQueries.Inc() }
+func IncReplicaQueries()       { ReplicaQueries.Inc() }
 func IncErrors(errType string) { Errors.WithLabelValues(errType).Inc() }
 
 func ObserveQueryDuration(dest string, d time.Duration) {

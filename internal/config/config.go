@@ -11,12 +11,12 @@ import (
 )
 
 type Config struct {
-	Listener ListenerConfig `yaml:"listener"`
-	Backend  BackendConfig  `yaml:"backend"`
-	Pool     PoolConfig     `yaml:"pool"`
-	TLS      TLSConfig      `yaml:"tls"`
-	Metrics  MetricsConfig  `yaml:"metrics"`
-	Logging  LoggingConfig  `yaml:"logging"`
+	Listener  ListenerConfig  `yaml:"listener"`
+	Backend   BackendConfig   `yaml:"backend"`
+	Pool      PoolConfig      `yaml:"pool"`
+	TLS       TLSConfig       `yaml:"tls"`
+	Metrics   MetricsConfig   `yaml:"metrics"`
+	Logging   LoggingConfig   `yaml:"logging"`
 	RateLimit RateLimitConfig `yaml:"rate_limit"`
 }
 
@@ -37,12 +37,12 @@ type BackendNode struct {
 }
 
 type PoolConfig struct {
-	PrimarySize    int           `yaml:"primary_size"`
-	ReplicaSize    int           `yaml:"replica_size"`
-	IdleTimeout    time.Duration `yaml:"idle_timeout"`
+	PrimarySize     int           `yaml:"primary_size"`
+	ReplicaSize     int           `yaml:"replica_size"`
+	IdleTimeout     time.Duration `yaml:"idle_timeout"`
 	CleanupInterval time.Duration `yaml:"cleanup_interval"`
-	QueryTimeout   time.Duration `yaml:"query_timeout"`
-	MaxReplicaLag  int64         `yaml:"max_replica_lag"` // seconds; 0 disables lag check
+	QueryTimeout    time.Duration `yaml:"query_timeout"`
+	MaxReplicaLag   int64         `yaml:"max_replica_lag"` // seconds; 0 disables lag check
 }
 
 type TLSConfig struct {
@@ -62,9 +62,9 @@ type LoggingConfig struct {
 }
 
 type RateLimitConfig struct {
-	Enabled       bool    `yaml:"enabled"`
+	Enabled        bool    `yaml:"enabled"`
 	RequestsPerSec float64 `yaml:"requests_per_sec"`
-	Burst         int     `yaml:"burst"`
+	Burst          int     `yaml:"burst"`
 }
 
 type ShutdownConfig struct {
