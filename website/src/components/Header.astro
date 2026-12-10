@@ -1,0 +1,86 @@
+---
+import { config } from "virtual:nimbus/config";
+import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { SearchTrigger } from "@/components/ui/search";
+
+interface Props {
+  current?: string;
+}
+
+const { current = "" } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, "") || "";
+const home = `${base}/`;
+const docsHome = `${base}/start/getting-started/`;
+const github = config.github;
+
+const nav = [
+  { href: `${base}/start/getting-started/`, label: "Docs", match: "start/" },
+  { href: `${base}/how-it-works/`, label: "How it works", match: "how-it-works" },
+  { href: `${base}/reference/compatibility-matrix/`, label: "Compatibility", match: "compatibility" },
+  { href: `${base}/project/changelog/`, label: "Changelog", match: "changelog" },
+];
+---
+
+<header
+  class="sticky top-0 z-40 border-b border-border/80 bg-background/85 backdrop-blur-md"
+  style={`height: var(--nb-header-height)`}
+>
+  <div class="mx-auto flex h-full max-w-[90rem] items-center gap-4 px-4 sm:px-6">
+    <a href={home} class="flex shrink-0 items-center gap-2.5 no-underline">
+      <img
+        src={`${base}/logo.jpg`}
+        alt=""
+        width="28"
+        height="28"
+        class="h-7 w-7 rounded-md object-cover ring-1 ring-border"
+      />
+      <span class="text-sm font-semibold tracking-tight text-foreground sm:text-[0.95rem]">
+        {config.title}
+      </span>
+    </a>
+
+    <nav class="ml-2 hidden items-center gap-1 md:flex" aria-label="Primary">
+      {
+        nav.map((item) => {
+          const active = current.includes(item.match);
+          return (
+            <a
+              href={item.href}
+              class:list={[
+                "rounded-md px-2.5 py-1.5 text-sm no-underline transition-colors",
+                active
+                  ? "bg-accent text-accent-foreground font-medium"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
+              ]}
+            >
+              {item.label}
+            </a>
+          );
+        })
+      }
+    </nav>
+
+    <div class="ml-auto flex items-center gap-1.5">
+      {config.search !== false && <SearchTrigger />}
+      <ThemeToggle />
+      {
+        github && (
+          <a
+            href={github}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="hidden rounded-md px-2.5 py-1.5 text-sm font-medium text-muted-foreground no-underline hover:bg-muted hover:text-foreground sm:inline-flex"
+          >
+            GitHub
+          </a>
+        )
+      }
+      <a
+        href={docsHome}
+        class="inline-flex items-center rounded-full bg-primary px-3 py-1.5 text-sm font-semibold text-primary-foreground no-underline shadow-sm hover:brightness-110"
+      >
+        Get started
+      </a>
+    </div>
+  </div>
+</header>

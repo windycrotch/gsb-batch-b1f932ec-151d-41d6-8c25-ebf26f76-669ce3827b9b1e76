@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# PATH wrapper: Claude Code on SuperGrok via llm-gateway.
+# Extra args are forwarded to `claude` (so `claude-grok --help` is `claude --help`).
+#
+# Must not run under /bin/sh — helpers define hyphenated functions (cc-gateway-up).
+# Install:
+#   llm-gateway helpers install
+#   ln -sf ~/.config/inja-gateway/scripts/claude-grok ~/.local/bin/claude-grok
+#
+# Env overrides: KEY CC_MODEL CC_GROK_HEAVY CLAUDE_BIN
+# Optional: CC_ALLOW_DANGEROUSLY_SKIP_PERMISSIONS=1
+# Optional: CLAUDE_CODE_EFFORT_LEVEL / CC_ULTRACODE=1 (do not default — they pin /effort)
+set -e
+
+# --help / --version: identical to `claude`, no gateway, no helper source.
+for a in "$@"; do
+  case "$a" in
+    -h|--help|-v|--version)
+      exec "${CLAUDE_BIN:-claude}" "$@"
+      ;;
+  esac
+done
+
+eval "$(llm-gateway helpers source)"
+
+export KEY="${KEY:-local-dev}"
+export CC_MODEL="${CC_MODEL:-grok-4.6}"
+export CC_GROK_HEAVY="${CC_GROK_HEAVY:-grok-4.6}"
+
+extra=()
+has_skip=0
+for a in "$@"; do
+  case "$a" in
+    --allow-dangerously-skip-permissions) has_skip=1 ;;
+  esac
+done
+if [[ "${CC_ALLOW_DANGEROUSLY_SKIP_PERMISSIONS:-}" == "1" && $has_skip -eq 0 ]]; then
+  extra+=(--allow-dangerously-skip-permissions)
+fi
+
+# Function, not a binary — do not exec.
+cc-grok "${extra[@]}" "$@"
