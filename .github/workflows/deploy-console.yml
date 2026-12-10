@@ -1,0 +1,84 @@
+name: Deploy Roled Console
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types:
+      - completed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: staging
+        type: choice
+        options:
+          - staging
+          - production
+
+jobs:
+  deploy:
+    name: Deploy Console
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.environment || 'staging' }}
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - name: Validate environment input
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          ENV="${{ github.event.inputs.environment }}"
+          if [ "$ENV" != "staging" ] && [ "$ENV" != "production" ]; then
+            echo "Invalid environment: $ENV. Use 'staging' or 'production'."
+            exit 1
+          fi
+
+      - name: Validate workflow ref matches environment
+        id: validate-ref
+        run: |
+          ENV="${{ github.event_name == 'workflow_dispatch' && github.event.inputs.environment || 'staging' }}"
+          echo "GITHUB_REF=${GITHUB_REF}"
+          if [ "$ENV" = "production" ]; then
+            if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+              echo "For production, run this workflow using a tag in 'Use workflow from'."
+              exit 1
+            fi
+          fi
+          echo "env=$ENV" >> $GITHUB_OUTPUT
+
+      - name: Checkout selected ref
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+
+      - name: Use Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: console/package-lock.json
+
+      - name: Install dependencies (console)
+        working-directory: ./console
+        run: npm ci
+
+      - name: Build console (vite)
+        working-directory: ./console
+        env:
+          VITE_AUTH_BASE_URL: ${{ secrets.VITE_AUTH_BASE_URL }}
+          VITE_DOCS_BASE_URL: ${{ secrets.VITE_DOCS_BASE_URL }}
+          VITE_POSTHOG_PROJECT_TOKEN: ${{ secrets.VITE_POSTHOG_PROJECT_TOKEN }}
+          VITE_POSTHOG_HOST: ${{ secrets.VITE_POSTHOG_HOST }}
+        run: npm run build
+
+      - name: Deploy
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy ./console/dist --project-name=${{ secrets.CLOUDFLARE_PAGES_CONSOLE_PROJECT_NAME }} --commit-dirty=true --branch=main
