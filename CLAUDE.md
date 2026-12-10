@@ -50,6 +50,7 @@ fields.go / digest.go      ← Component field abstraction + Content-Digest head
 - **`Fields`** (`fields.go`) — specifies which HTTP components (headers, derived components) to include in the signature. Use the `Fields("header1", "@method", ...)` helper or `NewFields()` for complex cases.
 - **`Message` / `MessageDetails`** (`message.go`) — internal canonicalized request/response representation. `MessageDetails` is the public output of `RequestDetails` / `ResponseDetails`.
 - **`HandlerConfig` / `ClientConfig`** (`config.go`) — configures server-side and client-side HTTP wrappers.
+- **`ReplayCache`** (`replay.go`) — sharded, TTL- and size-bounded store of seen signatures for replay prevention. Enable on the server with `HandlerConfig.SetReplayCache`; consulted only after full verification. Call `Close()` on shutdown.
 
 ### JWX dual-version support
 

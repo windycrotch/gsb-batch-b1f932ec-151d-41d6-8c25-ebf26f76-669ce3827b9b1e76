@@ -264,6 +264,7 @@ type HandlerConfig struct {
 	digestSchemesSend []string
 	digestSchemesRecv []string
 	maxBodySize       int64
+	replayCache       *ReplayCache
 }
 
 // NewHandlerConfig generates a default configuration. When verification or respectively,
@@ -358,6 +359,21 @@ func (h *HandlerConfig) SetDigestSchemesRecv(s []string) *HandlerConfig {
 // Default: 0 (no limit).
 func (h *HandlerConfig) SetMaxBodySize(maxBytes int64) *HandlerConfig {
 	h.maxBodySize = maxBytes
+	return h
+}
+
+// SetReplayCache enables replay protection for verified requests. When set, a
+// signature that verifies successfully is recorded in the cache and may be
+// processed at most once within its validity window; an identical replay (same
+// key ID, nonce and created — or the same raw signature when no nonce is used)
+// is rejected with the reqNotVerified response (HTTP 401 by default) and never
+// reaches the wrapped handler. Concurrent arrivals of the same signature are
+// admitted exactly once. The cache is only consulted after full verification,
+// so forged or tampered signatures are never admitted by the dedup logic and
+// cannot poison a legitimate client's nonce. Call ReplayCache.Close during
+// shutdown to stop its cleanup goroutine. Default: nil (no replay protection).
+func (h *HandlerConfig) SetReplayCache(c *ReplayCache) *HandlerConfig {
+	h.replayCache = c
 	return h
 }
 
