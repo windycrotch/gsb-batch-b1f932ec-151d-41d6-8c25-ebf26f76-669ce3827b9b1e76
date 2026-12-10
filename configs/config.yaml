@@ -1,0 +1,43 @@
+# Default configuration for native development. Compose overrides these values
+# with BURROW_* variables from .env. Native commands never load .env.
+env: dev
+
+bootstrap:
+  admin_username: admin
+  admin_name: Administrator
+  admin_email: ""
+  # Public development example; production seed requires an independent value.
+  # Used only for first creation. Re-running seed never resets the password.
+  admin_password: Burrow-development-admin-2026
+
+server:
+  listen_addr: :8080
+  issuer: http://localhost:8080
+  static_dir: web/dist
+  trusted_proxies: []
+
+database:
+  driver: sqlite
+  dsn: burrow.db
+
+security:
+  # MFA is disabled by default. Set true to require TOTP for every account.
+  # Disabling preserves existing bindings.
+  mfa_enabled: false
+  # Public development example only; production rejects this value.
+  # Generate a deployment key with: openssl rand -base64 32
+  master_key: "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
+  # Used only when master_key is empty. Development creates a missing file
+  # once (0600); production requires an existing file.
+  master_key_file: data/master.key
+
+session:
+  ttl: 8h
+
+oidc:
+  token_ttl: 5m
+  auth_code_ttl: 60s
+  login_ttl: 10m
+
+audit:
+  retention: 2160h
