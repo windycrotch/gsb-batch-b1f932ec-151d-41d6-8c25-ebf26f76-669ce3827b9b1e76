@@ -111,6 +111,8 @@ func writeCreateSessionWaitError(rw http.ResponseWriter, waitErr *browserError) 
 		writeErrorResponse(rw, http.StatusInternalServerError, selenium.ErrUnknown(waitErr.err))
 	case browserContextDone:
 		writeErrorResponse(rw, http.StatusInternalServerError, selenium.ErrUnknown(ErrInternal))
+	case browserShuttingDown:
+		writeErrorResponse(rw, http.StatusServiceUnavailable, selenium.ErrUnknown(ErrInternal))
 	default:
 		writeErrorResponse(rw, http.StatusInternalServerError, selenium.ErrUnknown(ErrInternal))
 	}
@@ -132,6 +134,8 @@ func writeWSWaitError(rw http.ResponseWriter, waitErr *browserError) {
 		http.Error(rw, "browser event stream error", http.StatusInternalServerError)
 	case browserContextDone:
 		http.Error(rw, "context cancelled, stopping browser event stream", http.StatusInternalServerError)
+	case browserShuttingDown:
+		http.Error(rw, "service shutting down, stopping browser event stream", http.StatusServiceUnavailable)
 	default:
 		http.Error(rw, "internal server error", http.StatusInternalServerError)
 	}
@@ -153,6 +157,8 @@ func writeMcpWaitError(rw http.ResponseWriter, waitErr *browserError) {
 		jsonrpc.WriteError(rw, http.StatusInternalServerError, jsonrpc.InternalError, "Internal error: browser event stream error")
 	case browserContextDone:
 		jsonrpc.WriteError(rw, http.StatusInternalServerError, jsonrpc.InternalError, "Internal error: context cancelled, stopping browser event stream")
+	case browserShuttingDown:
+		jsonrpc.WriteError(rw, http.StatusServiceUnavailable, jsonrpc.InternalError, "Internal error: service shutting down")
 	default:
 		jsonrpc.WriteError(rw, http.StatusInternalServerError, jsonrpc.InternalError, "Internal error")
 	}

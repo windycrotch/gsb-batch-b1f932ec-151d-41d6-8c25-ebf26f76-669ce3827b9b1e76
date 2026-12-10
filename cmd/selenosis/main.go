@@ -114,6 +114,10 @@ func main() {
 	stop()
 	log.Info().Msg("Shutting down HTTP server...")
 
+	// Stop any create that is still waiting for its browser before the server
+	// drain begins, so a shutdown does not have to wait out BrowserStartTimeout.
+	svc.Shutdown()
+
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

@@ -9,20 +9,22 @@ type Payload map[string]any
 
 type Value map[string]any
 
+// UpdateSessionId replaces the session id in the payload, whether it sits at
+// the top level of the WebDriver response or under "value". It reports whether
+// a session id was present and replaced.
 func (s Payload) UpdateSessionId(sessionId string) bool {
-	if _, ok := s["sessionId"].(string); !ok {
-		value, ok := s["value"]
-		if ok {
-			valueMap, ok := value.(map[string]any)
-			if ok {
-				_, ok = valueMap["sessionId"].(string)
-				if ok {
-					s["value"].(map[string]any)["sessionId"] = sessionId
-					return true
-				}
-			}
+	if _, ok := s["sessionId"].(string); ok {
+		s["sessionId"] = sessionId
+		return true
+	}
+
+	if value, ok := s["value"].(map[string]any); ok {
+		if _, ok := value["sessionId"].(string); ok {
+			value["sessionId"] = sessionId
+			return true
 		}
 	}
+
 	return false
 }
 

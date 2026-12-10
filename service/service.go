@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	browserv1 "github.com/alcounit/browser-controller/apis/browser/v1"
@@ -40,6 +41,7 @@ var (
 const (
 	maxRequestBodySize = 1 << 20 // 1 MB
 	wdHubPrefix        = "/wd/hub"
+	mcpSessionHeader   = "Mcp-Session-Id"
 
 	defaultRetryInitialDelay = 100 * time.Millisecond
 	defaultRetryMaxDelay     = 500 * time.Millisecond
@@ -53,6 +55,9 @@ const (
 type Service struct {
 	client browserclient.Client
 	config ServiceConfig
+
+	shutdown     chan struct{}
+	shutdownOnce sync.Once
 }
 
 type ServiceConfig struct {
@@ -72,6 +77,7 @@ const (
 	browserNotReady
 	browserStreamError
 	browserContextDone
+	browserShuttingDown
 )
 
 type sessionType string
@@ -85,9 +91,25 @@ const (
 
 func NewService(client browserclient.Client, config ServiceConfig) *Service {
 	return &Service{
-		client: client,
-		config: config,
+		client:   client,
+		config:   config,
+		shutdown: make(chan struct{}),
 	}
+}
+
+// Shutdown asks in-flight session creates to stop waiting for a browser.
+// Without it a create that is waiting on the browser event stream keeps the
+// request alive for the whole BrowserStartTimeout, delaying graceful shutdown.
+func (s *Service) Shutdown() {
+	if s == nil {
+		return
+	}
+	if s.shutdown == nil {
+		return
+	}
+	s.shutdownOnce.Do(func() {
+		close(s.shutdown)
+	})
 }
 
 func (s *Service) sidecarHost(ip string) string {
@@ -176,6 +198,7 @@ func (s *Service) WebDriverNewSession(rw http.ResponseWriter, req *http.Request)
 			MaxInterval: defaultRetryMaxDelay,
 		}),
 		proxy.WithRequestModifier(reqModifier),
+		proxy.WithResponseModifier(rewriteSessionCreateResponse(log, externalBaseURL(req), startedBrowser.SessionUUID.String())),
 		proxy.WithErrorHandler(createSessionProxyErrorHandler(log, startedBrowser.PodIP)),
 	)
 	rp.ServeHTTP(rw, req)
@@ -433,6 +456,7 @@ func (s *Service) proxyDevtools(rw http.ResponseWriter, req *http.Request, prefi
 	rp := proxy.NewHTTPReverseProxy(
 		proxy.WithHTTPDialRetry(retry),
 		proxy.WithRequestModifier(reqModifier),
+		proxy.WithResponseModifier(rewriteDevtoolsResponse(log, externalBaseURL(req), sessionId, tail)),
 		proxy.WithErrorHandler(routeHTTPProxyErrorHandler(log, sessionId)),
 	)
 	rp.ServeHTTP(rw, req)
@@ -563,6 +587,7 @@ func (s *Service) MCPServe(rw http.ResponseWriter, req *http.Request) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			}
 			r.ContentLength = int64(len(body))
+			mcpInitRequestModifier(startedBrowser.SessionUUID.String())(r)
 		}
 
 		rp := proxy.NewHTTPReverseProxy(
@@ -572,6 +597,7 @@ func (s *Service) MCPServe(rw http.ResponseWriter, req *http.Request) {
 				MaxInterval: defaultRetryMaxDelay,
 			}),
 			proxy.WithRequestModifier(reqModifier),
+			proxy.WithResponseModifier(rewriteMcpInitResponse(log, startedBrowser.SessionUUID.String())),
 			proxy.WithErrorHandler(mcpInitProxyErrorHandler(log, startedBrowser.PodIP)),
 		)
 		rp.ServeHTTP(rw, req)
@@ -670,23 +696,45 @@ func (s *Service) createBrowser(rw http.ResponseWriter, req *http.Request, cfg s
 	ctx, cancel := context.WithTimeout(req.Context(), s.config.BrowserStartTimeout)
 	defer cancel()
 
-	podIP, waitErr := s.createBrowserAndWait(ctx, log, template)
+	// Remember whether the client was already gone when the handler started.
+	// A context that dies after this point is a client that disconnected while
+	// waiting: the create must still be cleaned up, but the response write is
+	// useless and must not race with the closed connection.
+	ctxErrAtStart := req.Context().Err()
+
+	podIP, created, waitErr := s.createBrowserAndWait(ctx, log, template)
 	if waitErr != nil {
-		writeError(rw, cfg.SessionType, waitErr)
+		// The Browser resource may already have been requested from the
+		// controller, but the client never received a usable session. Delete it
+		// so a cancelled or failed create cannot leave an unclaimed pod behind.
+		if created {
+			s.cleanupBrowser(log, template.GetName())
+		}
+		if !shouldSkipResponse(req, ctxErrAtStart) {
+			writeError(rw, cfg.SessionType, waitErr)
+		}
 		return started{}, false
 	}
 
 	podIp := net.ParseIP(podIP)
 	if podIp == nil {
 		log.Err(fmt.Errorf("invalid pod IP: %s", podIP)).Msg("failed to parse pod IP")
-		http.Error(rw, "failed to get browser IP", http.StatusInternalServerError)
+		skipWrite := clientWentAway(req, ctxErrAtStart)
+		s.cleanupBrowser(log, template.GetName())
+		if !skipWrite {
+			http.Error(rw, "failed to get browser IP", http.StatusInternalServerError)
+		}
 		return started{}, false
 	}
 
 	sessionUUID, err := ipuuid.IPToUUID(podIp)
 	if err != nil {
 		log.Err(err).Str("podIP", podIP).Msg("failed to convert IP to UUID")
-		http.Error(rw, "failed to convert IP to UUID", http.StatusInternalServerError)
+		skipWrite := clientWentAway(req, ctxErrAtStart)
+		s.cleanupBrowser(log, template.GetName())
+		if !skipWrite {
+			http.Error(rw, "failed to convert IP to UUID", http.StatusInternalServerError)
+		}
 		return started{}, false
 	}
 
@@ -697,19 +745,19 @@ func (s *Service) createBrowser(rw http.ResponseWriter, req *http.Request, cfg s
 	}, true
 }
 
-func (s *Service) createBrowserAndWait(ctx context.Context, logger zerolog.Logger, template *browserv1.Browser) (string, *browserError) {
+func (s *Service) createBrowserAndWait(ctx context.Context, logger zerolog.Logger, template *browserv1.Browser) (string, bool, *browserError) {
 	logger.Info().Msg("creating browser resource")
 
 	stream, err := s.client.Events(ctx, s.config.Namespace, browserclient.WithName(template.GetName()))
 	if err != nil {
 		logger.Err(err).Msg("failed to start browser event stream")
-		return "", &browserError{kind: browserEventsStart, err: err}
+		return "", false, &browserError{kind: browserEventsStart, err: err}
 	}
 	defer stream.Close()
 
 	if _, err := s.client.Create(ctx, s.config.Namespace, template); err != nil {
 		logger.Err(err).Msg("failed to create browser resource")
-		return "", &browserError{kind: browserCreate, err: err}
+		return "", false, &browserError{kind: browserCreate, err: err}
 	}
 
 	logger.Info().Msg("waiting for browser to become ready")
@@ -721,7 +769,7 @@ func (s *Service) createBrowserAndWait(ctx context.Context, logger zerolog.Logge
 		case event, ok := <-stream.Events():
 			if !ok {
 				logger.Error().Msg("browser event stream closed unexpectedly")
-				return "", &browserError{kind: browserStreamClosed}
+				return "", true, &browserError{kind: browserStreamClosed}
 			}
 
 			if event.Browser == nil {
@@ -738,7 +786,7 @@ func (s *Service) createBrowserAndWait(ctx context.Context, logger zerolog.Logge
 					Str("statusReason", event.Browser.Status.Reason).
 					Str("statusMessage", event.Browser.Status.Message).
 					Msg("browser failed to start")
-				return "", &browserError{kind: browserFailed, err: err}
+				return "", true, &browserError{kind: browserFailed, err: err}
 
 			case "Running":
 				podIP := event.Browser.Status.PodIP
@@ -752,29 +800,33 @@ func (s *Service) createBrowserAndWait(ctx context.Context, logger zerolog.Logge
 					continue
 				}
 				logger.Info().Msg("browser successfully started")
-				return podIP, nil
+				return podIP, true, nil
 			}
 
 		case err, ok := <-stream.Errors():
 			if !ok {
 				logger.Error().Msg("browser error stream closed unexpectedly")
-				return "", &browserError{kind: browserStreamClosed}
+				return "", true, &browserError{kind: browserStreamClosed}
 			}
 
 			if err != nil {
 				logger.Err(err).Msg("browser event stream error")
-				return "", &browserError{kind: browserStreamError, err: err}
+				return "", true, &browserError{kind: browserStreamError, err: err}
 			}
 
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				err := notReadyError(last, s.config.BrowserStartTimeout)
 				logger.Error().Err(err).Msg("browser did not become ready in time")
-				return "", &browserError{kind: browserNotReady, err: err}
+				return "", true, &browserError{kind: browserNotReady, err: err}
 			}
 
 			logger.Info().Msg("client cancelled, stopping browser event stream")
-			return "", &browserError{kind: browserContextDone}
+			return "", true, &browserError{kind: browserContextDone}
+
+		case <-s.shutdown:
+			logger.Info().Msg("service shutting down, stopping browser event stream")
+			return "", true, &browserError{kind: browserShuttingDown}
 		}
 	}
 }
