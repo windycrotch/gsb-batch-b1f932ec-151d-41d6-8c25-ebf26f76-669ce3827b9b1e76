@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"github.com/efegreat/forgo"
 	"github.com/efegreat/forgo/internal/inprocess"
@@ -29,9 +30,20 @@ type server struct {
 	observer operation.IObserver
 	// conns is Config.Observer, or else the connection observer the bootstrap's observer gave the server.
 	conns transport.IConnObserver
-	// terminating is closed when Terminate starts, for State.Terminating.
+	// terminating is closed when shutdown starts, for State.Terminating.
 	terminating   chan struct{}
 	terminateOnce sync.Once
+	// shuttingDown is set by beginShutdown, before terminating closes. The drain gate reads it.
+	shuttingDown atomic.Bool
+	// killOnce makes the force teardown (http.Server.Close and hijacked connections) run once, so
+	// repeated Terminate/Kill calls never close a connection twice or panic.
+	killOnce sync.Once
+	// admitMu orders the inFlight Add of an admitted request against Terminate's Wait: once
+	// beginShutdown flipped shuttingDown, admit rejects under this lock without an Add, and
+	// Terminate takes the lock before Wait so no Add can race the WaitGroup.
+	admitMu  sync.Mutex
+	inFlight sync.WaitGroup // requests that passed the drain gate, hijacked ones included
+	bg       sync.WaitGroup // the TermSig watcher
 	// hijacks tracks the handlers that hijacked their connection, which http.Server does not.
 	hijacks hijacks
 	// base is the context requests derive from, set by Init.
@@ -75,6 +87,16 @@ func (h *server) ServeListener(ln net.Listener) error {
 		Observer: h.conns,
 	}
 
+	// The App and forgotest signal Config.Term.TermSig at the very start of termination, before
+	// their TermSig.Wait pause and before Terminate. Bridge that signal to this server's drain
+	// state so the gate rejects new requests and State.Terminating closes at shutdown start, within
+	// one scheduler wake-up. The gate also reads the TermSig atomically, so it does not depend on
+	// this goroutine being scheduled.
+	if ts := h.cfg.Term.TermSig; ts != nil {
+		h.bg.Add(1)
+		go h.watchTermSig(ts)
+	}
+
 	// With a TLS config, certificates come from TLSConfig (Certificates, GetCertificate or GetConfigForClient).
 	var err error
 	if h.cfg.TLSConfig != nil {
@@ -104,26 +126,79 @@ func (h *server) Handler() http.Handler {
 	})
 }
 
-// Terminate closes State.Terminating, stops accepting connections and waits for the requests in flight to
-// finish, then for the handlers that hijacked their connection, such as for WebSockets, to return. When ctx
-// ends first, it returns ctx's error and leaves the remaining connections open, for App to Kill the server.
+// Terminate drives the HTTP shutdown state machine in two phases.
+//
+// Phase 1, the drain grace (Config.GracePeriod, default 5s, shortened by ctx): begin the drain
+// exactly once — the outer gate starts answering new requests with 503 "terminating" and
+// State.Terminating closes, so cooperative long-lived handlers wind down — then wait for every
+// request admitted before the gate closed (normal requests and hijacked handlers alike) and for
+// the hijack tracker. If the deadline expires with work still open, Kill force-closes every
+// remaining connection and the deadline error is returned, so an overdue connection is
+// disconnected at the grace end.
+//
+// Phase 2, finalize (at most defaultFinalizeWindow, 500ms, also bounded by ctx): all tracked
+// handlers have returned. http.Server.Shutdown lets net/http flush the last responses and close
+// idle connections; if it does not reach quiescence in the window — for example a connection that
+// was accepted but never sent a request — Kill releases the remaining sockets synchronously. A
+// successful drain is reported as nil even when this bounded finalization had to force a stray
+// socket; only the caller's own context ending is reported as an error.
+//
+// Terminate is safe to call repeatedly and concurrently: the drain begins once and Kill's
+// teardown runs once.
 func (h *server) Terminate(ctx context.Context) error {
-	h.terminateOnce.Do(func() { close(h.terminating) })
-	if err := h.s.Shutdown(ctx); err != nil {
-		return fmt.Errorf("http: shutdown: %w", err)
+	h.beginShutdown()
+	defer h.bg.Wait()
+
+	grace := h.cfg.GracePeriod
+	if grace <= 0 {
+		grace = defaultGracePeriod
 	}
-	if err := h.hijacks.wait(ctx); err != nil {
-		return fmt.Errorf("http: hijacked connections: %w", err)
+	// Barrier: every admit that could Add to inFlight has either completed its Add or rejected
+	// before Wait starts, and the closed drain admits nothing new.
+	h.admitMu.Lock()
+	h.admitMu.Unlock()
+
+	drainCtx, cancelDrain := context.WithTimeout(ctx, grace)
+	drainErr := h.waitDrain(drainCtx)
+	var hijackErr error
+	if drainErr == nil {
+		hijackErr = h.hijacks.wait(drainCtx)
+	}
+	cancelDrain()
+	if drainErr != nil {
+		h.Kill()
+		return fmt.Errorf("http: shutdown: %w", drainErr)
+	}
+	if hijackErr != nil {
+		h.Kill()
+		return fmt.Errorf("http: hijacked connections: %w", hijackErr)
+	}
+
+	// All admitted work finished. Finalize net/http with the short force window so a response is
+	// flushed and idle connections close gracefully when possible, while no stray socket (such as a
+	// connection accepted but never sent a request) can hold the shutdown past the force bound.
+	finalCtx, cancelFinal := context.WithTimeout(ctx, defaultFinalizeWindow)
+	defer cancelFinal()
+	if err := h.s.Shutdown(finalCtx); err != nil {
+		h.Kill()
+		if ctx.Err() != nil {
+			return fmt.Errorf("http: shutdown: %w", ctx.Err())
+		}
 	}
 	return nil
 }
 
-// Kill closes the listener and every connection, hijacked ones included, so the requests still in flight see
-// their context canceled and their writes fail, and the handlers of hijacked connections see their reads and
-// writes fail. App calls it when Terminate failed or timed out. It does not wait for the handlers.
+// Kill force-stops the server and every connection, hijacked ones included, so the requests still in
+// flight see their context canceled and their writes fail, and the handlers of hijacked connections
+// see their reads and writes fail. App calls it when Terminate failed or timed out, and Terminate
+// itself calls it when its drain deadline expires. It does not wait for the handlers. The teardown
+// runs once: repeated or concurrent calls never close an underlying connection twice or panic.
 func (h *server) Kill() {
-	_ = h.s.Close()
-	h.hijacks.kill()
+	h.killOnce.Do(func() {
+		h.beginShutdown()
+		_ = h.s.Close()
+		h.hijacks.kill()
+	})
 }
 
 // router resolves the routes, builds their chains and registers them, then registers the not_found fallback

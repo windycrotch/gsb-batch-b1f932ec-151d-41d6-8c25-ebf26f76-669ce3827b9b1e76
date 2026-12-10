@@ -97,16 +97,34 @@ func newEmptyHandler() handlerWrapper {
 	}
 }
 
-// newHealthHandler builds a terminal handler that answers like newEmptyHandler until ts is signaled, then with
-// errTerminating (503). A nil ts is never signaled.
+// newHealthHandler builds a terminal handler that answers like newEmptyHandler until the server is
+// terminating, then with errTerminating (503). It reads both the TermSig the App signals at shutdown
+// start and the server's own State.Terminating channel, which Terminate closes, so a readiness route
+// fails whether shutdown is driven through the App signal or through Terminate directly. A nil ts and
+// a nil channel are never signaled. The outer drain gate usually answers first once shutdown begins.
 func newHealthHandler(ts *forgo.TermSig) handlerWrapper {
 	return func(_ IBinder, sf SerializerFactory, em *operation.ErrorMapper) operation.Handler {
 		return func(ctx *operation.Context) error {
-			if ts != nil && ts.Signaled() {
+			st := ctx.State.(*State)
+			terminating := st.Terminating()
+			if (ts != nil && ts.Signaled()) || channelClosed(terminating) {
 				return respondError(ctx, sf, em, errTerminating)
 			}
 			return respond(ctx, sf, nil)
 		}
+	}
+}
+
+// channelClosed reports whether ch has been closed without blocking. A nil channel is never closed.
+func channelClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
 

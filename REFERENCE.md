@@ -623,7 +623,7 @@ var HTTP = http.Config{
 
 On a gRPC server, `fgrpc.HealthService()` does the same through the gRPC health checking protocol. See [Health and reflection](#health-and-reflection).
 
-On SIGTERM, `/v1/ready` starts answering 503 with `errCode: "terminating"`. The app waits 10s for traffic to drain, then shuts the HTTP server down gracefully within 20s. Combined with a Kubernetes rolling update, this makes deployments [zero-downtime](#zero-downtime-deployments-on-kubernetes).
+On SIGTERM, App signals the `TermSig` first: `/v1/ready` starts answering 503 with `errCode: "terminating"` within milliseconds, and the HTTP server's drain gate starts rejecting **every** new request with the same 503 (while requests already in flight keep running). The app then waits `TermSig.Wait` for load balancers to drain, and calls `Terminate`, which drains in-flight and long-lived connections for `http.Config.GracePeriod` (default `5s`, capped by `TermTimeout`) and force-closes the rest within the finalize window. The example above gives the whole sequence `Wait: 10s` and `TermTimeout: 20s`. Combined with a Kubernetes rolling update, this makes deployments [zero-downtime](#zero-downtime-deployments-on-kubernetes).
 
 ### Zero-downtime deployments on Kubernetes
 
@@ -663,21 +663,21 @@ spec:
 1. Kubernetes starts a new pod. Its readiness probe passes only once the HTTP server listens. That happens after bootstrap has built every resource and provider and every server has initialized, so a pod that is still connecting to its database gets no traffic.
 2. Once the new pod is ready, Kubernetes terminates an old one. With `maxUnavailable: 0`, capacity never drops below `replicas`.
 3. Kubernetes removes the old pod from the Service endpoints and sends it SIGTERM at the same time. kube-proxy, ingress controllers and cloud load balancers apply the removal a few seconds later and keep routing requests to the pod until then.
-4. The app signals the `TermSig`. The server keeps serving every request for `TermSig.Wait`, so requests routed late still succeed. Meanwhile `/v1/ready` answers 503, which tells everything that still checks the pod's readiness, such as a load balancer health-checking `/v1/ready`, to stop sending it traffic.
-5. After `Wait`, the server shuts down gracefully: it stops accepting connections and lets in-flight requests finish within `TermTimeout`.
-6. The app waits for [`process.Go`](#background-goroutines) goroutines, closes its resources and exits before the grace period ends.
+4. The app signals the `TermSig`. The readiness route answers 503 immediately (well within the 100ms probe budget), which tells everything that still checks the pod's readiness, such as a load balancer health-checking `/v1/ready`, to stop sending it traffic. At the same instant the HTTP drain gate closes: new requests arriving on any route get an explicit 503 `terminating` (with `Connection: close`), so late traffic fails fast and cleanly instead of hitting a closed listener or a reset; requests already in flight continue.
+5. After `Wait`, the app calls `Terminate`. The server lets in-flight requests and cooperative long-lived connections finish within `http.Config.GracePeriod` (default `5s`); long-lived handlers return when `State.Terminating` closes. Connections still open at the grace deadline are force-disconnected, and the bounded finalize closes any remaining idle or never-requested sockets within `500ms`.
+6. The app waits for [`process.Go`](#background-goroutines) goroutines, closes its resources and exits before the Kubernetes grace period ends.
 
 **Settings that must agree:**
 
 | Setting | Rule |
 | --- | --- |
-| `TermSig.Wait` | Longer than the readiness probe takes to fail (`periodSeconds × failureThreshold`) plus the time your proxies and load balancers take to drop the pod. 5 to 15 seconds is typical. |
-| `TermTimeout` | Longer than your slowest request. Defaults to 30s. |
-| `terminationGracePeriodSeconds` | More than `TermSig.Wait + TermTimeout` of the slowest server, plus the time to finish background goroutines and close resources. Kubernetes defaults to 30s, the same as `TermTimeout` alone, so set it explicitly or the pod is killed mid-drain. |
+| `TermSig.Wait` | Longer than the readiness probe takes to fail (`periodSeconds × failureThreshold`) plus the time your proxies and load balancers take to drop the pod. 5 to 15 seconds is typical. The HTTP drain gate closes at signal time, so the server rejects late requests with 503 for this whole window rather than serving them. |
+| `TermTimeout` | The outer termination budget App gives `Terminate`; defaults to 30s when zero. For HTTP the actual drain grace is `http.Config.GracePeriod` (default `5s`), capped by this context; the final force window is a further `500ms`. Set `GracePeriod` longer than your slowest request or longest cooperative stream. |
+| `terminationGracePeriodSeconds` | More than `TermSig.Wait + GracePeriod` (HTTP) or `TermTimeout` (other servers), plus the time to finish background goroutines and close resources. Kubernetes defaults to 30s, so set it explicitly or the pod is killed mid-drain. |
 | `maxUnavailable` / `maxSurge` | `0` / `1` or more, so a pod is only removed after its replacement is ready. |
 
 - Run the binary as the container's main process, for example with an exec-form `ENTRYPOINT ["/app"]`. With a shell-form entrypoint the shell is PID 1 and may not forward SIGTERM. The app then never drains and is killed when the grace period ends.
-- If you add a liveness probe, point it at an `EmptyHandler` route, never at `HealthHandler`. It must keep passing while the pod drains.
+- During termination the HTTP drain gate answers 503 on every route, including an `EmptyHandler` liveness route: that is the intended "this instance is stopping" signal. Kubernetes stops treating a terminating pod's probes as restart triggers while it is being deleted, so a liveness probe need not stay green through the drain; keep the readiness probe on `HealthHandler`/`TermSig` for endpoint removal.
 - Only servers that receive traffic through a Service need a `TermSig`. The other servers of the app, such as a worker consumer or a cron server, start terminating at once, in parallel.
 
 ### Running several servers in one app
@@ -1177,6 +1177,7 @@ var HTTP = http.Config{
 | `ReadHeaderTimeout` | `0` | `http.Server.ReadHeaderTimeout`. `0` means `ReadTimeout`. |
 | `WriteTimeout` | `10s` | `http.Server.WriteTimeout`: from the end of the request headers to the end of the response, so it also bounds handlers. |
 | `IdleTimeout` | `60s` | `http.Server.IdleTimeout`. |
+| `GracePeriod` | `5s` | How long `Terminate` waits for requests already in flight and for long-lived connections (SSE, hijacked) to finish after shutdown starts, before force-closing the rest. A `Terminate` context with an earlier deadline shortens it; the `Term.TermTimeout` App gives is such a deadline. After the drain, net/http finalization is bounded by a further `500ms` force window. See [Shutdown](#shutdown). |
 | `MaxHeaderBytes` | `0` | `http.Server.MaxHeaderBytes`. `0` means 1 MiB. |
 | `MaxBodyBytes` | 1 MiB | Request body limit. Reading past it fails, and the request is answered `413` with `errCode: "body_too_large"`. `RouteConfig.MaxBodyBytes` overrides it. Negative means no limit. |
 | `TLSConfig` | | Serves HTTPS when set. Certificates come from `TLSConfig.Certificates`, `GetCertificate` or `GetConfigForClient`. |
@@ -1250,8 +1251,10 @@ func NewCreateHandler(svc *user.Service, mailer *mail.Client) http.Handler[user.
 // 3. No request, empty success response. Ideal for liveness checks.
 Handler: http.EmptyHandler(),
 
-// 4. Like EmptyHandler, but 503 once the server's TermSig is signaled. Ideal for readiness probes.
-//    See the readiness pattern in Termination settings.
+// 4. Like EmptyHandler, but 503 once the server is terminating — either the routed TermSig was
+//    signaled or Terminate closed the server's Terminating channel. Ideal for readiness probes.
+//    The outer drain gate already answers 503 on every route once shutdown starts; this handler
+//    keeps the canonical TermSig-driven response (and the documented readiness wiring) explicit.
 Handler: http.HealthHandler(),
 ```
 
@@ -1732,7 +1735,13 @@ Logging limits are exported constants: `RequestRecorderHeaderLimit`, `RequestRec
 
 ### Shutdown
 
-`Terminate` closes `State.Terminating`, then calls `http.Server.Shutdown`. The server stops accepting connections and waits for in-flight requests, then for the handlers of hijacked connections, such as WebSockets, which `Shutdown` does not track, until `TermTimeout`. [Long-lived responses and WebSockets](#handlers) must return when `Terminating` closes, or they hold the shutdown until `TermTimeout`. Requests still running then are cut: `Kill` calls `http.Server.Close`, which closes their connections and cancels their contexts, and closes the hijacked connections, whose handlers' reads and writes then fail. The app closes the resources without waiting for the handlers. Combine it with a `TermSig` and an `http.HealthHandler` route for [readiness-aware shutdown](#termination-settings) and [zero-downtime rolling updates on Kubernetes](#zero-downtime-deployments-on-kubernetes).
+An HTTP shutdown is a two-phase state machine, and its state converges immediately when termination starts.
+
+1. **Drain begins.** `Terminate` flips an internal drain gate exactly once and closes `State.Terminating`. When the server has a `Term.TermSig`, a watcher started by `ServeListener` bridges `TermSig.Signal` (what `App` and `forgotest` call first, before `TermSig.Wait` and `Terminate`) to the same transition; the gate also reads the signal atomically, so the flip does not wait for the watcher to be scheduled. From that instant the outermost handler answers **every** new request — on every route, including a plain `/health` — with the same JSON `503` envelope as `HealthHandler` (`errCode: "terminating"`, and `Connection: close` on HTTP/1.1), so a request arriving during the drain gets an explicit unavailable response instead of a reset on a closed listener or a reused pool connection. Requests already admitted are counted and keep running.
+2. **Grace drain.** `Terminate` waits for every admitted request — normal requests and hijacked handlers alike, tracked through the gate's WaitGroup — and for the hijack tracker, bounded by `Config.GracePeriod` (default `5s`) and by the context deadline (`Term.TermTimeout` in App and `forgotest`), whichever comes first. Long-lived responses and WebSockets must return when `State.Terminating` closes; cooperative ones do so inside the grace. If the deadline expires with work still open, `Kill` force-closes every remaining connection synchronously and `Terminate` returns the deadline error; an overdue connection is therefore disconnected at the grace end.
+3. **Finalize.** Once all tracked handlers returned, `Terminate` calls `http.Server.Shutdown` under a bounded `500ms` finalize window (also capped by the caller context), which lets net/http flush the last responses and close idle connections before the server stops. If it does not reach quiescence in the window — for example a connection that was accepted but never sent a request, which `Shutdown` keeps polling — `Kill` releases the remaining sockets. A successful drain is reported as `nil` even when this bounded finalization had to force a stray socket; only the caller's own context ending is reported as an error.
+
+`Kill` calls `http.Server.Close` and closes the hijacked connections; the teardown runs once behind a `sync.Once`, so repeated or concurrent `Terminate`/`Kill` calls never panic or close a tracked connection twice. It does not wait for the handlers; the app then waits for `process.Go` goroutines and closes resources. After `Kill`, request contexts are canceled and reads/writes on open connections fail, and the connection observers report every connection closed. Combine the signal with a `TermSig` and an `http.HealthHandler` route for [readiness-aware shutdown](#termination-settings) and [zero-downtime rolling updates on Kubernetes](#zero-downtime-deployments-on-kubernetes). A runnable, loopback-only verification of these guarantees lives in [`examples/shutdowncheck`](examples/shutdowncheck) (`go run ./examples/shutdowncheck`).
 
 ## gRPC server
 

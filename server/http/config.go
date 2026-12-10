@@ -28,6 +28,14 @@ const (
 	defaultWriteTimeout = 10 * time.Second
 	defaultIdleTimeout  = 60 * time.Second
 	defaultMaxBodyBytes = 1 << 20
+	// defaultGracePeriod is the drain budget of an HTTP shutdown when Config.GracePeriod is zero:
+	// in-flight requests and cooperative long-lived connections get this long to finish before the
+	// connections still open are force-disconnected.
+	defaultGracePeriod = 5 * time.Second
+	// defaultFinalizeWindow is how long the post-drain net/http finalization (flushing the last
+	// responses and closing idle connections) may take before the remaining sockets are force-closed.
+	// It is the 500ms force-disconnect bound of the shutdown contract, measured after the grace ends.
+	defaultFinalizeWindow = 500 * time.Millisecond
 )
 
 // standardMethods are the methods whose lower-case spelling is a mistake in a route: ServeMux methods are
@@ -92,6 +100,14 @@ type Config struct {
 	// Names match case-insensitively. The credential headers Authorization, Proxy-Authorization,
 	// Cookie, Set-Cookie and X-Api-Key are always masked.
 	SensitiveFields []string
+	// GracePeriod is how long Terminate waits for requests already in flight and for long-lived
+	// connections (server-sent events, hijacked connections) to finish after shutdown starts,
+	// before force-closing the connections that remain. At shutdown start the drain gate switches
+	// on at once: health probes and every new request answer 503 with errCode "terminating", and
+	// State.Terminating closes for cooperative long-lived handlers. A Terminate context with an
+	// earlier deadline shortens the wait; the App's Term.TermTimeout is such a deadline. Zero
+	// means the default 5 seconds.
+	GracePeriod time.Duration
 	// Routes are the routes the server serves.
 	Routes []RouteConfig
 }
@@ -114,6 +130,9 @@ func (c Config) Sanitize() Config {
 	}
 	if c.IdleTimeout == 0 {
 		c.IdleTimeout = defaultIdleTimeout
+	}
+	if c.GracePeriod <= 0 {
+		c.GracePeriod = defaultGracePeriod
 	}
 	if c.MaxBodyBytes == 0 {
 		c.MaxBodyBytes = defaultMaxBodyBytes
@@ -171,7 +190,7 @@ func (c Config) New(r forgo.Resolver) (forgo.IServer, error) {
 	}
 	s.s = &http.Server{
 		Addr:                         cfg.Addr,
-		Handler:                      mux,
+		Handler:                      s.drainGate(mux),
 		DisableGeneralOptionsHandler: cfg.DisableGeneralOptionsHandler,
 		TLSConfig:                    cfg.TLSConfig,
 		ReadTimeout:                  cfg.ReadTimeout,
