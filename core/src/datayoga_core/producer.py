@@ -66,12 +66,13 @@ class Producer(Block):
         queue: asyncio.Queue = asyncio.Queue(maxsize=1)
         EOS = object()
         pump_error: List[BaseException] = []  # length 0 or 1
+        source_iter = self.produce_chunks()
 
         async def pump():
             """Drains produce_chunks() into the queue; signals EOS on exit and captures errors."""
             cancelled = False
             try:
-                async for chunk in self.produce_chunks():
+                async for chunk in source_iter:
                     if chunk:
                         await queue.put(chunk)
             except asyncio.CancelledError:
@@ -80,11 +81,19 @@ class Producer(Block):
             except BaseException as exc:
                 pump_error.append(exc)
             finally:
+                # Close the source async generator deterministically so its
+                # finally blocks (connection/socket/server cleanup, cancel
+                # gates) run even when the pump is cancelled while blocked on
+                # the bounded queue. Without this the source could be left
+                # suspended until GC finalization, leaking read tasks.
+                with suppress(asyncio.CancelledError, Exception):
+                    await source_iter.aclose()
                 # Skip the EOS put when cancelled — the consumer's finally is
                 # awaiting us, the queue may be full (maxsize=1), and putting
                 # would deadlock. The consumer won't read EOS anyway.
                 if not cancelled:
-                    await queue.put(EOS)
+                    with suppress(asyncio.CancelledError, Exception):
+                        await queue.put(EOS)
 
         pump_task = asyncio.create_task(pump())
         buffer: List[Dict[str, Any]] = []

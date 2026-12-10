@@ -4,7 +4,9 @@ import asyncio
 import logging
 import os
 import shutil
+import signal
 import sys
+from contextlib import suppress
 from os import path
 from pathlib import Path
 from typing import Optional
@@ -143,12 +145,80 @@ def run(
         producer = job.producer
         logger.info(f"Producing from {producer.__module__}")
         job.init(context)
-        asyncio.run(job.run())
+        run_job_with_signals(job)
     except jsonschema.exceptions.ValidationError as schema_error:
         # print a validation message with the source lines
         cli_helpers.pprint_yaml_validation_error(job_file, schema_error, logger)
     except Exception as e:
         cli_helpers.handle_critical(logger, "Error while running a job", e)
+
+
+def run_job_with_signals(job: "dy.Job") -> None:
+    """Runs a compiled job with process-level lifecycle handling.
+
+    The first SIGINT/SIGTERM requests a *graceful* shutdown through the job's
+    lifecycle coordinator: the read loop stops pulling, in-flight batches are
+    processed and receipted, and resources are released before the process
+    exits. A second signal forces cancellation, which propagates into the
+    source read side and reaps every pipeline task.
+
+    Normal end-of-stream and source failures are handled inside ``Job.run``
+    (source errors drain already-read records first and are then re-raised to
+    the caller's error handler).
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    job_task = loop.create_task(job.run(), name="datayoga-job")
+    signal_count = {"n": 0}
+
+    def _handle_signal(signum, _frame):
+        signal_count["n"] += 1
+        if signal_count["n"] == 1:
+            logger.info(
+                f"Received signal {signum}; gracefully draining in-flight records "
+                f"(send the signal again to force cancellation)"
+            )
+            loop.call_soon_threadsafe(job.request_shutdown)
+        else:
+            logger.warning(f"Received signal {signum} again; forcing job cancellation")
+            loop.call_soon_threadsafe(job.request_cancel)
+
+    installed = []
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            previous_handler = signal.signal(sig, _handle_signal)
+            installed.append((sig, previous_handler))
+        except (ValueError, OSError):
+            # signal.signal is only allowed in the main thread; best effort.
+            logger.debug(f"Could not install handler for {sig_name}")
+
+    try:
+        loop.run_until_complete(job_task)
+    except asyncio.CancelledError:
+        # Reached via the second-signal force-cancel path; Job.run has already
+        # performed its force teardown and re-raised the cancellation.
+        logger.error("Job run was cancelled")
+        raise SystemExit(130)
+    finally:
+        for sig, previous_handler in installed:
+            try:
+                signal.signal(sig, previous_handler)
+            except (ValueError, OSError):
+                pass
+        # Defensive: reap any tasks the job coordinator might have left.
+        if not loop.is_closed():
+            pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                with suppress(Exception):
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            loop.close()
 
 
 @cli.command(name="test", help="Unit test one or more job using data test definitions")

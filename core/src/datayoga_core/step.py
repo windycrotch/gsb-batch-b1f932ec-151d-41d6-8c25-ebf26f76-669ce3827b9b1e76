@@ -1,6 +1,5 @@
-from __future__ import annotations
-
 import asyncio
+import contextlib
 import logging
 from asyncio import Task
 from typing import Any, Callable, Dict, List, Optional
@@ -12,32 +11,66 @@ from datayoga_core.result import Result, Status
 
 logger = logging.getLogger("dy")
 
+# How long to wait for worker tasks to exit after cancellation before giving
+# up. Well-behaved blocks return/raise promptly; this bound guarantees that a
+# misbehaving block can never make shutdown hang forever.
+WORKER_CANCEL_TIMEOUT_SECONDS = 5.0
+# Poll interval for the active-entries drain wait. The wait is normally woken
+# by completion; the short poll only guards against missed notifications and
+# keeps the implementation dependency-free.
+JOIN_POLL_SECONDS = 0.02
+
 
 class Step:
+    """One processing stage in the job chain.
+
+    A step owns a bounded input queue and a pool of worker tasks running
+    ``run()``. Records carry a ``Block.MSG_ID_FIELD`` id; every id accepted by
+    the step is tracked in ``active_entries`` until the result is receipted
+    through the callback chain (success is propagated downstream and receipted
+    by the terminal step; filtered/rejected records are receipted immediately).
+
+    Lifecycle::
+
+        process()  -> workers run -> done() callbacks propagate receipts
+        join()     -> wait until all tracked ids are receipted end-to-end
+        stop()     -> graceful: join, release block, stop downstream, reap workers
+        stop(force=True) -> cancellation: drop tracking, cancel/reap workers
+    """
+
     def __init__(self, step_id: str, block: Optional[Block], concurrency=1):
         self.id = step_id
         self.block = block
         self.next_step = None
         self.active_entries = set()
         self.concurrency = concurrency
-        self.workers: List[Optional[Task]] = [None]*self.concurrency
+        self.workers: List[Optional[Task]] = [None] * self.concurrency
         self.done_callback = None
         self.initialized = False
+        # Lifecycle flags. ``_closing`` rejects newly accepted batches;
+        # ``_stopped`` makes stop() idempotent.
+        self._closing = False
+        self._stopped = False
+        self.queue: Optional[asyncio.Queue] = None
 
     def init(self, context: Optional[Context] = None):
         # initialize the block
         self.block.init(context)
 
     async def start_pool(self):
-        # start pool of workers for parallelization
-        logger.debug("starting pool")
-        self.queue = asyncio.Queue(maxsize=1)
+        # start pool of workers for parallelization. Idempotent: a pool is only
+        # created once and dead workers are replaced.
+        logger.debug("starting pool for step %s", self.id)
+        if self.queue is None:
+            self.queue = asyncio.Queue(maxsize=1)
         for worker_id in range(self.concurrency):
             worker = self.workers[worker_id]
-            if worker is None or not worker.done():
-                self.workers[worker_id] = asyncio.create_task(self.run(worker_id))
+            if worker is None or worker.done():
+                self.workers[worker_id] = asyncio.create_task(
+                    self.run(worker_id), name=f"Step.run[{self.id}#{worker_id}]"
+                )
             else:
-                logger.debug(f"worker {worker_id} is running: {not worker.done()}")
+                logger.debug(f"worker {worker_id} in step {self.id} is already running")
 
     def add_done_callback(self, callback: Callable[[List[str], List[Result]], None]):
         self.done_callback = callback
@@ -51,13 +84,34 @@ class Step:
         return self.next_step
 
     async def process(self, messages: List[Dict[str, Any]]):
+        """Accepts a batch for processing.
+
+        Backpressure is provided by the bounded queue (maxsize=1): the caller
+        blocks until a worker drains the previous batch. Once shutdown has
+        started, new batches are rejected so no records can be queued behind a
+        stopping pipeline.
+        """
+        if self._closing or self._stopped:
+            raise RuntimeError(f"step {self.id} is shutting down; no new batches accepted")
+
         if not self.initialized:
             await self.start_pool()
             self.initialized = True
-        self.active_entries.update([x[Block.MSG_ID_FIELD] for x in messages])
-        await self.queue.put(messages)
+
+        assert self.queue is not None
+        msg_ids = [x[Block.MSG_ID_FIELD] for x in messages]
+        self.active_entries.update(msg_ids)
+        try:
+            await self.queue.put(messages)
+        except BaseException:
+            # If the enqueue wait is cancelled (external cancellation) or fails,
+            # the batch was not queued; remove its tracking ids so a later
+            # join()/shutdown() cannot wait on phantom records.
+            self.active_entries.difference_update(msg_ids)
+            raise
 
     async def run(self, worker_id: int):
+        assert self.queue is not None
         while True:
             entry = await self.queue.get()
             logger.debug(f"{self.id}-{worker_id} processing {[i[Block.MSG_ID_FIELD] for i in entry]}")
@@ -91,6 +145,11 @@ class Step:
                         # TODO: verify that all entries have a msg id otherwise raise consistency error
                         self.done([row.payload[Block.MSG_ID_FIELD] for row in processed_entries], processed_entries)
 
+            except asyncio.CancelledError:
+                # Shutdown/cancellation: do NOT synthesize rejection receipts
+                # for a batch that may be partially processed; let the task end
+                # and the lifecycle coordinator reap/reset tracking.
+                raise
             except Exception as e:
                 # we caught an exception. the entire batch is considered rejected
                 logger.exception(e)
@@ -109,25 +168,76 @@ class Step:
             self.done_callback(msg_ids, results)
 
     async def join(self):
-        # wait for all active entries to be processed
+        # wait for all active entries to be receipted (the callback chain from
+        # the terminal step removes ids from every upstream step's set).
         while len(self.active_entries) > 0:
             logger.debug(f"{self.id} waiting for dangling messages: {self.active_entries}")
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(JOIN_POLL_SECONDS)
 
-    async def stop(self):
-        # wait for all tasks to finish
-        await self.join()
-        logger.debug("joined")
-
-        # stop the block
-        if self.block:
-            self.block.stop()
-
-        # stop any downstream workers
-        if self.next_step:
-            await self.next_step.stop()
-
-        # stop all workers in the pool
-        for worker in self.workers:
-            if worker:
+    async def _cancel_workers(self):
+        """Cancels all pool workers and waits for them to actually exit."""
+        workers = [worker for worker in self.workers if worker is not None]
+        for worker in workers:
+            if not worker.done():
                 worker.cancel()
+
+        # StepBuffer owns a flush timer task that is not part of the worker
+        # pool; reap it too so long-running buffered jobs do not leak tasks.
+        timer = getattr(self, "timer", None)
+        if isinstance(timer, Task) and not timer.done():
+            timer.cancel()
+            workers.append(timer)
+
+        if not workers:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*workers, return_exceptions=True),
+                timeout=WORKER_CANCEL_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"step {self.id}: {len(workers)} worker(s) did not exit within "
+                f"{WORKER_CANCEL_TIMEOUT_SECONDS}s after cancellation"
+            )
+
+    async def stop(self, *, force: bool = False):
+        """Stops the step and (recursively) its downstream chain.
+
+        Graceful mode (``force=False``): marks the step closing, waits for all
+        tracked records to be receipted, releases the block's resources, stops
+        the downstream chain, then cancels and reaps the idle workers.
+
+        Force mode (``force=True``, used after external cancellation): skips
+        the drain, clears stranded tracking ids, and cancels/reaps workers so
+        no task survives. Safe to call repeatedly; subsequent calls are no-ops.
+        """
+        if self._stopped:
+            return
+
+        self._closing = True
+
+        if force:
+            # Cancellation may have stranded ids for batches whose enqueue was
+            # interrupted; drop them so later join()/shutdown() cannot hang.
+            self.active_entries.clear()
+        else:
+            # Wait for in-flight records to complete and be receipted before
+            # releasing anything.
+            await self.join()
+
+        # Stop downstream first so the terminal stage releases its resources
+        # before upstream workers are torn down.
+        if self.next_step is not None:
+            await self.next_step.stop(force=force)
+
+        # stop the block and release its connections/resources
+        if self.block:
+            with contextlib.suppress(Exception):
+                self.block.stop()
+
+        # stop all workers in the pool and wait for their termination
+        await self._cancel_workers()
+
+        self._stopped = True
+        logger.debug(f"step {self.id} stopped (force={force})")
