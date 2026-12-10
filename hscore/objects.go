@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -89,10 +90,19 @@ type BeatmapUploadRequest struct {
 	SetId         int
 	ClientVersion int
 	Package       *zip.Reader
+	// PackageData is the exact raw multipart file bytes (the uploaded zip).
+	// It is stored as the package artifact so downloads are byte-identical to
+	// the submitted package and its checksum can fence retries.
+	PackageData []byte
 }
 
 func (req *BeatmapUploadRequest) String() string {
-	return common.FormatStruct(req)
+	// Never format PackageData (a multi-megabyte byte slice) or the zip
+	// reader into a log line; log only the scalar request metadata.
+	return fmt.Sprintf(
+		"BeatmapUploadRequest{Username: %q, SetId: %d, ClientVersion: %d, PackageBytes: %d}",
+		req.Username, req.SetId, req.ClientVersion, len(req.PackageData),
+	)
 }
 
 type BeatmapUploadResponse struct {

@@ -3,6 +3,7 @@ package common
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/redis/go-redis/v9"
@@ -22,8 +23,12 @@ func CreateRedisSession(ctx context.Context, config *RedisConfiguration) (*redis
 		DB:       config.Database,
 	})
 
-	_, err := rdb.Ping(ctx).Result()
+	pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	_, err := rdb.Ping(pingCtx).Result()
 	if err != nil {
+		_ = rdb.Close()
 		return nil, errors.Wrap(err, "failed to connect to redis")
 	}
 

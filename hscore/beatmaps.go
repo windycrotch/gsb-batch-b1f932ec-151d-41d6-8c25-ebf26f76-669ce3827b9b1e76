@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -270,47 +271,84 @@ func ProcessUploadPackage(request *BeatmapUploadRequest, server *ScoreServer) (m
 	return files, beatmaps, nil
 }
 
+// ResolveBeatmaps maps every .hbxml entry in the uploaded package to exactly
+// one database beatmap row. Matching is attempted, in order, by:
+//  1. the explicit Meta.MapVersionID carried by the client-written hbxml;
+//  2. the stored filename (stable entry names on re-uploads);
+//  3. deterministic sorted order for fresh packages whose hbxml carries a
+//     placeholder/zero version id.
+//
+// The count equality and the final bijection are enforced, so a package can
+// never leave a database beatmap unmapped or map two files to one row.
 func ResolveBeatmaps(beatmapObjects map[string]*hbxml.Beatmap, beatmaps []common.Beatmap) (map[string]*common.Beatmap, error) {
 	if len(beatmapObjects) != len(beatmaps) {
 		return nil, errors.New("beatmap count mismatch")
 	}
 
-	beatmapMap := make(map[string]*common.Beatmap, 0)
-	foundBeatmaps := make(map[string]bool, len(beatmaps))
+	beatmapMap := make(map[string]*common.Beatmap, len(beatmapObjects))
+	usedBeatmaps := make(map[int]bool, len(beatmaps))
+	usedFiles := make(map[string]bool, len(beatmapObjects))
 
-	// Find existing beatmaps and map them
+	// Pass 1: explicit map version id.
 	for filename, beatmapFile := range beatmapObjects {
-		for _, beatmap := range beatmaps {
+		for i := range beatmaps {
+			beatmap := &beatmaps[i]
+			if usedBeatmaps[beatmap.Id] {
+				continue
+			}
+
 			if beatmapFile.Meta.MapVersionID == beatmap.Id {
-				beatmapMap[filename] = &beatmap
-				foundBeatmaps[filename] = true
+				beatmapMap[filename] = beatmap
+				usedBeatmaps[beatmap.Id] = true
+				usedFiles[filename] = true
 				break
 			}
 		}
 	}
 
-	missingBeatmaps := make([]string, 0)
-
-	for filename, _ := range beatmapObjects {
-		if foundBeatmaps[filename] {
+	// Pass 2: exact stored filename.
+	for filename := range beatmapObjects {
+		if usedFiles[filename] {
 			continue
 		}
 
-		missingBeatmaps = append(missingBeatmaps, filename)
+		for i := range beatmaps {
+			beatmap := &beatmaps[i]
+			if usedBeatmaps[beatmap.Id] {
+				continue
+			}
+
+			if beatmap.Filename != "" && beatmap.Filename == filename {
+				beatmapMap[filename] = beatmap
+				usedBeatmaps[beatmap.Id] = true
+				usedFiles[filename] = true
+				break
+			}
+		}
 	}
 
-	// Assign missing beatmaps
-	for _, beatmap := range beatmaps {
-		if foundBeatmaps[beatmap.Filename] {
-			continue
+	// Pass 3: deterministic order assignment for the remaining entries.
+	remainingFiles := make([]string, 0)
+	for filename := range beatmapObjects {
+		if !usedFiles[filename] {
+			remainingFiles = append(remainingFiles, filename)
 		}
+	}
+	sort.Strings(remainingFiles)
 
-		if len(missingBeatmaps) <= 0 {
-			return nil, errors.New("missing beatmaps")
+	remainingBeatmaps := make([]*common.Beatmap, 0)
+	for i := range beatmaps {
+		if !usedBeatmaps[beatmaps[i].Id] {
+			remainingBeatmaps = append(remainingBeatmaps, &beatmaps[i])
 		}
+	}
 
-		beatmapMap[missingBeatmaps[0]] = &beatmap
-		missingBeatmaps = missingBeatmaps[1:]
+	if len(remainingFiles) != len(remainingBeatmaps) {
+		return nil, errors.New("beatmap mapping mismatch")
+	}
+
+	for i, filename := range remainingFiles {
+		beatmapMap[filename] = remainingBeatmaps[i]
 	}
 
 	return beatmapMap, nil
@@ -329,7 +367,7 @@ func GetMaximumDrainLength(beatmapObjects map[string]*hbxml.Beatmap) int {
 	maxDrainLength := 0
 
 	for _, beatmap := range beatmapObjects {
-		maxDrainLength = max(maxDrainLength, int(beatmap.DrainLength()))
+		maxDrainLength = max(maxDrainLength, safeDrainLength(beatmap))
 	}
 
 	return maxDrainLength
@@ -520,7 +558,6 @@ func BeatmapGenIdHandler(ctx *Context) {
 	}
 
 	ctx.Server.Logger.Debugf("[Beatmap Submission] Request: %s", request)
-	ctx.Response.WriteHeader(http.StatusOK)
 
 	user, success := AuthenticateUser(
 		request.Username,
@@ -540,101 +577,14 @@ func BeatmapGenIdHandler(ctx *Context) {
 		return
 	}
 
-	err = RemoveInactiveBeatmaps(user, ctx.Server)
-	if err != nil {
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to remove inactive beatmaps: %s", err)
+	outcome, statusCode := ApplyGenId(request, user, ctx.Server)
+	response.StatusCode = statusCode
+
+	if outcome != nil {
+		response.SetId = outcome.SetId
+		response.BeatmapIds = outcome.BeatmapIds
 	}
 
-	beatmapset, err := common.FetchBeatmapsetById(
-		request.SetId,
-		ctx.Server.State,
-		"Beatmaps",
-	)
-
-	if err != nil {
-		if err.Error() != "record not found" {
-			// Database failure
-			ctx.Server.Logger.Errorf("[Beatmap Submission] Beatmapset fetch error: %s", err)
-			response.StatusCode = BssNotAvailable
-			ctx.Response.Write([]byte(response.Write()))
-			return
-		}
-
-		remainingUploads, err := RemainingBeatmapUploads(user, ctx.Server)
-		if err != nil {
-			ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to fetch remaining uploads: %s", err)
-			response.StatusCode = BssNotAvailable
-			ctx.Response.Write([]byte(response.Write()))
-			return
-		}
-
-		if remainingUploads <= 0 {
-			ctx.Server.Logger.Warningf("[Beatmap Submission] No remaining uploads for '%s'", user.Name)
-			response.StatusCode = BssNotAvailable
-			ctx.Response.Write([]byte(response.Write()))
-			return
-		}
-
-		beatmapset, err = CreateBeatmapset(
-			request.BeatmapIds,
-			user,
-			ctx.Server,
-		)
-
-		if err != nil {
-			ctx.Server.Logger.Errorf("[Beatmap Submission] Beatmapset creation error: %s", err)
-			response.StatusCode = BssNotAvailable
-			ctx.Response.Write([]byte(response.Write()))
-			return
-		}
-
-		for _, beatmap := range beatmapset.Beatmaps {
-			response.BeatmapIds = append(response.BeatmapIds, beatmap.Id)
-		}
-
-		response.SetId = beatmapset.Id
-		response.StatusCode = BssSuccess
-		ctx.Response.Write([]byte(response.Write()))
-		ctx.Server.Logger.Infof(
-			"[Beatmap Submission] Beatmapset for '%s' created with %d beatmaps (%d)",
-			user.Name,
-			len(beatmapset.Beatmaps),
-			beatmapset.Id,
-		)
-		return
-	}
-
-	response.StatusCode = ValidateBeatmapset(
-		beatmapset,
-		user,
-		ctx.Server,
-	)
-
-	if response.StatusCode != BssSuccess {
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	response.BeatmapIds, err = UpdateBeatmapIds(
-		beatmapset,
-		request.BeatmapIds,
-		ctx.Server,
-	)
-
-	if err != nil {
-		ctx.Server.Logger.Errorf("[Beatmap Submission] Beatmapset update error: %s", err)
-		response.StatusCode = BssNotAvailable
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	response.SetId = beatmapset.Id
-	ctx.Server.Logger.Infof(
-		"[Beatmap Submission] Beatmapset for '%s' updated with %d beatmaps (%d)",
-		user.Name,
-		len(beatmapset.Beatmaps),
-		beatmapset.Id,
-	)
 	ctx.Response.Write([]byte(response.Write()))
 }
 
@@ -648,7 +598,6 @@ func BeatmapUploadHandler(ctx *Context) {
 	}
 
 	ctx.Server.Logger.Debugf("[Beatmap Submission] Upload request: %s", request)
-	ctx.Response.WriteHeader(http.StatusOK)
 	response := &BeatmapUploadResponse{Success: true}
 
 	user, success := AuthenticateUser(
@@ -663,139 +612,17 @@ func BeatmapUploadHandler(ctx *Context) {
 		return
 	}
 
-	beatmapset, err := common.FetchBeatmapsetById(
-		request.SetId,
-		ctx.Server.State,
-		"Beatmaps",
-	)
-
+	outcome, err := ApplyUpload(request, user, request.PackageData, ctx.Server)
 	if err != nil {
 		response.Success = false
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Beatmapset fetch error: %s", err)
+		ctx.Server.Logger.Warningf("[Beatmap Submission] Upload failed for set %d: %s", request.SetId, err)
 		ctx.Response.Write([]byte(response.Write()))
 		return
 	}
 
-	statusCode := ValidateBeatmapset(
-		beatmapset,
-		user,
-		ctx.Server,
-	)
-
-	if statusCode != BssSuccess {
-		response.Success = false
-		ctx.Response.Write([]byte(response.Write()))
-		return
+	if outcome.Replayed {
+		ctx.Server.Logger.Debugf("[Beatmap Submission] Upload replay acknowledged for set %d", outcome.SetId)
 	}
-
-	files, beatmapObjects, err := ProcessUploadPackage(
-		request,
-		ctx.Server,
-	)
-
-	if err != nil {
-		response.Success = false
-		ctx.Server.Logger.Warningf("[Beatmap Submission] %s", err)
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	beatmapMap, err := ResolveBeatmaps(
-		beatmapObjects,
-		beatmapset.Beatmaps,
-	)
-
-	if err != nil {
-		response.Success = false
-		ctx.Server.Logger.Warningf("[Beatmap Submission] %s", err)
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	ctx.Server.Logger.Debugf("[Beatmap Submission] Got %d files in package.", len(files))
-
-	var general hbxml.General
-	var metadata hbxml.Meta
-	var events hbxml.Events
-
-	for filename, beatmap := range beatmapObjects {
-		general = beatmap.General
-		metadata = beatmap.Meta
-		events = beatmap.Events
-
-		err = UpdateBeatmapMetadata(
-			beatmapMap[filename],
-			beatmapObjects[filename],
-			files[filename],
-			filename,
-			ctx.Server,
-		)
-
-		if err != nil {
-			response.Success = false
-			ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to update beatmap metadata: %s", err)
-			ctx.Response.Write([]byte(response.Write()))
-			return
-		}
-	}
-
-	beatmapIdMap := make(map[int][]byte, 0)
-
-	for _, beatmap := range beatmapset.Beatmaps {
-		beatmapIdMap[beatmap.Id] = files[beatmap.Filename]
-	}
-
-	err = UpdateBeatmapsetMetadata(
-		beatmapset,
-		metadata,
-		ctx.Server,
-	)
-
-	if err != nil {
-		response.Success = false
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to update beatmapset metadata: %s", err)
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	err = UploadBeatmapFiles(beatmapIdMap, ctx.Server)
-	if err != nil {
-		response.Success = false
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to upload beatmap files: %s", err)
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	err = UploadBeatmapPackage(beatmapset.Id, files, ctx.Server)
-	if err != nil {
-		response.Success = false
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to upload beatmap package: %s", err)
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	err = UploadAudioPreview(beatmapset.Id, files, general, ctx.Server)
-	if err != nil {
-		response.Success = false
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to upload audio preview: %s", err)
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	err = UploadBeatmapThumbnail(beatmapset.Id, files, events, ctx.Server)
-	if err != nil {
-		response.Success = false
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to upload beatmap thumbnail: %s", err)
-		ctx.Response.Write([]byte(response.Write()))
-		return
-	}
-
-	ctx.Server.Logger.Infof(
-		"[Beatmap Submission] Beatmapset %d '%s' updated by '%s'",
-		beatmapset.Id,
-		FormatBeatmapsetName(beatmapset),
-		user.Name,
-	)
 
 	ctx.Response.Write([]byte(response.Write()))
 }
@@ -820,79 +647,27 @@ func BeatmapGenTopicHandler(ctx *Context) {
 		return
 	}
 
-	beatmapset, err := common.FetchBeatmapsetById(
-		request.SetId,
-		ctx.Server.State,
-	)
-
+	beatmapset, topicId, err := EnsureBeatmapTopic(request.SetId, user, ctx.Server)
 	if err != nil {
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Beatmapset fetch error: %s", err)
-		ctx.Response.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	status := ValidateBeatmapset(
-		beatmapset,
-		user,
-		ctx.Server,
-	)
-
-	if status != BssSuccess {
-		ctx.Response.WriteHeader(http.StatusForbidden)
-		return
-	}
-
-	if beatmapset.TopicId == nil {
-		pendingForum, err := common.FetchForumByName(
-			"Pending Beatmaps",
-			ctx.Server.State,
-		)
-
-		if err != nil {
+		switch {
+		case errors.Is(err, errSetNotFound):
+			ctx.Server.Logger.Warningf("[Beatmap Submission] Beatmapset %d not found", request.SetId)
+			ctx.Response.WriteHeader(http.StatusNotFound)
+		case errors.Is(err, errForumNotFound):
 			ctx.Server.Logger.Errorf("[Beatmap Submission] Could not find pending forum: %s", err)
 			ctx.Response.WriteHeader(http.StatusNotFound)
-			return
-		}
-
-		topic := common.ForumTopic{
-			ForumId:   pendingForum.Id,
-			CreatorId: user.Id,
-			Hidden:    true,
-			Title:     FormatBeatmapsetName(beatmapset),
-		}
-
-		err = common.CreateTopic(&topic, ctx.Server.State)
-		if err != nil {
-			ctx.Server.Logger.Errorf("[Beatmap Submission] Failed to create topic: %s", err)
+		case errors.Is(err, errForbidden):
+			ctx.Server.Logger.Warningf("[Beatmap Submission] Topic forbidden for set %d: %s", request.SetId, err)
+			ctx.Response.WriteHeader(http.StatusForbidden)
+		default:
+			ctx.Server.Logger.Errorf("[Beatmap Submission] Failed to ensure topic for set %d: %s", request.SetId, err)
 			ctx.Response.WriteHeader(http.StatusInternalServerError)
-			return
 		}
-
-		post := common.ForumPost{
-			TopicId: topic.Id,
-			ForumId: pendingForum.Id,
-			UserId:  user.Id,
-			Content: "",
-		}
-
-		err = common.CreatePost(&post, ctx.Server.State)
-		if err != nil {
-			ctx.Server.Logger.Errorf("[Beatmap Submission] Failed to create post: %s", err)
-			ctx.Response.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-
-		beatmapset.TopicId = &topic.Id
-		err = common.UpdateBeatmapset(beatmapset, ctx.Server.State)
-		if err != nil {
-			ctx.Server.Logger.Errorf("[Beatmap Submission] Failed to update beatmapset: %s", err)
-			ctx.Response.WriteHeader(http.StatusInternalServerError)
-			return
-		}
+		return
 	}
 
 	response := &BeatmapDescriptionResponse{
-		TopicId: *beatmapset.TopicId,
+		TopicId: topicId,
 		Content: beatmapset.Description,
 	}
 
@@ -927,93 +702,19 @@ func BeatmapPostHandler(ctx *Context) {
 		return
 	}
 
-	beatmapset, err := common.FetchBeatmapsetById(
-		request.SetId,
-		ctx.Server.State,
-	)
-
+	err = SubmitBeatmapPost(request.SetId, user, request.Content, ctx.Server)
 	if err != nil {
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Beatmapset fetch error: %s", err)
-		ctx.Response.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	status := ValidateBeatmapset(
-		beatmapset,
-		user,
-		ctx.Server,
-	)
-
-	if status != BssSuccess {
-		ctx.Response.WriteHeader(http.StatusForbidden)
-		return
-	}
-
-	if beatmapset.TopicId == nil {
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Topic not found for beatmapset '%d'", beatmapset.Id)
-		ctx.Response.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	topic, err := common.FetchTopicById(
-		*beatmapset.TopicId,
-		ctx.Server.State,
-	)
-
-	if err != nil {
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to fetch topic: %s", err)
-		ctx.Response.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	if topic.Hidden {
-		topic.Hidden = false
-		err = common.UpdateTopic(
-			topic,
-			ctx.Server.State,
-		)
-
-		if err != nil {
-			ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to unhide topic: %s", err)
+		switch {
+		case errors.Is(err, errSetNotFound), errors.Is(err, errTopicNotFound):
+			ctx.Server.Logger.Warningf("[Beatmap Submission] Post target missing for set %d: %s", request.SetId, err)
+			ctx.Response.WriteHeader(http.StatusNotFound)
+		case errors.Is(err, errForbidden):
+			ctx.Server.Logger.Warningf("[Beatmap Submission] Post forbidden for set %d: %s", request.SetId, err)
+			ctx.Response.WriteHeader(http.StatusForbidden)
+		default:
+			ctx.Server.Logger.Errorf("[Beatmap Submission] Failed to submit post for set %d: %s", request.SetId, err)
 			ctx.Response.WriteHeader(http.StatusInternalServerError)
-			return
 		}
-	}
-
-	post, err := common.FetchInitialPost(
-		topic.Id,
-		ctx.Server.State,
-	)
-
-	if err != nil {
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to fetch post: %s", err)
-		ctx.Response.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	post.Content = request.Content
-	err = common.UpdatePost(
-		post,
-		ctx.Server.State,
-	)
-
-	if err != nil {
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to update post: %s", err)
-		ctx.Response.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-
-	descriptionParts := strings.SplitN(request.Content, "----------------", 2)
-	beatmapset.Description = strings.TrimSpace(descriptionParts[1])
-
-	err = common.UpdateBeatmapset(
-		beatmapset,
-		ctx.Server.State,
-	)
-
-	if err != nil {
-		ctx.Server.Logger.Warningf("[Beatmap Submission] Failed to update beatmapset: %s", err)
-		ctx.Response.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
@@ -1084,9 +785,13 @@ func NewBeatmapUploadRequest(request *http.Request) (*BeatmapUploadRequest, erro
 		return nil, err
 	}
 
-	zip, err := GetMultipartZipFile(request, "d")
+	packageData, zipReader, err := ReadMultipartZipFile(request, "d")
 	if err != nil {
 		return nil, err
+	}
+
+	if len(packageData) == 0 || zipReader == nil {
+		return nil, fmt.Errorf("missing or empty package file field 'd'")
 	}
 
 	return &BeatmapUploadRequest{
@@ -1094,7 +799,8 @@ func NewBeatmapUploadRequest(request *http.Request) (*BeatmapUploadRequest, erro
 		Password:      password,
 		ClientVersion: clientVersionInt,
 		SetId:         setIdInt,
-		Package:       zip,
+		Package:       zipReader,
+		PackageData:   packageData,
 	}, nil
 }
 

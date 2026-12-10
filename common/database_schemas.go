@@ -80,6 +80,11 @@ type Beatmapset struct {
 	AvailabilityStatus BeatmapAvailability `gorm:"not null;default:0"`
 	AvailabilityInfo   string              `gorm:"type:text;not null;default:''"`
 	TopicId            *int                `gorm:"default:null"`
+	// Revision is a monotonic per-set edit counter bumped on every committed
+	// package upload; PackageChecksum is the SHA-256 of the last committed
+	// package bytes and makes identical retries idempotent.
+	Revision        int64  `gorm:"not null;default:0"`
+	PackageChecksum string `gorm:"size:64;not null;default:''"`
 
 	Beatmaps []Beatmap  `gorm:"foreignKey:SetId"`
 	Topic    ForumTopic `gorm:"foreignKey:TopicId"`
