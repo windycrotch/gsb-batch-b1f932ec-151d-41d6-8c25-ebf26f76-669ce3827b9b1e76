@@ -2,13 +2,22 @@ package worker
 
 import (
 	"errors"
+	"sync"
+	"time"
+
 	"github.com/davecgh/go-spew/spew"
 	log "github.com/sirupsen/logrus"
+
 	"github.com/sjtug/lug/pkg/config"
 	"github.com/sjtug/lug/pkg/exporter"
 	"github.com/sjtug/lug/pkg/helper"
-	"sync"
-	"time"
+)
+
+const (
+	// defaultRetry is the number of retries after the initial attempt.
+	defaultRetry = 3
+	// defaultRetryInterval is the delay between two attempts.
+	defaultRetryInterval = 3 * time.Second
 )
 
 type executorInvokeWorker struct {
@@ -40,8 +49,8 @@ func NewExecutorInvokeWorker(exector executor, status Status,
 	w := &executorInvokeWorker{
 		idle:           status.Idle,
 		result:         status.Result,
-		retry:          3,
-		retry_interval: 3 * time.Second,
+		retry:          defaultRetry,
+		retry_interval: defaultRetryInterval,
 		lastFinished:   status.LastFinished,
 		stdout:         helper.NewMaxLengthSlice(status.Stdout, 20),
 		stderr:         helper.NewMaxLengthSlice(status.Stderr, 20),
@@ -52,25 +61,46 @@ func NewExecutorInvokeWorker(exector executor, status Status,
 		executor:       exector,
 	}
 	if retry_generic, ok := cfg["retry"]; ok {
-		if retry, ok := retry_generic.(int); ok {
-			w.retry = retry
-		} else {
+		switch v := retry_generic.(type) {
+		case int:
+			w.retry = v
+		case int64:
+			w.retry = int(v)
+		default:
 			return nil, errors.New("retry should be an integer when present")
+		}
+		if w.retry < 0 {
+			w.retry = 0
 		}
 	}
 
 	if retry_interval_generic, ok := cfg["retry_interval"]; ok {
-		if retry_interval, ok := retry_interval_generic.(int); ok {
-			w.retry_interval = time.Duration(retry_interval) * time.Second
-		} else {
+		var seconds int
+		switch v := retry_interval_generic.(type) {
+		case int:
+			seconds = v
+		case int64:
+			seconds = int(v)
+		default:
 			return nil, errors.New("retry_interval should be an integer when present")
 		}
+		if seconds < 0 {
+			seconds = 0
+		}
+		w.retry_interval = time.Duration(seconds) * time.Second
 	}
 	w.logger.Info(spew.Sprint(w))
 	return w, nil
 }
 
+// TriggerSync marks the worker busy before handing the request to the sync
+// loop. Marking it here (rather than inside RunSync) makes the "started"
+// transition observable to callers as soon as TriggerSync returns, which the
+// manager relies on to enforce its concurrency limit without races.
 func (eiw *executorInvokeWorker) TriggerSync() {
+	eiw.rwmutex.Lock()
+	eiw.idle = false
+	eiw.rwmutex.Unlock()
 	eiw.signal <- 1
 }
 
@@ -95,63 +125,57 @@ func (eiw *executorInvokeWorker) GetConfig() config.RepoConfig {
 func (w *executorInvokeWorker) RunSync() {
 	for {
 		w.logger.WithField("event", "start_wait_signal").Debug("start waiting for signal")
-		func() {
-			w.rwmutex.Lock()
-			defer w.rwmutex.Unlock()
-			w.idle = true
-		}()
 		<-w.signal
 		w.logger.WithField("event", "signal_received").Debug("finished waiting for signal")
-		func() {
-			w.rwmutex.Lock()
-			defer w.rwmutex.Unlock()
-			w.idle = false
-		}()
 		w.logger.WithField("event", "start_execution").Info("start execution")
-		retry_limit := w.retry
+
+		// "retry" counts the additional attempts after the initial one, so a
+		// total of retry+1 attempts are made. retry_interval is waited between
+		// attempts only, never after the last one: once all attempts are
+		// exhausted the worker must return to idle immediately.
+		attempts := w.retry + 1
 		var result execResult
 		var err error
-		for retry_cnt := 1; retry_cnt <= retry_limit; retry_cnt++ {
+		for attempt := 1; attempt <= attempts; attempt++ {
 			w.logger.WithField("event", "invoke_executor").WithField(
-				"try_cnt", retry_cnt).Debugf("Invoke executor for the %v time", retry_cnt)
+				"try_cnt", attempt).Debugf("Invoke executor for the %v time", attempt)
 			utilities := []utility{newRlimit(w)}
 			result, err = w.executor.RunOnce(w.logger, utilities)
 			if err == nil {
 				break
 			}
 			w.logger.WithField("event", "invoke_executor_fail").WithField(
-				"try_cnt", retry_cnt).Infof(
-				"Failed on the %v-th executor. Error: %v", retry_cnt, err.Error())
+				"try_cnt", attempt).Infof(
+				"Failed on the %v-th executor. Error: %v", attempt, err.Error())
 			w.logger.Debug("Stderr: ", result.Stderr)
-			time.Sleep(w.retry_interval)
+			if attempt < attempts {
+				time.Sleep(w.retry_interval)
+			}
 		}
 		if err != nil {
 			w.logger.WithField("event", "execution_fail").Error(err.Error())
 			exporter.GetInstance().SyncFail(w.name)
-			func() {
-				w.rwmutex.Lock()
-				defer w.rwmutex.Unlock()
-				w.result = false
-				w.stdout.Put(result.Stdout)
-				w.stderr.Put(result.Stderr)
-				w.logger.Infof("Stderr: %s", result.Stderr)
-				w.logger.Debugf("Stdout: %s", result.Stdout)
-				w.idle = true
-			}()
+			w.logger.Infof("Stderr: %s", result.Stderr)
+			w.logger.Debugf("Stdout: %s", result.Stdout)
+			w.rwmutex.Lock()
+			w.result = false
+			w.stdout.Put(result.Stdout)
+			w.stderr.Put(result.Stderr)
+			w.idle = true
+			w.rwmutex.Unlock()
 			continue
 		}
 
 		exporter.GetInstance().SyncSuccess(w.name)
 		w.logger.WithField("event", "execution_succeed").Info("succeed")
 		w.logger.Infof("Stderr: %s", result.Stderr)
-		func() {
-			w.rwmutex.Lock()
-			defer w.rwmutex.Unlock()
-			w.stderr.Put(result.Stderr)
-			w.logger.Debugf("Stdout: %s", result.Stdout)
-			w.stdout.Put(result.Stdout)
-			w.result = true
-			w.lastFinished = time.Now()
-		}()
+		w.logger.Debugf("Stdout: %s", result.Stdout)
+		w.rwmutex.Lock()
+		w.stderr.Put(result.Stderr)
+		w.stdout.Put(result.Stdout)
+		w.result = true
+		w.lastFinished = time.Now()
+		w.idle = true
+		w.rwmutex.Unlock()
 	}
 }
