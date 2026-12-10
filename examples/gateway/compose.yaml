@@ -1,0 +1,74 @@
+services:
+  nginx:
+    image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - ./state/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./state/nginx/gateway-server.conf:/etc/nginx/telego-gateway/server.conf:ro
+      - ./state/nginx/watch-certificate.sh:/docker-entrypoint.d/40-watch-certificate.sh:ro
+      - ./state/site:/var/www/html:ro
+      - ./state/letsencrypt/conf:/etc/letsencrypt:ro
+      - ./state/letsencrypt/www:/var/www/certbot:ro
+      - ./state/runtime:/var/run/telego-gateway
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8090/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  telego:
+    image: "${TELEGO_IMAGE:-scratchnet/telego:latest}"
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    network_mode: "service:nginx"
+    depends_on:
+      nginx:
+        condition: service_healthy
+    volumes:
+      - ./state/telego/config.toml:/config.toml:ro
+    command: ["run", "-c", "/config.toml"]
+
+  certbot:
+    image: certbot/certbot:v5.11.0@sha256:4f127fb6dd85678252f90895a50ff724508d0623f159c8c846fb4203a012b430
+    restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      nginx:
+        condition: service_healthy
+    volumes:
+      - ./state/letsencrypt/conf:/etc/letsencrypt
+      - ./state/letsencrypt/lib:/var/lib/letsencrypt
+      - ./state/letsencrypt/www:/var/www/certbot
+      - ./state/runtime:/var/run/telego-gateway
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        trap 'exit 0' TERM INT
+        while :; do
+          certbot renew --webroot -w /var/www/certbot --quiet \
+            --deploy-hook 'touch /var/run/telego-gateway/certificate-renewed'
+          sleep 43200 &
+          wait $!
+        done
+
+  certbot-init:
+    image: certbot/certbot:v5.11.0@sha256:4f127fb6dd85678252f90895a50ff724508d0623f159c8c846fb4203a012b430
+    profiles: ["setup"]
+    volumes:
+      - ./state/letsencrypt/conf:/etc/letsencrypt
+      - ./state/letsencrypt/lib:/var/lib/letsencrypt
+    entrypoint: ["certbot"]
+    command: ["--version"]

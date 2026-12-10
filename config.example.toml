@@ -1,0 +1,361 @@
+# TeleGO Configuration Example
+# Copy this file to config.toml and customize
+
+# General settings
+[general]
+# Network binding address
+# TCP: "0.0.0.0:443" or "tcp://0.0.0.0:443"
+# Unix socket: "/run/telego/telego.sock" or "unix:///run/telego/telego.sock"
+bind-to = "0.0.0.0:443"
+
+# Log level: trace, debug, info, warn, error
+log-level = "info"
+
+# Accept incoming PROXY protocol headers (from HAProxy/nginx)
+# When enabled, parses PROXY protocol v1/v2 to get real client IP
+# proxy-protocol = false
+
+# TCP peers allowed to send PROXY headers. Empty = any peer.
+# Unix socket peers are always allowed. Other peers are direct clients.
+# Set this when telego listens on TCP behind a proxy.
+# Otherwise a direct client can send a PROXY header and spoof its IP.
+# trusted-proxy-cidrs = ["127.0.0.1/32"]
+
+# Maximum connections per IP (0 = unlimited)
+# Applies to ALL connections (including unauthenticated) from a single IP.
+# Protects against connection floods from scanners/probes.
+# max-connections-per-ip = 100
+
+# Maximum concurrent client connections in every mode.
+# 0 derives the limit from the RLIMIT_NOFILE soft limit: (limit - min(256, limit / 2)) / 2.
+# Each direct client uses two descriptors: the client and the DC.
+# Excess connections are closed before any handshake work.
+# [middle-end] max-connections can only lower this value.
+# max-connections = 0
+
+# Max time to complete handshake before closing (default: 5s)
+# Connections that don't authenticate within this time are dropped.
+# Allowed values: 0 (default) or 1s to 1m.
+# handshake-timeout = "5s"
+
+# Maximum unique IP addresses per user/secret (0 = unlimited)
+# When exceeded, oldest IP is evicted and blocked. Protects against secret sharing.
+# max-ips-per-user = 3
+
+# How long evicted IPs stay blocked (refreshes on connection attempts)
+# ip-block-timeout = "5m"
+
+# Correct a skewed server clock at startup from a remote HTTP Date header.
+# The FakeTLS handshake check rejects clients whose timestamp is outside a few
+# seconds of the server clock; on a VPS without NTP a wrong clock locks out
+# everyone. When set, this URL is fetched once at boot and its Date header
+# offset (clamped to +-1 day) is applied to the check. Empty = off.
+# clock-sync-url = "https://www.cloudflare.com"
+
+# Secrets that stay in [secrets] but cannot connect. Each name must be in
+# [secrets]. A config reload (SIGHUP or file change) applies this list and
+# [secrets] without a restart, and closes the live sessions of a removed or
+# disabled secret.
+# disabled-secrets = ["user2"]
+
+# Named secrets (32 hex characters = 16 bytes)
+# Generate with: telego generate <hostname>
+[secrets]
+user1 = "0123456789abcdef0123456789abcdef"
+# user2 = "fedcba9876543210fedcba9876543210"
+
+# TLS fronting configuration
+[tls-fronting]
+# Host to mimic - used for certificate fetching and SNI validation
+# Must match the hostname in your secret
+mask-host = "www.google.com"
+
+# Port for mask-host (optional, default: 443)
+# mask-port = 443
+
+# Where to fetch TLS certificate from (optional)
+# Defaults to mask-host:mask-port if not set
+# Useful when running behind a front proxy (e.g., Xray) and you need
+# to fetch certs from a local nginx instance directly
+# cert-host = "127.0.0.1"
+# cert-port = 8443
+
+# Where to forward unrecognized/invalid clients (optional)
+# Useful for forwarding probes to a local decoy server
+# Defaults to mask-host:mask-port if not set
+# splice-host = "127.0.0.1"
+# splice-port = 8080
+
+# Send PROXY protocol header to splice target (optional)
+# Allows backend (nginx/haproxy) to see real client IP
+# 0 = off (default), 1 = v1 (text), 2 = v2 (binary)
+# splice-proxy-protocol = 1
+
+# Idle timeout for spliced (unrecognized) connections (default: 5m)
+# Longer than common web server keep-alive timeouts, so the splice target
+# closes idle connections first, as it would without Telego.
+# splice-idle-timeout = "5m"
+
+# Size (bytes) of the fake encrypted-certificate record in the FakeTLS
+# ServerHello. 0 = auto: match the mask backend's real first cert-record size
+# (captured when fetching the ServerHello), so the accept path and the splice
+# (probe) path present the same cert-record length. Set an explicit value only
+# to override. Clamped to 256..16384.
+# fake-cert-size = 0
+
+# Keep the last good mask ServerHello profile on disk (on by default).
+# telego fetches the profile at startup. If that fetch fails, connections get
+# a synthetic ServerHello until a retry succeeds. With the cache, a restart
+# loads the saved profile first, so a failed fetch still serves it.
+# telego checks the file like a fresh fetch: host and port, size, age (at most
+# 7 days) and a valid TLS 1.3 ServerHello. A file that fails a check is ignored.
+# Unset: telego uses $STATE_DIRECTORY (systemd StateDirectory=), else
+# /var/lib/telego. If it cannot create or write that directory at startup, it
+# logs one info line and runs without the cache.
+# An absolute path: telego uses it and logs a warning when a save fails.
+# "off": no cache. In Docker, mount a volume at /var/lib/telego to keep it.
+# profile-cache-dir = "/var/lib/telego"
+
+# SNI-following mask safelist (opt-in active-probe robustness).
+# When an unauthenticated probe presents a ClientHello whose SNI is on this
+# list, it is fronted to THAT domain's own server (port 443) instead of the
+# default splice target, so the on-wire conversation matches the claimed SNI.
+# Empty = off; never an open relay (only these exact domains).
+# mask-sni-safelist = ["www.microsoft.com", "www.apple.com"]
+
+# Anti-DPI record shaping on the proxy -> client direction.
+# Both default to true. Set to false to disable.
+# enable-drs = true        # Chrome-style probe-then-ramp record sizer:
+#                          # outbound ApplicationData starts at 1369-byte records,
+#                          # ramps to 16384 after 8 records or 128 KB.
+# enable-split-tls = true  # Emit first outbound ApplicationData record as 1 byte
+#                          # to defeat passive signatures keyed on the first record.
+
+# Optional Linux TCP pacing for the ServerHello response. Zero disables it.
+# Values 64..1460 limit each paced write to this many TCP payload bytes.
+# This value excludes TCP headers and timestamps. It does not change the MSS.
+# Bulk traffic keeps its negotiated MSS. Other platforms and WEB streams ignore it.
+# server-hello-segment-size = 0
+# What the pacing covers: "response" (default) paces the whole response.
+# "first-record" paces only the first TLS record (at most 2048 bytes) and
+# sends the rest in one write, which needs far fewer packets on lossy paths.
+# server-hello-pace-scope = "response"
+
+# Extra cover domains (optional). Without them, every secret uses mask-host.
+# Each domain serves the secrets it lists. The ee link of such a secret
+# contains the domain, so give those users new links.
+# Each domain has its own ServerHello template, certificate and splice target.
+# An unrecognized client whose SNI is the domain is spliced to its target.
+# cert-host and splice-host default to host. The ports default to 443.
+# splice-proxy-protocol defaults to 0 (off). fake-cert-size defaults to 0
+# (match this domain). The splice, cert and fake-cert settings above
+# apply only to mask-host. Keep this table last in [tls-fronting].
+# [[tls-fronting.domains]]
+# host = "www.microsoft.com"
+# secrets = ["user2"]
+# cert-host = "127.0.0.1"
+# cert-port = 8443
+# splice-host = "127.0.0.1"
+# splice-port = 8443
+# splice-proxy-protocol = 0
+# fake-cert-size = 0
+
+# Native Telegram Desktop WEB proxy (optional, requires Nginx with real TLS).
+# This section has no effect while enabled is false. Changes require a restart.
+[web-proxy]
+enabled = false
+
+# Carrier for new WEB sessions:
+# - https: one serialized fetch and long-poll carrier. Used when carrier is absent.
+# - https-lanes: one fetch and long-poll lane for each Telegram stream.
+# - websocket: one multiplexed WebSocket for the WEB session.
+# - websocket-lanes: one WebSocket for each Telegram stream.
+# The installer selects https. Some filtered networks break WebSocket connections.
+# WebSocket lanes use separate stream queues with additional connections and handshakes.
+# WebSocket modes require HTTP/1.1 upgrade forwarding. HTTPS lanes require public HTTP/2.
+carrier = "https"
+
+# Public DNS hostname on the real TLS certificate. Do not include a scheme,
+# port, path, or trailing dot. This value is required when WEB is enabled.
+# hostname = "proxy.example.com"
+
+# Optional path shared by the bridge and all carrier endpoints. Empty uses root.
+# Use slash-separated [A-Za-z0-9][A-Za-z0-9_-]* segments, up to 128 characters.
+# Do not include a leading or trailing slash. A change requires new client links.
+# base-path = "telegram/test"
+
+# Private HTTP/1.1 listener for Nginx. The default is safe for Nginx on the
+# same host. For Docker, use 0.0.0.0:8080 and expose it only on a private network.
+# bind-to = "127.0.0.1:8080"
+
+# Without backend, WEB streams use the shared MTProxy core on gnet directly.
+# The default path uses no internal TCP or Unix connection.
+# An explicit backend selects a local socket for compatibility.
+# This path retains the authenticated PROXY preface and the client IP.
+# Nginx terminates real TLS in both paths.
+# backend = "127.0.0.1:443"
+# backend = "unix:///run/telego/telego.sock"
+
+# Nginx peers that can supply one canonical X-Forwarded-For address. Leave this
+# empty to ignore X-Forwarded-For. Never add an untrusted public network.
+# trusted-proxy-cidrs = ["127.0.0.1/32"]
+
+# gnet event loops for the private WEB HTTP listener (0 = automatic).
+# num-event-loops = 0
+
+# Experimental. Maximum size of each carrier body and downlink DATA frame, in KiB.
+# 0 keeps the 2048 KiB default. The valid override range is 4 through 2048.
+# A small value with Nginx keepalive_requests makes the browser open new connections.
+# This can avoid a censor rule that freezes one connection after about 15-20 KB.
+# Each new connection costs a TLS handshake and a SYN, and throughput drops.
+# Read the README section about connection rotation before you change it.
+# carrier-batch-kib = 0
+
+# https carrier only. On by default. Keep one download response open and send
+# each new downlink frame at once, without a new long poll for each batch.
+# A response ends after the long-poll time (25 seconds) or when the batch is full.
+# The bridge returns to ordinary long polls after any error.
+# Nginx needs proxy_buffering off, as in the shipped templates.
+# The default does not apply to other carriers. An explicit true with another
+# carrier is an error. Set false to use only ordinary long polls.
+# stream-download = true
+
+# websocket carrier only. On by default. Send WINDOW control frames first and
+# rotate DATA fairly across Telegram streams. Each WebSocket message carries at
+# most 160 KiB instead of up to 2048 KiB, so a small reply waits less behind
+# a large download. Each message also costs one more browser event.
+# The default does not apply to other carriers. An explicit true with another
+# carrier is an error. Set false to send frames in arrival order.
+# websocket-fair-queue = true
+
+# Experimental, https and websocket carriers only. Pad the first 8 carrier
+# batches in each direction, as Xray Vision does: a batch under 900 bytes grows
+# to 900 plus 0-500 bytes, and a longer batch gets 0-256 more bytes. This hides
+# MTProto handshake sizes but adds bytes. Evidence shows that the censor counts
+# bytes on each connection, not frame sizes, so padding stays off by default.
+# pad-first-frames = false
+
+# Telegram Middle-End transport is enabled by default, including when this section is absent.
+# Telego checks ME connections in the background and uses direct DC routes until ME is ready.
+# Changes to this section require a restart.
+[middle-end]
+# enabled = false # Uncomment to disable ME and its background connection attempts.
+
+# Registered Telegram proxy tag. The value contains exactly 32 hexadecimal characters.
+# Leave this value empty if Telegram did not issue a proxy tag.
+# proxy-tag = "0123456789abcdef0123456789abcdef"
+
+# SOCKS5 proxy for Middle-End links. The default is `[upstream].socks5`.
+# The artifact fetch also uses this proxy through remote DNS resolution.
+# socks5 = "127.0.0.1:1080"
+
+# Optional SOCKS5 credentials. Set both values or leave both values empty.
+# socks5-username = "proxy-user"
+# socks5-password = "proxy-password"
+
+# Optional proxy for the Telegram artifact fetch. This value replaces the SOCKS5 default.
+# The schemes `http`, `https`, `socks5`, and `socks5h` are valid.
+# Do not add a path, a query, or a fragment.
+# artifact-proxy = "http://127.0.0.1:3128"
+
+# Public IP for direct Middle-End links behind NAT. Usually, leave this value empty.
+# Telego uses STUN when a direct ME socket has a private IP.
+# The override changes only the IP. Telego always keeps the TCP source port.
+# nat-ip = "YOUR_PUBLIC_IP"
+
+# Maximum public connections while Middle-End is enabled.
+# A value of 0 uses 10,000 connections. An override can only reduce this limit.
+# The valid override range is 1 through 10,000.
+# max-connections = 0
+
+# Global byte limit for each request, response, frontend input, and frontend output queue.
+# A value of 0 uses 32 MiB plus one 16 KiB permit.
+# The valid override range is 2 through 32 MiB. An override can only reduce this limit.
+# queue-budget-mb = 0
+
+# Telego derives the other limits. Each signed DC gets four gnet links in the active generation.
+# Each physical slot has independent probes and repair. The probe interval is 5s, with a 100s response deadline.
+# Unused links become eligible for refresh after 45–60s.
+# Repair and refresh replacements have 10s to complete preparation, including the handshake and a matching RPC pong.
+# During unused-link refresh, the current link stays available. A new client binding cancels the replacement.
+# Each manager permits one refresh candidate per signed DC and eight in total, including cleanup.
+# Failed refresh candidates leave the current link unchanged. Existing client bindings never move between links.
+# Artifact rotation preserves healthy old bindings and their probes without a retirement deadline.
+# Retiring generations do not repair or refresh links. Empty old links close after all pending work finishes.
+# At most two generation managers remain live, including a candidate and unfinished cleanup.
+# Before another candidate needs this capacity, Telego closes the oldest retiring generation and waits for cleanup.
+# This capacity retirement can interrupt old bindings. A failed candidate cannot restore those bindings.
+# Scheduled artifact fetches continue during candidate retries. Recovery uses the latest valid artifact plan.
+# New clients use direct DC links until an active generation is ready.
+# Use the `telego_middleend_*` metrics to compare queue use with configured capacity.
+# Refresh outcomes and zero-ready transitions record replacement results and losses of per-DC availability.
+# Capacity-retirement counters distinguish intentional interruptions from physical-link failures.
+# Physical-link failures, failed repair attempts, socket follow-ups, and capacity retirements share a journal of the first 256 unseen records.
+# Overflow increases the dropped-record counter.
+# The monitor emits each retained record at INFO, or WARN for client impact. Log emission does not guarantee durable storage.
+# Failed repairs use slot_repair_failure and identify the failed incumbent, not the unpublished replacement candidate.
+# Telego captures the repair stage, duration, and safe cause before candidate cleanup. The duration excludes cleanup.
+# Repair records reach the journal after cleanup. A process failure can lose records before log emission.
+# Intentional cancellation does not count as a failed repair. Repair failures do not increase physical-link failure or affected-binding totals.
+# Each retained repair failure uses INFO. An increase in failed repairs also produces an aggregate WARN summary.
+# gnet I/O evidence includes wire-byte totals and read/write-attempt times. Write attempts do not prove kernel acceptance or peer delivery.
+# Outbound progress excludes bootstrap writes and does not prove TCP acknowledgment. A close during a write marks the progress as incomplete.
+# On Linux, TCP_INFO comes from the owner close callback before residual flush. Explicit availability states distinguish missing evidence from zero measurements.
+# Socket follow-ups preserve the original physical identity and failure time without another failure count.
+# Failed-repair transport evidence describes the replacement candidate. The slot identity still describes the failed incumbent.
+# The reference engine reports unsupported transport diagnostics. Diagnostic records contain no addresses, socket descriptors, credentials, or packet contents.
+# Telego also logs admission, repair, refresh, queue pressure, and binding eviction events.
+# Telego logs the process descriptor limit and the direct-fallback minimum at startup.
+# The active-ready log reports live and two-generation payload-capacity ceilings.
+
+# Performance tuning (all optional)
+[performance]
+# Legacy compatibility setting. Nonnegative values are accepted but have no effect.
+# tcp-buffer-kb = 0
+
+# IP preference for DC connections: prefer-ipv4, prefer-ipv6, only-ipv4, only-ipv6
+prefer-ip = "prefer-ipv4"
+
+# Connection idle timeout
+idle-timeout = "5m"
+
+# Break the iOS "Updating" wedge (bad_server_salt). After a long background, an
+# iOS client can discard the DC's salt and stop sending, hanging ~90-120s until
+# the DC closes the socket. When set, the proxy closes a relay whose last
+# relayed payload was server->client and has gone unanswered by the client for
+# this long, triggering an instant (~450ms) clean reconnect. A healthy idle
+# connection (whose last word was its own request/ack) is never touched.
+# Best-effort: a value below your slowest legitimate server response will
+# occasionally close a healthy connection too (just a brief reconnect). Keep it
+# well above that. 0 = off (default); ~10-15s is a sane starting point.
+# The minimum non-zero value is 1s.
+# Requires a restart to change (enables the engine ticker).
+# client-silence-close = "12s"
+
+# Number of event loops (0 = auto, uses all CPU cores)
+num-event-loops = 0
+
+# Max pending write bytes per connection before closing slow client (MB)
+# Prevents memory exhaustion when clients are slow to receive data
+# 0 = 4MB default, which allows ~4MB buffered data per connection
+# The maximum is 1024.
+# max-write-buffer-mb = 4
+
+# Upstream (DC connection) settings
+[upstream]
+# SOCKS5 proxy for Telegram DC connections
+# Useful for routing through VPN/tunnel (e.g., Hysteria2, VLESS)
+# socks5 = "127.0.0.1:1080"
+
+# Prometheus metrics endpoint (optional)
+[metrics]
+# Address to bind metrics server (empty = disabled)
+# bind-to = "127.0.0.1:9090"
+
+# Metrics path (default: /metrics)
+# path = "/metrics"
+
+# Private runtime profiles (default: disabled). A restart applies this option.
+# This option requires a literal loopback bind address and a nonzero port.
+# Do not forward these routes through Nginx or another public proxy.
+# diagnostics = false
