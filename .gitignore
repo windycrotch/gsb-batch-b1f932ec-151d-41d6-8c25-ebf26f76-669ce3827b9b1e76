@@ -1,0 +1,60 @@
+# Build output
+gorixpay.exe
+*.exe
+*.test
+
+# Database
+*.db
+*.db-shm
+*.db-wal
+
+# Keys and secrets
+master.key
+*.key
+.env
+*.pem
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Logs
+*.log
+
+# Temporary
+tmp/
+temp/
+
+# 本地通道凭据（含私钥，禁止提交）
+*.local.ps1
+
+# 部署密钥（compose 的 secrets 挂载点）
+deploy/secrets/*
+!deploy/secrets/.gitkeep
+deploy/.env
+
+# 上游易支付源码（只读参照，不进仓库；用 EPAY_UPSTREAM_DIR 指向它的位置）
+# 必须锚定仓库根：不锚定会连带忽略 internal/**/epay/ 这类同名目录
+/Epay/
+
+# 契约夹具里的固定 RSA 密钥对，只用于测试向量，不是真实凭据
+!tests/contracts/epay/fixtures/test_only_rsa_private.pem
+!tests/contracts/epay/fixtures/test_only_rsa_public.pem
+
+# 安全研究笔记只留本地，永不入库：里面是针对第三方支付平台
+# （new-api / sub2api / 彩虹易支付）的攻击原理与载荷，公开出去会变成
+# 别人手里的攻击手册。固定目录 .security-notes/，按文件名再兜一层底。
+.security-notes/
+*backdoor*
+*callback-report*
+*callback-security*

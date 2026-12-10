@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Go 构建与测试
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 安装 PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          # 一致性测试会起 PHP 跑上游函数做签名 oracle，缺 openssl 会直接失败
+          php-version: '8.3'
+          extensions: openssl, curl, mbstring
+          coverage: none
+
+      # 格式检查：只检查 git 跟踪的 Go 文件（上游 PHP 源码不在仓库里）；
+      # 用 git ls-files 而不是 gofmt -l .，gofmt 自己失败时这一步会直接红，不会静默放行
+      - name: 检查 gofmt
+        run: |
+          set -euo pipefail
+          unformatted="$(git ls-files -z '*.go' | xargs -0 -r gofmt -l)"
+          if [ -n "${unformatted}" ]; then
+            echo "以下文件未格式化，本地执行 gofmt -w 后重新提交："
+            echo "${unformatted}"
+            exit 1
+          fi
+
+      # go.mod/go.sum 漂移检查：依赖改动必须连带提交，否则别人 go build 会改工作区
+      - name: 检查 go.mod 是否整洁
+        run: |
+          set -euo pipefail
+          cp go.mod /tmp/go.mod.before
+          cp go.sum /tmp/go.sum.before
+          go mod tidy
+          if ! cmp -s /tmp/go.mod.before go.mod || ! cmp -s /tmp/go.sum.before go.sum; then
+            echo "go mod tidy 改动了 go.mod/go.sum，请本地执行后提交："
+            diff -u /tmp/go.mod.before go.mod || true
+            diff -u /tmp/go.sum.before go.sum || true
+            exit 1
+          fi
+
+      # 编译：防止包级编译错误进入主干
+      - name: 编译
+        run: go build ./...
+
+      # 静态检查：防止 printf 参数不匹配、锁值拷贝一类的问题进入主干
+      - name: 静态检查
+        run: go vet ./...
+
+      # 时间敏感测试检查：防止「硬编码绝对日期 + 生产代码用真实时钟」的组合进入主干。
+      # 这种测试写的时候是对的，跨过某一天之后必然挂，而当时 CI 是绿的 —— 本仓库
+      # 已经踩过两次（huifu 退款 req_date、device cleanup 30 天阈值）。
+      # Go 的时间走 vDSO/系统调用、不过 libc，LD_PRELOAD 式的时钟冻结对它无效，
+      # 所以用静态检查而不是 faketime。
+      - name: 检查时间敏感测试
+        run: python3 scripts/check_time_tests.py
+
+      # 测试：防止行为回归，关闭缓存保证每轮都真跑；
+      # 机器上有 php 时，tests/conformance/epay 会连上游 SDK 一起跑，没有则自动跳过 oracle 部分
+      - name: 测试
+        run: go test ./... -count=1
+
+  race:
+    name: Go 竞态检测
+    runs-on: ubuntu-latest
+    # 竞态检测比普通测试慢一截，单独开一个 job 并行跑，不拖慢主链路
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go test -race
+        run: go test -race ./internal/... -count=1
+
+  frontend:
+    name: 前端构建
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # 依赖安装：仓库已提交 package-lock.json，用 npm ci 装锁定版本，避免依赖漂移
+      - name: 安装依赖
+        run: npm ci
+
+      # 类型检查单独一步：类型错误时不必等到打包结束才报，日志也更好读
+      - name: 类型检查
+        run: npm run typecheck
+
+      # 前端构建：防止类型错误和坏页面进入主干
+      - name: 构建
+        run: npm run build

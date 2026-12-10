@@ -1,0 +1,189 @@
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--gp-bg);
+  color: var(--gp-text-1);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 全站设计变量：后台、商户中心、官网、收银台共用一套，改这里等于改全站。
+   深浅色都定一遍，页面里不再写死十六进制颜色。 */
+:root {
+  --gp-text-1: #1f2937;
+  --gp-text-2: #475569;
+  --gp-text-3: #64748b;
+  --gp-line: #e2e8f0;
+  --gp-line-soft: #eef2f7;
+  --gp-bg: #f5f7fb;
+  --gp-bg-soft: #f8fafc;
+  /* 卡片 / 页头 / 页脚这类"表面"色，浅色是白的，深色要压一层灰 */
+  --gp-surface: #ffffff;
+  --gp-container: 1200px;
+  --gp-gutter: 24px;
+  /* 强调色：浅色一档深蓝，深色必须提亮，否则压在 #101014 上读不清 */
+  --gp-accent: #2563eb;
+  --gp-accent-soft: rgba(37, 99, 235, 0.1);
+  /* accent 底上的文字色：浅色皮肤 accent 是深蓝，字必须是白的；
+     深色皮肤 accent 也够深，白字同样最稳，所以两套都是 #ffffff。 */
+  --gp-on-accent: #ffffff;
+  /* 危险 / 倒计时 / 错误提示：浅色要够红，深色要提亮，否则压在 #101014 上看不见 */
+  --gp-danger: #d03050;
+  /* 代码块：浅色皮肤走"终端观感"（深底浅字），深色皮肤见下面的覆盖 */
+  --gp-code-bg: #0f172a;
+  --gp-code-text: #dbeafe;
+  --gp-radius-sm: 8px;
+  --gp-radius: 10px;
+  --gp-radius-lg: 14px;
+  /* 胶囊圆角：徽标、标签这类"非常圆"的控件统一用这个，别再写 999px */
+  --gp-radius-pill: 999px;
+  /* 二维码必须压在白底上才扫得出来，深浅色皮肤都是纯白，不做皮肤覆盖 */
+  --gp-qr-bg: #ffffff;
+  --gp-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.06);
+}
+
+html[data-skin='dark'] {
+  --gp-text-1: #e5e7eb;
+  --gp-text-2: #c2c8d0;
+  --gp-text-3: #9aa3af;
+  --gp-line: #2b2f38;
+  --gp-line-soft: #23262d;
+  --gp-bg: #101014;
+  --gp-bg-soft: #17181d;
+  --gp-surface: #1b1c22;
+  --gp-accent: #6ea8fe;
+  --gp-accent-soft: rgba(110, 168, 254, 0.16);
+  --gp-on-accent: #ffffff;
+  /* 深色皮肤里"深底浅字"的代码块反过来了：用 bg-soft 打底、text-1 上字，
+     否则 #0f172a 的块压在 #1b1c22 卡片上分不出边界。 */
+  --gp-danger: #e88080;
+  --gp-code-bg: var(--gp-bg-soft);
+  --gp-code-text: var(--gp-text-1);
+  --gp-qr-bg: #ffffff;
+  --gp-shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+/* 官网 / 文档 / 登录页的横向容器，宽度只在这里定义一次 */
+.gp-container {
+  width: 100%;
+  max-width: var(--gp-container);
+  margin: 0 auto;
+  padding: 0 var(--gp-gutter);
+}
+
+@media (max-width: 768px) {
+  :root {
+    --gp-gutter: 16px;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.page {
+  padding: 20px 24px 40px;
+}
+
+.page-title {
+  font-size: 22px;
+  font-weight: 600;
+  margin: 0 0 4px;
+}
+
+.page-subtitle {
+  color: var(--gp-text-3);
+  font-size: 13px;
+  margin: 0;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.muted {
+  color: var(--gp-text-3);
+}
+
+/* 次要说明文字：表格小字、字段注解、表单提示统一用这个类，
+   页面里别再写 style="font-size: 12px"（颜色走 text-3，别处的强调色另写）。 */
+.gp-hint {
+  font-size: 12px;
+  color: var(--gp-text-3);
+}
+
+/* 卡片 / 段落之间固定的纵向呼吸位，替代每个页面各写一遍 margin-top: 16px */
+.gp-section-gap {
+  margin-top: 16px;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.amount {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.brand-gradient {
+  background: linear-gradient(135deg, #2563eb 0%, #06b6d4 100%);
+}
+
+@media (max-width: 768px) {
+  .page {
+    padding: 16px 12px 32px;
+  }
+
+  /* 手机上的宽表格只能横向滑，但一眼看不出右边还有列。
+     右边压一层很淡的渐变，滑到底会自然消失，比加一行提示文字干净。 */
+  .n-data-table .n-data-table-base-table {
+    position: relative;
+  }
+  .n-data-table .n-data-table-base-table::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 20px;
+    pointer-events: none;
+    background: linear-gradient(to left, rgba(15, 23, 42, 0.08), rgba(15, 23, 42, 0));
+  }
+  /* 表格里的空状态和分页在窄屏别顶着边。 */
+  .n-data-table .n-data-table__pagination {
+    padding: 10px 8px;
+  }
+}
+
+/* 站点皮肤：site.skin（default / dark / compact）。
+   dark 走 Naive UI 的 darkTheme，这里只处理页面底色与滚动条；
+   compact 收紧页面的纵向留白，表格行高由组件的 size 控制，这里不动。 */
+html[data-skin='dark'],
+html[data-skin='dark'] body {
+  background: #101014;
+  color: #e5e7eb;
+  color-scheme: dark;
+}
+
+html[data-skin='compact'] .page {
+  padding: 12px 16px 24px;
+}
+
+html[data-skin='compact'] .n-card {
+  margin-bottom: 8px;
+}
