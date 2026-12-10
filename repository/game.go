@@ -27,11 +27,13 @@ func (r *Repository) CreateGame(gameType models.GameType, boardSize int, gameSta
 	var rv models.Game
 	ts := pq.FormatTimestamp(time.Now().UTC())
 
-	game := tx.QueryRow("INSERT INTO games (type, state, board_size, created_at, updated_at) VALUES ($1, $2, $3, $4, $5) RETURNING id, type, state, board_size", gameType, gameState, boardSize, ts, ts)
-	err := game.Scan(&rv.Id, &rv.Type, &rv.State, &rv.BoardSize)
+	var gameId int64
+	err := tx.QueryRow("INSERT INTO games (type, state, board_size, created_at, updated_at) VALUES ($1, $2, $3, $4, $5) RETURNING id, type, state, board_size", gameType, gameState, boardSize, ts, ts).
+		Scan(&gameId, &rv.Type, &rv.State, &rv.BoardSize)
 	if err != nil {
 		return nil, err
 	}
+	rv.Id = strconv.FormatInt(gameId, 10)
 
 	insertStmt, err := tx.Prepare("INSERT INTO game_user (game_id, user_id, type, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)")
 	if err != nil {
@@ -112,11 +114,12 @@ func (r *Repository) CreateGameUser(gameId string, userId string, edgeType model
 	}
 	gameUsers = append(gameUsers, newEdge)
 
+	var gameIdOut int64
 	game := tx.QueryRowx("SELECT id, type, state FROM games WHERE id = $1", gameId)
-	err = game.Scan(&rv.Id, &rv.Type, &rv.State)
-	if err != nil {
+	if err = game.Scan(&gameIdOut, &rv.Type, &rv.State); err != nil {
 		return nil, err
 	}
+	rv.Id = strconv.FormatInt(gameIdOut, 10)
 
 	if r.tx == nil {
 		err = tx.Commit()
@@ -135,11 +138,12 @@ func (r *Repository) GetGameById(id string) (*models.Game, error) {
 	}
 
 	var game models.Game
-	row := r.db.QueryRowx("SELECT * FROM games WHERE id = $1", idInt)
-	err = row.StructScan(&game)
-	if err != nil {
+	var gameId int64
+	row := r.db.QueryRowx("SELECT id, type, state, board_size, created_at, updated_at FROM games WHERE id = $1", idInt)
+	if err := row.Scan(&gameId, &game.Type, &game.State, &game.BoardSize, &game.CreatedAt, &game.UpdatedAt); err != nil {
 		return nil, err
 	}
+	game.Id = strconv.FormatInt(gameId, 10)
 
 	return &game, nil
 }
@@ -159,10 +163,11 @@ func (r *Repository) GetUsersForGame(id string) ([]models.GameUserEdge, error) {
 	var rv = make([]models.GameUserEdge, 0)
 	for rows.Next() {
 		var i models.GameUserEdge
-		err := rows.Scan(&i.Type, &i.User.Id, &i.User.Name)
-		if err != nil {
+		var userId int64
+		if err := rows.Scan(&i.Type, &userId, &i.User.Name); err != nil {
 			return nil, err
 		}
+		i.User.Id = strconv.FormatInt(userId, 10)
 
 		rv = append(rv, i)
 	}
@@ -198,10 +203,11 @@ func (r *Repository) GetGamesByIds(ids []string) ([]*models.Game, error) {
 	rv := make([]*models.Game, 0)
 	for rows.Next() {
 		var i models.Game
-		err := rows.StructScan(&i)
-		if err != nil {
+		var gameId int64
+		if err := rows.Scan(&gameId, &i.Type, &i.State, &i.BoardSize, &i.CreatedAt, &i.UpdatedAt); err != nil {
 			return nil, err
 		}
+		i.Id = strconv.FormatInt(gameId, 10)
 		rv = append(rv, &i)
 	}
 
@@ -227,10 +233,11 @@ func (r *Repository) GetGamesByState(states []models.GameState) ([]*models.Game,
 	rv := make([]*models.Game, 0)
 	for rows.Next() {
 		var i models.Game
-		err := rows.StructScan(&i)
-		if err != nil {
+		var gameId int64
+		if err := rows.Scan(&gameId, &i.Type, &i.State, &i.BoardSize, &i.CreatedAt, &i.UpdatedAt); err != nil {
 			return nil, err
 		}
+		i.Id = strconv.FormatInt(gameId, 10)
 		rv = append(rv, &i)
 	}
 
