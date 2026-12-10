@@ -760,6 +760,51 @@ Typical: 50-200ms overhead
 
 ---
 
+## Self-Hosted Session Lifecycle Guarantees
+
+The self-hosted relay models each registered subdomain as a `Session` with a
+monotonically increasing **epoch ID**. This makes the control-plane lifecycle
+convergent under disconnects, timeouts and shutdowns.
+
+### Re-registration after disconnect
+
+- When the control TCP connection drops or the heartbeat read deadline fires,
+  the session is removed and every parked data connection is closed, so the
+  subdomain becomes available for immediate re-registration (target: well under
+  one second).
+- `CompareAndDelete` on the registry ensures an old session finishing its
+  cleanup can never delete a newer session that re-registered the same
+  subdomain.
+- A data connection is parked against the *current* session only after its
+  session secret matches. A late socket carrying an old secret — or dialed
+  after the old session was evicted — is rejected and closed, so stale traffic
+  can never enter a new session's pool.
+- Concurrent registrations of one subdomain rely on an atomic
+  `LoadOrStore`: exactly one wins, every other client receives an explicit
+  error and no half-registered entry is left behind.
+
+### Pool exhaustion
+
+- A visitor request waits at most `poolWaitTimeout` (default 150ms) for a
+  parked data connection. If none becomes available it receives an explicit
+  **503 Service Unavailable**, rather than blocking for seconds and failing
+  with a 504.
+
+### Graceful shutdown
+
+`Server.Stop()` is idempotent and bounded by `shutdownTimeout` (default 2s):
+
+1. A shutdown gate flips first, rejecting every new registration and visitor.
+2. Both the control and public listeners are closed.
+3. Every registered session is removed and closed (control socket plus all
+   parked data connections), which clients observe as a connection close.
+4. In-flight control handlers are awaited within the same budget.
+
+After `Stop()` returns the registry is empty: no subdomain registration remains
+usable.
+
+---
+
 ## Future Improvements
 
 ### Planned Enhancements

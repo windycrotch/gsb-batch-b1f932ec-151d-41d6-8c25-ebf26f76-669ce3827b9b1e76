@@ -17,14 +17,29 @@ import (
 func (s *Server) startPublicServer() error {
 	fmt.Printf("Public server listening on %s\n", s.publicListener.Addr().String())
 
+	// A dedicated *http.Server lets Stop() use Shutdown to stop serving new
+	// visitor requests while in-flight hijacked streams are closed via their
+	// sessions. Idle keep-alive connections are closed promptly on shutdown so
+	// the bounded shutdown budget is never spent waiting on idle sockets.
+	s.httpServer = &http.Server{
+		Handler:           s,
+		IdleTimeout:       30 * time.Second,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
 	// Use Go HTTP server
-	return http.Serve(s.publicListener, s)
+	return s.httpServer.Serve(s.publicListener)
 }
 
-// ServeHTTP enables the http package to serve the tunnels. It is called by the http.Serve
-// and is responsible for forwarding the request to the client connection.
+// ServeHTTP enables the http package to serve the tunnels. It is called by the
+// http.Serve and is responsible for forwarding the request to the client.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Grab the first available data connection
+	// Refuse new visitor traffic once shutdown begins.
+	if s.isShuttingDown() {
+		http.Error(w, "503 Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
 	subdomain := extractSubdomain(r.Host, s.domain)
 	if err := ValidateSubdomain(subdomain); err != nil {
 		http.Error(w, "Invalid subdomain", http.StatusBadRequest)
@@ -36,16 +51,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
 		return
 	}
-	client := val.(ClientConnection)
-	var dataConn net.Conn
+	sess := val.(*Session)
 
-	select {
-	case dataConn = <-client.dataConns:
-		// got one
-	case <-time.After(5 * time.Second):
-		http.Error(w, "504 Gateway Timeout", http.StatusGatewayTimeout)
-		return
-	case <-r.Context().Done():
+	// Wait at most poolWaitTimeout for a parked data connection. A drained pool
+	// yields an explicit 503 quickly instead of a multi-second 504 stall.
+	dataConn := sess.acquire(r.Context(), s.poolWaitTimeout)
+	if dataConn == nil {
+		// Distinguish a client-side cancellation from a genuinely busy pool.
+		if r.Context().Err() != nil {
+			return
+		}
+		http.Error(w, "503 Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -78,8 +94,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 1) The raw TCP connection
 	// 2) The buffered reader/writer (we don't use it)
 	// 3) The error
-	//
-	// We immediately forward the request to the client connection
 	visitorConn, _, err := hj.Hijack()
 	if err != nil {
 		return
@@ -87,17 +101,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	defer visitorConn.Close()
 
-	// Write the incoming HTTP request to the tunnel client
-	//
-	// r.Write() serializes the request back in to HTTP format:
-	// METHOD /path HTTP/1.1
-	// Headers: ...
-	// Body: ...
-	//
-	// r.Write(dataConn) sends the request to the tunnel client
-	// - This re-encodes the parsed request into bytes.
-	// - If this fails, the tunnel client will not receive anything.
-	// - At this point we are manually forwarding HTTP as raw bytes.
+	// Write the incoming HTTP request to the tunnel client.
 	if err := r.Write(dataConn); err != nil {
 		return
 	}

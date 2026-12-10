@@ -35,56 +35,49 @@ func (s *Server) startControlPlane() error {
 			}
 			return err
 		}
-		go s.handleControlConnection(conn)
+		s.inflight.Add(1)
+		go func(c net.Conn) {
+			defer s.inflight.Done()
+			s.handleControlConnection(c)
+		}(conn)
 	}
 }
 
-// registerSubdomain reserves a custom or random subdomain for a new client.
-// It initializes the ClientConnection with a dedicated dataConns buffer
-// and registers it in the tunnels map.
-func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, string, error) {
+// registerSubdomain reserves a custom or random subdomain for a new client and
+// stores a fresh *Session (with a unique epoch) in the tunnels map. On failure
+// no map entry is left behind, so there is never a half-registration.
+func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, string, *Session, error) {
 	secret, err := generateSessionSecret()
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	subdomain := strings.ToLower(strings.TrimSpace(requested))
 	if subdomain != "" {
 		if err := ValidateSubdomain(subdomain); err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 
-		client := ClientConnection{
-			conn:          conn,
-			subdomain:     subdomain,
-			dataConns:     make(chan net.Conn, defaultDataConnBuffer),
-			sessionSecret: secret,
+		sess := newSession(s.nextSessionID(), subdomain, conn, secret, defaultDataConnBuffer)
+		if _, loaded := s.tunnels.LoadOrStore(subdomain, sess); loaded {
+			return "", "", nil, fmt.Errorf("subdomain '%s' is already in use", subdomain)
 		}
-		if _, loaded := s.tunnels.LoadOrStore(subdomain, client); loaded {
-			return "", "", fmt.Errorf("subdomain '%s' is already in use", subdomain)
-		}
-		return subdomain, secret, nil
+		return subdomain, secret, sess, nil
 	}
 
 	// generate random subdomain, retry 5 times in case of collision
-
 	for range 5 {
 		sub, err := GenerateReadableSubdomain()
 		if err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
-		client := ClientConnection{
-			conn:          conn,
-			subdomain:     sub,
-			dataConns:     make(chan net.Conn, defaultDataConnBuffer),
-			sessionSecret: secret,
-		}
-		if _, loaded := s.tunnels.LoadOrStore(sub, client); !loaded {
-			return sub, secret, nil
+		sess := newSession(s.nextSessionID(), sub, conn, secret, defaultDataConnBuffer)
+		if _, loaded := s.tunnels.LoadOrStore(sub, sess); !loaded {
+			return sub, secret, sess, nil
 		}
 	}
 
-	return "", "", fmt.Errorf("failed to generate unique subdomain")
+	return "", "", nil, fmt.Errorf("failed to generate unique subdomain")
 }
 
 // handleControlConnection processes an incoming client socket.
@@ -96,7 +89,7 @@ func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, str
 func (s *Server) handleControlConnection(conn net.Conn) {
 	req, err := s.readHandshake(conn)
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return
 	}
 
@@ -121,49 +114,70 @@ func (s *Server) readHandshake(conn net.Conn) (protocol.TunnelRequest, error) {
 	return req, nil
 }
 
+// parkDataConnection validates and parks a data socket against the *current*
+// session of the requested subdomain.
+//
+// The session lookup and the secret/epoch checks guarantee that a late socket
+// opened by an old (already evicted) session can never enter a newer session's
+// pool: the old secret no longer matches and, more importantly, the old session
+// is gone from the map.
 func (s *Server) parkDataConnection(conn net.Conn, req protocol.TunnelRequest) {
+	// Reject new work once shutdown begins.
+	if s.isShuttingDown() {
+		_ = conn.Close()
+		return
+	}
+
 	val, ok := s.tunnels.Load(req.Subdomain)
 	if !ok {
-		conn.Close() // Subdomain not registered, reject
+		_ = conn.Close() // Subdomain not registered (or already released), reject
 		return
 	}
 
-	client := val.(ClientConnection)
+	sess := val.(*Session)
 
-	// Verify that this data socket holds the secret for his tunnel
-	if subtle.ConstantTimeCompare([]byte(req.SessionSecret), []byte(client.sessionSecret)) != 1 {
-		conn.Close() // Invalid session secret
+	// Verify that this data socket holds the secret for this exact session.
+	if subtle.ConstantTimeCompare([]byte(req.SessionSecret), []byte(sess.sessionSecret)) != 1 {
+		_ = conn.Close() // Invalid/old session secret
 		return
 	}
 
-	select {
-	case client.dataConns <- conn:
-		return // Parked in tenant's pool
-	default:
-		conn.Close() // Buffer full (10 sockets already waiting), drop excess
+	if !sess.park(conn) {
+		// Session closing or pool full: drop the socket so the client dials again.
+		_ = conn.Close()
 		return
 	}
 }
 
 func (s *Server) handleControlRegistration(conn net.Conn, req protocol.TunnelRequest) {
-	defer conn.Close()
+	// Stop accepting new registrations as soon as shutdown begins.
+	if s.isShuttingDown() {
+		_ = json.NewEncoder(conn).Encode(protocol.TunnelResponse{Error: ErrServerShuttingDown.Error()})
+		_ = conn.Close()
+		return
+	}
 
 	if s.token != "" {
 		matchedVal := subtle.ConstantTimeCompare([]byte(req.Token), []byte(s.token))
 		if matchedVal != 1 {
 			errUnauthorizedResp := protocol.TunnelResponse{Error: protocol.ErrUnauthorized}
 			_ = json.NewEncoder(conn).Encode(&errUnauthorizedResp)
+			_ = conn.Close()
 			return
 		}
 	}
 
-	subdomain, sessionSecret, err := s.registerSubdomain(conn, req.Subdomain)
+	subdomain, sessionSecret, sess, err := s.registerSubdomain(conn, req.Subdomain)
 	if err != nil {
 		_ = json.NewEncoder(conn).Encode(protocol.TunnelResponse{Error: err.Error()})
+		_ = conn.Close()
 		return
 	}
 
-	defer s.tunnels.Delete(subdomain) // cleanup when connection closes/done
+	// Release the exact session epoch when this control connection ends.
+	// CompareAndDelete inside removeSession guarantees a fast re-registration
+	// (a newer epoch on the same subdomain) is never torn down by this handler.
+	defer s.removeSession(sess)
 
 	publicURL := fmt.Sprintf("http://%s.%s:%d", subdomain, s.domain, s.publicPort)
 	resp := protocol.TunnelResponse{
@@ -176,10 +190,13 @@ func (s *Server) handleControlRegistration(conn net.Conn, req protocol.TunnelReq
 		return
 	}
 
-	s.monitorHeartbeat(conn)
+	s.monitorHeartbeat(sess, conn)
 }
 
-func (s *Server) monitorHeartbeat(conn net.Conn) {
+// monitorHeartbeat blocks reading the control connection until the peer
+// disconnects or stays silent past controlTimeout. Either way it returns, and
+// the caller's deferred removeSession() releases the whole session.
+func (s *Server) monitorHeartbeat(sess *Session, conn net.Conn) {
 	buf := make([]byte, 1024)
 
 	// keeping connection alive to detect disconnects

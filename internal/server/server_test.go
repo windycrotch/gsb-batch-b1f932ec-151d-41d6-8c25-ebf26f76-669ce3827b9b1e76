@@ -48,13 +48,13 @@ func TestServerLifeCycle(t *testing.T) {
 	// stop
 	cancel()
 
-	// wait for server to stop
+	// wait for server to stop. Stop() is bounded by the 2s shutdown budget.
 	select {
 	case err := <-errChan:
 		if err != nil {
 			t.Errorf("Server error: %v", err)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("Timeout waiting for stop!")
 	}
 
@@ -106,21 +106,23 @@ func TestServer_HandleControl_RegisterCustomSubdomain(t *testing.T) {
 func TestServer_HandleControl_DataConnection(t *testing.T) {
 	srv := NewServer("localhost", 7890, 8080)
 
-	// First register a subdomain so a ClientConnection exists
+	// First register a subdomain so a Session exists
 	regClient, regServer := net.Pipe()
 	defer regClient.Close()
 	defer regServer.Close()
 
-	sub, secret, err := srv.registerSubdomain(regServer, "alice")
+	sub, secret, sess, err := srv.registerSubdomain(regServer, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
 
-	val, ok := srv.tunnels.Load(sub)
+	loaded, ok := srv.tunnels.Load(sub)
 	if !ok {
 		t.Fatalf("subdomain not found in tunnels map")
 	}
-	client := val.(ClientConnection)
+	client := loaded.(*Session)
+	_ = client
+	_ = sess
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -139,7 +141,7 @@ func TestServer_HandleControl_DataConnection(t *testing.T) {
 
 	// Should be pushed to client.dataConns
 	select {
-	case conn := <-client.dataConns:
+	case conn := <-sess.dataConns:
 		if conn == nil {
 			t.Fatalf("expected non-nil data connection")
 		}
@@ -156,16 +158,14 @@ func TestServer_HandleControl_DataConnection_RejectsInvalidSecret(t *testing.T) 
 	defer regClient.Close()
 	defer regServer.Close()
 
-	sub, _, err := srv.registerSubdomain(regServer, "alice")
+	sub, _, sess, err := srv.registerSubdomain(regServer, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
 
-	val, ok := srv.tunnels.Load(sub)
-	if !ok {
+	if _, ok := srv.tunnels.Load(sub); !ok {
 		t.Fatalf("subdomain not found in tunnels map")
 	}
-	client := val.(ClientConnection)
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -190,7 +190,7 @@ func TestServer_HandleControl_DataConnection_RejectsInvalidSecret(t *testing.T) 
 	}
 
 	select {
-	case <-client.dataConns:
+	case <-sess.dataConns:
 		t.Fatalf("expected dataConns to remain empty for unauthorized socket")
 	case <-time.After(50 * time.Millisecond):
 		// Success: unauthorized socket was dropped
@@ -253,15 +253,13 @@ func TestServer_ServeHTTP_NonHijacker(t *testing.T) {
 	defer c2.Close()
 
 	// Register subdomain
-	sub, _, err := srv.registerSubdomain(c2, "mytest")
+	_, _, sess, err := srv.registerSubdomain(c2, "mytest")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
 
 	// Place a data connection in the client's queue so ServeHTTP doesn't block
-	client.dataConns <- c1
+	sess.dataConns <- c1
 
 	// httptest.ResponseRecorder does not support hijacking, so this triggers the error branch
 	rec := httptest.NewRecorder()
@@ -283,14 +281,12 @@ func TestServer_Success(t *testing.T) {
 	defer tunnelClientConn.Close()
 
 	// Register subdomain
-	sub, _, err := srv.registerSubdomain(tunnelClientConn, "alice")
+	_, _, sess, err := srv.registerSubdomain(tunnelClientConn, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
 
-	client.dataConns <- tunnelServerConn
+	sess.dataConns <- tunnelServerConn
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
@@ -468,11 +464,12 @@ func TestServer_ServeHTTP_ContextCanceled(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 
-	sub, _, err := srv.registerSubdomain(c1, "alice")
+	sub, _, sess, err := srv.registerSubdomain(c1, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
 	_ = sub
+	_ = sess
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel immediately
@@ -491,23 +488,19 @@ func TestServer_MultiTenant_Routing(t *testing.T) {
 	// Setup Alice
 	aliceClient, aliceServer := net.Pipe()
 	defer aliceClient.Close()
-	_, _, err := srv.registerSubdomain(aliceClient, "alice")
+	_, _, alice, err := srv.registerSubdomain(aliceClient, "alice")
 	if err != nil {
 		t.Fatalf("failed to register alice: %v", err)
 	}
-	valA, _ := srv.tunnels.Load("alice")
-	alice := valA.(ClientConnection)
 	alice.dataConns <- aliceServer
 
 	// Setup Bob
 	bobClient, bobServer := net.Pipe()
 	defer bobClient.Close()
-	_, _, err = srv.registerSubdomain(bobClient, "bob")
+	_, _, bob, err := srv.registerSubdomain(bobClient, "bob")
 	if err != nil {
 		t.Fatalf("failed to register bob: %v", err)
 	}
-	valB, _ := srv.tunnels.Load("bob")
-	bob := valB.(ClientConnection)
 	bob.dataConns <- bobServer
 
 	ts := httptest.NewServer(srv)
@@ -717,13 +710,12 @@ func TestServer_ServeHTTP_SymmetricTeardown_VisitorDisconnect(t *testing.T) {
 	defer mockLaptop.Close()
 
 	// Register "alice"
-	sub, _, err := srv.registerSubdomain(mockLaptop, "alice")
+	sub, _, sess, err := srv.registerSubdomain(mockLaptop, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
-	client.dataConns <- serverDataConn
+	_ = sub
+	sess.dataConns <- serverDataConn
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
