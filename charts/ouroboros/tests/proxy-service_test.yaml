@@ -1,0 +1,76 @@
+suite: proxy service
+templates:
+  - proxy-service.yaml
+  - _helpers.tpl
+release:
+  name: test
+  namespace: ouroboros
+tests:
+  - it: renders a Service by default
+    template: proxy-service.yaml
+    asserts:
+      - isKind:
+          of: Service
+      - equal:
+          path: metadata.name
+          value: test-ouroboros-proxy
+      - equal:
+          path: spec.type
+          value: ClusterIP
+
+  - it: maps 80 -> http and 443 -> https
+    template: proxy-service.yaml
+    asserts:
+      - contains:
+          path: spec.ports
+          content:
+            name: http
+            port: 80
+            targetPort: http
+            protocol: TCP
+      - contains:
+          path: spec.ports
+          content:
+            name: https
+            port: 443
+            targetPort: https
+            protocol: TCP
+
+  - it: matches the proxy selector (component=proxy)
+    template: proxy-service.yaml
+    asserts:
+      - equal:
+          path: spec.selector["app.kubernetes.io/component"]
+          value: proxy
+
+  - it: is suppressed when proxy.enabled is false
+    template: proxy-service.yaml
+    set:
+      proxy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: exposes only http and https when proxy.extraPorts is empty
+    template: proxy-service.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.ports
+          count: 2
+
+  - it: exposes each extra port on its port, targeting the named container port
+    template: proxy-service.yaml
+    set:
+      proxy.extraPorts:
+        - name: grpc
+          port: 50051
+          containerPort: 9051
+          targetPort: 8051
+    asserts:
+      - contains:
+          path: spec.ports
+          content:
+            name: grpc
+            port: 50051
+            targetPort: grpc
+            protocol: TCP

@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master, main]
+  push:
+    branches: [master, main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Go lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16.0
+
+  test:
+    name: Go test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: go test -race -count=1 -timeout=120s ./...
+
+  helm:
+    name: Helm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+
+      - name: Install helm-unittest
+        # --verify=false because the plugin source has no provenance file and
+        # Helm 3.18+ rejects unverified plugin installs by default.
+        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.3.0 --verify=false
+
+      - name: helm lint
+        run: helm lint charts/ouroboros
+
+      - name: helm unittest
+        run: helm unittest charts/ouroboros
+
+      - name: helm template render
+        run: helm template ouroboros charts/ouroboros --namespace ouroboros >/dev/null
+
+      - name: deploy/quickstart.yaml is in sync with the chart
+        run: |
+          set -euo pipefail
+          helm template ouroboros charts/ouroboros --namespace ouroboros > /tmp/quickstart.expected.yaml
+          if ! diff -u -B deploy/quickstart.yaml /tmp/quickstart.expected.yaml; then
+            echo "::error::deploy/quickstart.yaml drifted from the chart. Regenerate with:"
+            echo "::error::  helm template ouroboros charts/ouroboros --namespace ouroboros > deploy/quickstart.yaml"
+            exit 1
+          fi
+
+  markdown:
+    name: Markdown
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: markdownlint-cli2
+        uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
+        with:
+          globs: '**/*.md'
+
+  e2e:
+    name: E2E (kind, mode=${{ matrix.mode }}${{ matrix.output && format(' output={0}', matrix.output) || '' }})
+    needs: [lint, test, helm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: coredns
+          - mode: coredns-import
+          - mode: external-dns
+            output: crd
+          - mode: external-dns
+            output: service
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+
+      - name: Create kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: ouroboros-e2e
+          config: test/e2e/kind-config.yaml
+          wait: 120s
+
+      - name: Run end-to-end harness
+        env:
+          # the kind-action above already created the cluster, so don't recreate.
+          KIND_CLUSTER_REUSE: "1"
+          MODE: ${{ matrix.mode }}
+          OUTPUT: ${{ matrix.output }}
+        run: bash test/e2e/run.sh
+
+      - name: Dump diagnostic state on failure
+        if: failure()
+        run: |
+          set +e
+          kubectl --context kind-ouroboros-e2e get nodes,pods --all-namespaces --output wide
+          # When release.name == chart.name == "ouroboros" Helm renders the
+          # Deployment as just "ouroboros" (single segment), not double-prefixed.
+          # Older diagnostic dumps queried the wrong name and silently returned
+          # NotFound for everything.
+          kubectl --context kind-ouroboros-e2e --namespace ouroboros logs --selector=app.kubernetes.io/component=controller --tail=200 || true
+          kubectl --context kind-ouroboros-e2e --namespace ouroboros logs --selector=app.kubernetes.io/component=proxy --tail=200 || true
+          # Cleanup-hook Job pod state for post-delete debugging. Pod
+          # disappears after hook-succeeded, so this only catches in-flight
+          # or failed Jobs.
+          kubectl --context kind-ouroboros-e2e --namespace ouroboros get jobs --output wide || true
+          kubectl --context kind-ouroboros-e2e --namespace ouroboros logs --selector=job-name=ouroboros-cleanup --tail=200 || true
+          kubectl --context kind-ouroboros-e2e --namespace kube-system get configmap coredns --output yaml || true
+          kubectl --context kind-ouroboros-e2e --namespace kube-system get configmap coredns-custom --output yaml || true
+          kubectl --context kind-ouroboros-e2e --namespace ingress-nginx logs -l app.kubernetes.io/component=controller --tail=200 || true
+          kubectl --context kind-ouroboros-e2e --namespace ouroboros get dnsendpoints.externaldns.k8s.io --output yaml || true
+          kubectl --context kind-ouroboros-e2e --namespace external-dns logs deploy/external-dns --tail=200 || true
+
+  # Single required check the branch-protection rule depends on. Aggregates
+  # every other job in this workflow so a failure in any of them blocks the
+  # merge — and adding a new job (e.g. a new e2e mode) only needs to extend
+  # the `needs:` list, not the branch-protection rule itself.
+  ci-required:
+    name: CI required
+    if: always()
+    needs: [lint, test, helm, markdown, e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify every dependency succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          failed=$(jq --raw-output '
+            to_entries
+            | map(select(.value.result != "success"))
+            | .[]
+            | "\(.key) -> \(.value.result)"
+          ' <<< "${NEEDS_JSON}")
+          if [[ -n "${failed}" ]]; then
+            echo "::error::One or more required jobs did not succeed:"
+            while IFS= read -r line; do
+              printf '  %s\n' "${line}"
+            done <<< "${failed}"
+            exit 1
+          fi
+          echo "All required jobs succeeded."

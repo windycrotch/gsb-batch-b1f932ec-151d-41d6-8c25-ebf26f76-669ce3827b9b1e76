@@ -1,0 +1,160 @@
+name: PR
+
+on:
+  pull_request:
+    branches: [master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Lint, test, helm and e2e are owned by ci.yml — this workflow only
+# publishes a PR-scoped multi-arch image to ttl.sh so reviewers can pull
+# and run the binary against their own cluster (with --set
+# image.repository=ttl.sh/lexfrei/ouroboros --set image.tag=pr-<N>-1d on
+# the chart) without waiting for a release tag. Labelling and commenting
+# on the PR live in pr-privileged.yml: a fork's run gets a read-only token.
+jobs:
+  save-pr-metadata:
+    name: Save PR Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Save PR number
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: echo "${PR_NUMBER}" > pr-number.txt
+
+      - name: Upload PR metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-metadata
+          path: pr-number.txt
+          retention-days: 1
+
+  build-and-push:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Containerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ttl.sh/lexfrei/ouroboros,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=build-${{ matrix.arch }}
+          cache-to: type=gha,scope=build-${{ matrix.arch }},mode=max
+          build-args: |
+            VERSION=pr-${{ github.event.pull_request.number }}
+            REVISION=${{ github.event.pull_request.head.sha }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifests:
+    name: Merge Manifests
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_NAME="ttl.sh/lexfrei/ouroboros"
+          # ttl.sh tag suffix encodes the lifetime — '-1d' means the image
+          # expires 24h after the last push. Reviewers re-pull on every PR
+          # update; abandoned PRs evict naturally.
+          TAG="pr-${PR_NUMBER}-1d"
+
+          images=()
+          for digest_file in *; do
+            [[ -f "$digest_file" ]] || continue
+            images+=("${IMAGE_NAME}@sha256:${digest_file}")
+          done
+
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:${TAG}" \
+            "${images[@]}"
+
+      - name: Inspect image
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          docker buildx imagetools inspect "ttl.sh/lexfrei/ouroboros:pr-${PR_NUMBER}-1d"
+
+      - name: Generate build summary
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          IMAGE_TAG="ttl.sh/lexfrei/ouroboros:pr-${PR_NUMBER}-1d"
+
+          {
+            echo "## Multi-arch container image"
+            echo ""
+            echo "### Image tag"
+            echo "- \`${IMAGE_TAG}\`"
+            echo ""
+            echo "### Platforms"
+            echo "- linux/amd64 (native)"
+            echo "- linux/arm64 (native)"
+            echo ""
+            echo "### Pull command"
+            echo '```bash'
+            echo "docker pull ${IMAGE_TAG}"
+            echo '```'
+            echo ""
+            echo "### Helm install with PR image"
+            echo '```bash'
+            echo "helm install ouroboros oci://ghcr.io/lexfrei/charts/ouroboros \\"
+            echo "  --namespace ouroboros --create-namespace \\"
+            echo "  --set image.repository=ttl.sh/lexfrei/ouroboros \\"
+            echo "  --set image.tag=pr-${PR_NUMBER}-1d \\"
+            echo "  --set image.pullPolicy=Always"
+            echo '```'
+            echo ""
+            echo "> **Note:** image is rebuilt on every push and expires 24h after the last push (ttl.sh)."
+          } >> "$GITHUB_STEP_SUMMARY"
