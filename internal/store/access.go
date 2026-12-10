@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -380,6 +381,21 @@ func (s *Store) LogItemAccess(ctx context.Context, userID int64, email, itemID, 
 	return err
 }
 
+// AccessReportHourlyLimit is the default number of item uses one user may
+// report in one hour. The HTTP layer passes it to the reporting gate.
+const AccessReportHourlyLimit = 600
+
+// CountItemAccessWindow counts the uses of one user persisted at or after
+// since (the start of the current fixed hour bucket). It restores the
+// in-process quota window after a process restart so the memory counter does
+// not reset and let a restart burst overrun the hourly budget. The
+// item_access_user_at index keeps this a narrow index range scan.
+func (s *Store) CountItemAccessWindow(ctx context.Context, userID int64, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRow(ctx, `SELECT count(*) FROM item_access WHERE user_id=$1 AND at >= $2`, userID, since).Scan(&n)
+	return n, err
+}
+
 // ItemAccessLog returns the last uses of an item (for the vault's managers).
 // Only uses in vaults the user manages are listed: an item moved to another
 // vault does not take its log to the managers there.
@@ -445,7 +461,9 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval) (int64, error) {
 
 // Approvals lists the pending requests and the last decisions.
 func (s *Store) Approvals(ctx context.Context) ([]Approval, error) {
-	if _, err := s.db.Exec(ctx, `UPDATE approvals SET status='expired', decided_at=$1 WHERE status='pending' AND requested_at < $2`, s.now(), s.now().Add(-24*time.Hour)); err != nil {
+	// Expire requests nobody decided within the approval TTL so the queue
+	// never presents (or executes) a stale wait as actionable.
+	if _, err := s.db.Exec(ctx, `UPDATE approvals SET status='expired', decided_at=$1 WHERE status='pending' AND requested_at < $2`, s.now(), s.now().Add(-ApprovalTTL)); err != nil {
 		return nil, err
 	}
 	rows, err := s.db.Query(ctx, `SELECT id, action, summary, path, form, requested_by, requested_at, decided_by, decided_at, status, result FROM approvals
@@ -467,33 +485,131 @@ func (s *Store) Approvals(ctx context.Context) ([]Approval, error) {
 // ErrOwnApproval is returned when an administrator approves their own request.
 var ErrOwnApproval = errors.New("you cannot approve your own request")
 
-// TakeApproval marks a pending request as decided (once) and returns it.
-// Nobody approves their own request (the requester may reject it, which
-// withdraws it); ErrNotFound means it is not waiting any more.
-func (s *Store) TakeApproval(ctx context.Context, id int64, by, status string) (*Approval, error) {
+// ErrApprovalConsumed is returned when an approval is no longer pending
+// (already approved, rejected, failed or expired): a second decision on the
+// same request must not run its action again.
+var ErrApprovalConsumed = errors.New("the approval has already been decided")
+
+// ErrApprovalExpired is returned when a pending request is older than the
+// approval TTL. The row is marked "expired" in the same transaction, so the
+// attempt leaves a queryable terminal state instead of staying pending.
+var ErrApprovalExpired = errors.New("the approval request has expired")
+
+// ApprovalTTL is how long a pending sensitive action waits for a second
+// administrator. After that it can neither be approved nor replayed.
+const ApprovalTTL = 24 * time.Hour
+
+// approvalCols is the full column list of approvals.
+const approvalCols = `id, action, summary, path, form, requested_by, requested_at,
+	decided_by, decided_at, status, result`
+
+func scanApproval(row pgx.Row) (*Approval, error) {
 	var a Approval
 	var raw []byte
-	err := s.db.QueryRow(ctx, `UPDATE approvals SET status=$3, decided_by=$2, decided_at=$4 WHERE id=$1 AND status='pending' AND requested_at > $5
-		AND ($3 <> 'approved' OR lower(requested_by) <> lower($2))
-		RETURNING id, action, summary, path, form, requested_by, requested_at, status`, id, by, status, s.now(), s.now().Add(-24*time.Hour)).
-		Scan(&a.ID, &a.Action, &a.Summary, &a.Path, &raw, &a.RequestedBy, &a.RequestedAt, &a.Status)
-	if errors.Is(err, pgx.ErrNoRows) && status == "approved" {
-		var own bool
-		if s.db.QueryRow(ctx, `SELECT lower(requested_by)=lower($2) FROM approvals WHERE id=$1 AND status='pending' AND requested_at > $3`, id, by, s.now().Add(-24*time.Hour)).Scan(&own) == nil && own {
-			return nil, ErrOwnApproval
+	if err := row.Scan(&a.ID, &a.Action, &a.Summary, &a.Path, &raw, &a.RequestedBy, &a.RequestedAt,
+		&a.DecidedBy, &a.DecidedAt, &a.Status, &a.Result); err != nil {
+		return nil, err
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &a.Form); err != nil {
+			return nil, err
 		}
 	}
+	if a.Form == nil {
+		a.Form = map[string][]string{}
+	}
+	return &a, nil
+}
+
+// Approval returns one approval by id (for lifecycle queries).
+func (s *Store) Approval(ctx context.Context, id int64) (*Approval, error) {
+	a, err := scanApproval(s.db.QueryRow(ctx, `SELECT `+approvalCols+` FROM approvals WHERE id=$1`, id))
+	return a, notFound(err)
+}
+
+// ExpireApprovals marks every pending request older than ApprovalTTL as
+// expired. It is run by the housekeeping loop and by the list page; the
+// decide path also expires the one request it is asked to consume.
+func (s *Store) ExpireApprovals(ctx context.Context) (int64, error) {
+	tag, err := s.db.Exec(ctx, `UPDATE approvals SET status='expired', decided_at=$2
+		WHERE status='pending' AND requested_at < $1`, s.now().Add(-ApprovalTTL), s.now())
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// TakeApproval moves a pending request to "approved" or "rejected" exactly
+// once. The row is locked for the whole decision so two administrators
+// deciding concurrently have exactly one winner: the loser gets
+// ErrApprovalConsumed and the stored action is replayed at most once.
+// Nobody approves their own request (the requester may reject it, which
+// withdraws it); an own-approval attempt returns ErrOwnApproval and leaves
+// the request pending. A request past ApprovalTTL is marked expired and
+// returns ErrApprovalExpired without touching the stored action.
+// ErrNotFound means the id does not exist.
+func (s *Store) TakeApproval(ctx context.Context, id int64, by, status string) (*Approval, error) {
+	if status != "approved" && status != "rejected" {
+		return nil, errors.New("unknown approval decision")
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	a, err := scanApproval(tx.QueryRow(ctx, `SELECT `+approvalCols+` FROM approvals WHERE id=$1 FOR UPDATE`, id))
 	if err != nil {
 		return nil, notFound(err)
 	}
-	return &a, json.Unmarshal(raw, &a.Form)
+	now := s.now()
+	// Stale epoch: a pending request older than the TTL is terminated here
+	// and can never be consumed, even if nobody opened the list page.
+	if a.Status == "pending" && a.RequestedAt.Before(now.Add(-ApprovalTTL)) {
+		if _, err := tx.Exec(ctx, `UPDATE approvals SET status='expired', decided_at=$2 WHERE id=$1`, id, now); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		a.Status = "expired"
+		a.DecidedAt = &now
+		return a, ErrApprovalExpired
+	}
+	if a.Status != "pending" {
+		return a, ErrApprovalConsumed
+	}
+	// The requester cannot be the second pair of eyes. The check is
+	// case-insensitive because addresses compare that way at sign-in.
+	if status == "approved" && strings.EqualFold(a.RequestedBy, by) {
+		return a, ErrOwnApproval
+	}
+	if _, err := tx.Exec(ctx, `UPDATE approvals SET status=$3, decided_by=$2, decided_at=$4 WHERE id=$1`,
+		id, by, status, now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	a.Status = status
+	a.DecidedBy = by
+	a.DecidedAt = &now
+	return a, nil
 }
 
-// FinishApproval records how the approved action went.
+// FinishApproval records how the approved action went. On failure the
+// request stays queryable as "failed" with the reason instead of remaining
+// (or being rewritten as) a bare approved/pending record.
 func (s *Store) FinishApproval(ctx context.Context, id int64, ok bool, result string) error {
 	status := "approved"
 	if !ok {
 		status = "failed"
+	}
+	if strings.TrimSpace(result) == "" {
+		if ok {
+			result = "done"
+		} else {
+			result = "the approved action failed"
+		}
 	}
 	_, err := s.db.Exec(ctx, `UPDATE approvals SET status=$2, result=$3 WHERE id=$1`, id, status, result)
 	return err
@@ -502,6 +618,6 @@ func (s *Store) FinishApproval(ctx context.Context, id int64, ok bool, result st
 // PendingApprovals counts the requests waiting (for the menu).
 func (s *Store) PendingApprovals(ctx context.Context) (int, error) {
 	var n int
-	err := s.db.QueryRow(ctx, `SELECT count(*) FROM approvals WHERE status='pending' AND requested_at > $1`, s.now().Add(-24*time.Hour)).Scan(&n)
+	err := s.db.QueryRow(ctx, `SELECT count(*) FROM approvals WHERE status='pending' AND requested_at > $1`, s.now().Add(-ApprovalTTL)).Scan(&n)
 	return n, err
 }

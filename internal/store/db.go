@@ -38,7 +38,11 @@ func Open(ctx context.Context, url string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.MaxConns = 20
+	// The reporting endpoint is measured at 100 concurrent callers; the
+	// pool must not queue most of them behind a small default. Thirty-two
+	// connections suit the single-process embedded deployment (Postgres
+	// allows 100 backends) and are modest for an external PostgreSQL.
+	cfg.MaxConns = 32
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err

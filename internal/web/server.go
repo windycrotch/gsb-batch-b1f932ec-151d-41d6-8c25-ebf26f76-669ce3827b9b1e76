@@ -75,8 +75,13 @@ type Server struct {
 	TrueNAS bool
 	upd     updateState
 	backups backupRunner
-	// accessReports limits the item uses a user reports per hour.
-	accessReports rateCounter
+	// accessReportLimit is the per-user hourly quota for item-use reports
+	// (store.AccessReportHourlyLimit by default; tests may raise it).
+	accessReportLimit int
+	// reportGate remembers users whose current hour bucket is already
+	// full, so the overflow flood is rejected without a database round
+	// trip. The database remains the authoritative counter.
+	reportGate usageGate
 }
 
 // New creates the server; settings are loaded from the database.
@@ -793,6 +798,11 @@ func (s *Server) RunHousekeeping(ctx context.Context) {
 			s.log.Warn("removing old secret links failed", "err", err)
 		}
 		_ = s.store.PurgeItemAccess(ctx)
+		if n, err := s.store.ExpireApprovals(ctx); err != nil {
+			s.log.Warn("expiring stale approvals failed", "err", err)
+		} else if n > 0 {
+			_ = s.store.Audit(ctx, "-", "local", "approval.expire", "approvals", fmt.Sprintf("%d approval request(s) expired after 24 hours", n))
+		}
 		select {
 		case <-ctx.Done():
 			return

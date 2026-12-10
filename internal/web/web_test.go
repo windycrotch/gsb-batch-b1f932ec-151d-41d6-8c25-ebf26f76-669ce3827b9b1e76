@@ -94,7 +94,15 @@ type client struct {
 
 func (e *env) client() *client {
 	jar, _ := cookiejar.New(nil)
-	return &client{e: e, hc: &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	// Bound the connections a test client opens at once: on Windows a raw
+	// burst of hundreds of simultaneous loopback dials can overflow the
+	// listener queue and get connection refusals before the handler runs.
+	// Capping per host smooths the SYN burst while keeping full concurrency
+	// at the HTTP request level (requests queue for a free connection).
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxConnsPerHost = 256
+	tr.MaxIdleConnsPerHost = 256
+	return &client{e: e, hc: &http.Client{Jar: jar, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		vaults: map[string][]byte{}}
 }
 

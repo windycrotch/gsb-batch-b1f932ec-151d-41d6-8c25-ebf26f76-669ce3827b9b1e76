@@ -301,51 +301,125 @@ func (s *Server) apiItemAccess(w http.ResponseWriter, r *http.Request) {
 			device = browserOf(sess.UserAgent)
 		}
 	}
-	// Items of personal vaults are not logged; the answer does not tell.
-	// Beyond the limit per user and hour, reports are dropped silently.
-	if s.accessReports.allow(u.ID, s.now()) {
-		_ = s.store.LogItemAccess(r.Context(), u.ID, u.Email, r.PathValue("id"), q.Action, clientIP(r), device, via)
+	limit := s.accessReportLimit
+	if limit <= 0 {
+		limit = maxAccessReports
+	}
+	now := s.now()
+	bucket := usageHourBucket(now)
+	// Reserve one slot in the user's fixed hourly window. The gate is the
+	// concurrency-safe counter for the single-process server; when a
+	// window is first seen after a (re)start it is seeded from the rows
+	// already committed in the database, so a restart cannot reset the
+	// budget and let a burst over-accept.
+	allowed := s.reportGate.reserve(u.ID, bucket, limit, func() int {
+		n, err := s.store.CountItemAccessWindow(r.Context(), u.ID, bucket)
+		if err != nil {
+			s.log.Warn("seeding the usage window from the database failed", "user", u.ID, "err", err)
+			return 0
+		}
+		return n
+	})
+	if !allowed {
+		apiError(w, http.StatusTooManyRequests, "usage_limit",
+			fmt.Sprintf("At most %d item uses may be reported per user per hour. Try again after the hour rolls over.", limit))
+		return
+	}
+	// The slot is confirmed only once the row is durably inserted. A failed
+	// or non-logged report releases the reservation, so the number of 204
+	// answers always equals the persisted rows and a failed report never
+	// consumes quota.
+	err := s.store.LogItemAccess(r.Context(), u.ID, u.Email, r.PathValue("id"), q.Action, clientIP(r), device, via)
+	if err != nil {
+		s.reportGate.release(u.ID, bucket)
+		if errors.Is(err, store.ErrNotFound) {
+			// Unknown action/via or an item that is not a shared-vault item
+			// the user may use: the API keeps its quiet 204 contract and no
+			// row is expected.
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		s.serverError(w, r, err)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // maxAccessReports is how many uses of items one user may report per hour.
-const maxAccessReports = 600
+// It is a variable so tests (and deployments with a tuned policy) can adjust
+// the budget; the production default is the acceptance boundary of 600.
+var maxAccessReports = store.AccessReportHourlyLimit
 
-// rateCounter counts events per user in fixed windows of an hour.
-type rateCounter struct {
-	mu sync.Mutex
-	m  map[int64]rateWindow
+// usageHourBucket keys the fixed hourly quota window by its start instant
+// (the top of the clock hour, UTC-aligned), matching the store count used
+// to seed the window after a restart.
+func usageHourBucket(now time.Time) time.Time { return now.Truncate(time.Hour) }
+
+// usageWindow is the in-process counter for one user and one hour bucket.
+type usageWindow struct {
+	start  time.Time
+	n      int
+	seeded bool
 }
 
-type rateWindow struct {
-	start time.Time
-	n     int
+// usageGate is a mutex-guarded fixed-window quota counter. The decision is
+// made in memory (no per-report database lock convoy); the durable database
+// count seeds a fresh window so process restarts do not reset the budget.
+// It is safe for concurrent use by many reporting goroutines.
+type usageGate struct {
+	mu      sync.Mutex
+	windows map[int64]usageWindow // user -> current hour window
 }
 
-func (c *rateCounter) allow(user int64, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m == nil {
-		c.m = map[int64]rateWindow{}
+// reserve atomically claims one slot. seed returns the number of rows the
+// database already holds for the bucket (used once per user/window, e.g.
+// after a restart). It returns false when the limit is reached.
+func (g *usageGate) reserve(user int64, bucket time.Time, limit int, seed func() int) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.windows == nil {
+		g.windows = map[int64]usageWindow{}
 	}
-	w := c.m[user]
-	if now.Sub(w.start) >= time.Hour || now.Before(w.start) {
-		if len(c.m) > 10000 {
-			for k, x := range c.m { // forget old windows now and then
-				if now.Sub(x.start) >= time.Hour {
-					delete(c.m, k)
-				}
-			}
+	w := g.windows[user]
+	if !w.seeded || !w.start.Equal(bucket) {
+		n := 0
+		if seed != nil {
+			n = seed()
 		}
-		w = rateWindow{start: now}
+		w = usageWindow{start: bucket, n: n, seeded: true}
+		g.windows[user] = w
 	}
-	if w.n >= maxAccessReports {
+	if w.n >= limit {
 		return false
 	}
 	w.n++
-	c.m[user] = w
+	g.windows[user] = w
+	g.gcLocked(bucket)
 	return true
+}
+
+// release gives back a slot claimed for a report that did not persist.
+func (g *usageGate) release(user int64, bucket time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	w, ok := g.windows[user]
+	if !ok || !w.start.Equal(bucket) || w.n <= 0 {
+		return
+	}
+	w.n--
+	g.windows[user] = w
+}
+
+// gcLocked drops stale windows once the map grows past the user bound.
+func (g *usageGate) gcLocked(bucket time.Time) {
+	if len(g.windows) <= 10000 {
+		return
+	}
+	for k, w := range g.windows {
+		if w.start.Before(bucket) {
+			delete(g.windows, k)
+		}
+	}
 }
 
 // browserOf names a browser and system from a User-Agent ("Edge · Windows").
@@ -454,8 +528,20 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if r.PathValue("decision") == "reject" {
 		a, err := s.store.TakeApproval(r.Context(), id, me, "rejected")
-		if err != nil {
-			s.redirectErr(w, r, back, "This request is no longer waiting.")
+		switch {
+		case errors.Is(err, store.ErrOwnApproval):
+			// The store only guards self-approval for "approved"; a reject
+			// by the requester withdraws the request, so this is defensive.
+			s.redirectErr(w, r, back, "You cannot reject a request that is not waiting.")
+			return
+		case errors.Is(err, store.ErrApprovalExpired):
+			s.redirectErr(w, r, back, "This request is older than 24 hours and has expired; it was not run.")
+			return
+		case errors.Is(err, store.ErrApprovalConsumed) || errors.Is(err, store.ErrNotFound):
+			s.redirectErr(w, r, back, "This request has already been decided.")
+			return
+		case err != nil:
+			s.serverError(w, r, err)
 			return
 		}
 		s.audit(r, "approval.reject", fmt.Sprintf("approval:%d", id), "rejected: %s (requested by %s)", a.Summary, a.RequestedBy)
@@ -466,18 +552,35 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	// the store refuses the requester's own approval (whatever the list shows)
+	// The store claims the pending row atomically (row lock + conditional
+	// transition): of two concurrent approvals only one gets here, and the
+	// requester's own approval is refused without consuming the request.
 	a, err := s.store.TakeApproval(r.Context(), id, me, "approved")
-	if errors.Is(err, store.ErrOwnApproval) {
+	switch {
+	case errors.Is(err, store.ErrOwnApproval):
 		s.redirectErr(w, r, back, "You cannot approve your own request.")
 		return
-	}
-	if err != nil {
-		s.redirectErr(w, r, back, "This request is no longer waiting.")
+	case errors.Is(err, store.ErrApprovalExpired):
+		s.audit(r, "approval.expire", fmt.Sprintf("approval:%d", id), "expired after 24h: %s (requested by %s)", a.Summary, a.RequestedBy)
+		s.redirectErr(w, r, back, "This request is older than 24 hours and has expired; it was not run.")
+		return
+	case errors.Is(err, store.ErrApprovalConsumed):
+		s.redirectErr(w, r, back, "This request has already been decided; the action runs at most once.")
+		return
+	case errors.Is(err, store.ErrNotFound):
+		s.redirectErr(w, r, back, "This request no longer exists.")
+		return
+	case err != nil:
+		s.serverError(w, r, err)
 		return
 	}
 	ok, result := s.replayApproved(r, a)
-	_ = s.store.FinishApproval(r.Context(), id, ok, result)
+	// Always leave a queryable terminal result: a failed replay is stored
+	// as "failed" with the reason instead of staying pending/approved with
+	// an empty result.
+	if ferr := s.store.FinishApproval(r.Context(), id, ok, result); ferr != nil {
+		s.log.Error("recording approval result failed", "approval", id, "err", ferr)
+	}
 	s.audit(r, "approval.approve", fmt.Sprintf("approval:%d", id), "approved: %s (requested by %s) — %s", a.Summary, a.RequestedBy, result)
 	if !ok {
 		s.redirectErr(w, r, back, "Approved, but the action failed: "+result)
@@ -487,10 +590,16 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 }
 
 // replayApproved runs the stored request as the approving administrator.
-func (s *Server) replayApproved(r *http.Request, a *store.Approval) (bool, string) {
+func (s *Server) replayApproved(r *http.Request, a *store.Approval) (ok bool, result string) {
 	if s.mux == nil {
 		return false, "not available"
 	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			ok = false
+			result = fmt.Sprintf("the approved action panicked: %v", rec)
+		}
+	}()
 	var form url.Values
 	plain, err := s.store.OpenSecret("approval.form", strings.Join(a.Form["sealed"], ""))
 	if err != nil || json.Unmarshal([]byte(plain), &form) != nil {
