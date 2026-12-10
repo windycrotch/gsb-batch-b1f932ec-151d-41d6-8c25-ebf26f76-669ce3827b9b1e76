@@ -2,21 +2,33 @@ package storage
 
 import (
 	"context"
+	"sync"
 
 	"github.com/honestbank/event-driver/event"
 )
 
-type InMemoryStore map[string]map[string]string // key -> source -> content
+// InMemoryStore is an in-process EventStore backed by a nested map
+// (key -> source -> content).
+//
+// All access is guarded by a RWMutex so the same store can be shared safely
+// between concurrent pipeline executions (for example when duplicate events of
+// the same order arrive in parallel).
+type InMemoryStore struct {
+	mu   sync.RWMutex
+	data map[string]map[string]string
+}
 
 func NewInMemoryStore() *InMemoryStore {
-	internalMap := make(map[string]map[string]string)
-	inMemoryStore := InMemoryStore(internalMap)
-
-	return &inMemoryStore
+	return &InMemoryStore{
+		data: make(map[string]map[string]string),
+	}
 }
 
 func (i *InMemoryStore) ListSourcesByKey(_ context.Context, key string) ([]string, error) {
-	results := (*i)[key]
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+
+	results := i.data[key]
 	sources := make([]string, 0, len(results))
 	for source := range results {
 		sources = append(sources, source)
@@ -26,7 +38,10 @@ func (i *InMemoryStore) ListSourcesByKey(_ context.Context, key string) ([]strin
 }
 
 func (i *InMemoryStore) LookUp(_ context.Context, key, source string) (*event.Message, error) {
-	content, isHit := (*i)[key][source]
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+
+	content, isHit := i.data[key][source]
 	if !isHit {
 		return nil, nil
 	}
@@ -35,7 +50,10 @@ func (i *InMemoryStore) LookUp(_ context.Context, key, source string) (*event.Me
 }
 
 func (i *InMemoryStore) LookUpByKey(_ context.Context, key string) ([]*event.Message, error) {
-	results := (*i)[key]
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+
+	results := i.data[key]
 	messages := make([]*event.Message, 0, len(results))
 	for source, content := range results {
 		messages = append(messages, event.NewMessage(key, source, content))
@@ -45,10 +63,15 @@ func (i *InMemoryStore) LookUpByKey(_ context.Context, key string) ([]*event.Mes
 }
 
 func (i *InMemoryStore) Persist(_ context.Context, key, source, content string) error {
-	if _, isKeyExist := (*i)[key]; !isKeyExist {
-		(*i)[key] = make(map[string]string)
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	sources, isKeyExist := i.data[key]
+	if !isKeyExist {
+		sources = make(map[string]string)
+		i.data[key] = sources
 	}
-	(*i)[key][source] = content
+	sources[source] = content
 
 	return nil
 }

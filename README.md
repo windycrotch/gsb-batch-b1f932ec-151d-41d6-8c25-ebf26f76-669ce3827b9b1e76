@@ -53,8 +53,11 @@ This service needs to
    The cache stores the events under the same GCS bucket as joiner (beware of source name conflict between them).
 
    The cache achieves idempotency by skipping the process (i.e. not passing result to the next handler) on key conflict.
+   The processed marker is committed only after the downstream handler succeeds, so a failed or timed-out
+   processing leaves no marker and a retry can still succeed; concurrent duplicates of the same key are
+   serialized per key and reach the business handler at most once.
    ```golang
-   idempotencyHandler := cache.New(myEventStore, cache.SkipOnConflict())
+   idempotencyHandler := cache.New(myEventStore).WithConflictResolver(cache.SkipOnConflict())
    ```
 4. It would also be great if we can just ignore the content from `event1` to save
    both GCS storage and the network bandwidth & memory of service pod.
@@ -148,7 +151,7 @@ func main() {
         log.Panic("failed to create GCS event store", err)
     }
     myJoiner := joiner.New(joiner.MatchAll("event1", "event2", "event3"), myEventStore)
-    idempotencyHandler := cache.New(myEventStore, cache.SkipOnConflict())
+    idempotencyHandler := cache.New(myEventStore).WithConflictResolver(cache.SkipOnConflict())
     businessHandler := business_handler.New()
 
     myPipeline := pipeline.New().
