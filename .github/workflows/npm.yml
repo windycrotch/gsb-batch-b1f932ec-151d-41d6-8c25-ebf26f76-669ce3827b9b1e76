@@ -1,0 +1,100 @@
+name: Publish to npm & GitHub Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+jobs:
+  publish-github-packages:
+    name: Publish to GitHub Packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@roshankumar0036singh"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build scoped npm package
+        run: |
+          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          python3 scripts/build_npm_packages.py \
+            --version "$TAG" \
+            --out-dir dist/npm-gh \
+            --scope "@roshankumar0036singh" \
+            --registry "https://npm.pkg.github.com"
+
+      - name: Publish to GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NAME=$(node -p "require('./dist/npm-gh/package.json').name")
+          VERSION=$(node -p "require('./dist/npm-gh/package.json').version")
+          if npm view "${NAME}@${VERSION}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "Skipping ${NAME}@${VERSION} (already published)"
+          else
+            npm publish ./dist/npm-gh
+          fi
+
+  publish-npmjs:
+    name: Publish to npmjs.org
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build npm package
+        run: |
+          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          python3 scripts/build_npm_packages.py \
+            --version "$TAG" \
+            --out-dir dist/npm-public \
+            --scope "@gograph"
+
+      - name: Publish to npmjs.org
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not set; skipping npmjs.org publish."
+            exit 0
+          fi
+          NAME=$(node -p "require('./dist/npm-public/package.json').name")
+          VERSION=$(node -p "require('./dist/npm-public/package.json').version")
+          if npm view "${NAME}@${VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "Skipping ${NAME}@${VERSION} (already published)"
+          else
+            npm publish ./dist/npm-public --access public --provenance
+          fi

@@ -1,0 +1,11 @@
+.git
+.github
+.ggctx
+*.exe
+*.out
+*.prof
+bench
+dist
+docs
+README*.md
+Makefile

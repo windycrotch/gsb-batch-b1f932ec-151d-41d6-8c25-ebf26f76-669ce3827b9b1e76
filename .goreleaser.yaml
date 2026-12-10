@@ -1,0 +1,100 @@
+version: 2
+
+project_name: gographctx
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: gographctx
+    main: ./cmd/gographctx
+    binary: gographctx
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.Version={{.Version}}
+
+archives:
+  - id: gographctx-archive
+    ids:
+      - gographctx
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    include:
+      - '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      - '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      - '^.*?perf(\([[:word:]]+\))??!?:.+$'
+  groups:
+    - title: "Features"
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: "Recall, Precision & Bug Fixes"
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: "Performance"
+      regexp: '^.*?perf(\([[:word:]]+\))??!?:.+$'
+      order: 2
+
+release:
+  github:
+    owner: roshankumar0036singh
+    name: gographctx
+  prerelease: auto
+  draft: false
+  name_template: "GoGraphCtx {{.Tag}}"
+  header: |
+    ## GoGraphCtx {{.Tag}}
+
+    Single-binary, zero-dependency code graph indexer & confidence-aware MCP server (`Go`, `Python`, `TypeScript/TSX`, `JavaScript/JSX`, `Rust`, `Java`).
+
+    ### Quick Install (No Go Required)
+    **macOS / Linux:**
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.sh | sh
+    ```
+    **Windows (PowerShell):**
+    ```powershell
+    irm https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.ps1 | iex
+    ```
+
+# Optional Homebrew tap formula (uncomment once roshankumar0036singh/homebrew-tap + HOMEBREW_TAP_TOKEN exist):
+# brews:
+#   - repository:
+#       owner: roshankumar0036singh
+#       name: homebrew-tap
+#       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+#     directory: Formula
+#     homepage: https://github.com/roshankumar0036singh/gographctx
+#     description: "Single-binary code graph indexer and confidence-aware MCP server"
+#     license: MIT
+#     test: |
+#       system "#{bin}/gographctx", "version"

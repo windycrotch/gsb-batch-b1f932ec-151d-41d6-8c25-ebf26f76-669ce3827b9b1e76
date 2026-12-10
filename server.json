@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.roshankumar0036singh/gographctx",
+  "title": "GoGraphCtx",
+  "description": "Code graph indexer & confidence-aware MCP server for Go, Python, TS/JS, Rust, and Java.",
+  "version": "0.2.0",
+  "repository": {
+    "url": "https://github.com/roshankumar0036singh/gographctx",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/roshankumar0036singh/gographctx/releases/download/v0.2.0/gographctx_0.2.0_linux_amd64.mcpb",
+      "fileSha256": "0662f0054927218bf9d4028cc86004995e57f97a948c3e0d5957d4284a706993",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
