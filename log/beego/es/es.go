@@ -22,7 +22,7 @@ func NewES() logs.Logger {
 }
 
 type esLogger struct {
-	*goes.Client
+	*goes.Connection
 	DSN   string `json:"dsn"`
 	Level int    `json:"level"`
 }
@@ -42,8 +42,8 @@ func (el *esLogger) Init(jsonconfig string) error {
 	} else if host, port, err := net.SplitHostPort(u.Host); err != nil {
 		return err
 	} else {
-		conn := goes.NewClient(host, port)
-		el.Client = conn
+		conn := goes.NewConnection(host, port)
+		el.Connection = conn
 	}
 	return nil
 }

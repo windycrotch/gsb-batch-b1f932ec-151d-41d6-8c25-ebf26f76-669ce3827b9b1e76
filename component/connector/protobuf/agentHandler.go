@@ -32,12 +32,26 @@ func (h *agentHandler) handleHeartbeat(pkgType uint32, body []byte) {
 	buffer := pkg.Encode(uint32(pkg.EMsgType_TYPE_HEARTBEAT), nil)
 	h.agent.Write(buffer)
 
+	h.resetHeartbeatTimer()
+}
+
+// resetHeartbeatTimer (re)arms the heartbeat timeout according to the
+// configured renewal window: if no heartbeat arrives within
+// 2*HeartbeatTimeout the connection is closed, which in turn releases the
+// session and decrements the session counter.
+func (h *agentHandler) resetHeartbeatTimer() {
 	if h.timerHandler != nil {
 		h.agent.connector.timers.ClearTimeout(h.timerHandler)
+		h.timerHandler = nil
+	}
+
+	timeout := 2 * h.agent.connector.opts.HeartbeatTimeout
+	if timeout <= 0 {
+		return
 	}
 
 	//heartbeat timeout close the socket
-	h.timerHandler = h.agent.connector.timers.AfterFunc(2*h.agent.connector.opts.HeartbeatTimeout, func() {
+	h.timerHandler = h.agent.connector.timers.AfterFunc(timeout, func() {
 		log.Debug("heart beat overtime")
 		h.agent.Close()
 	})
@@ -82,6 +96,10 @@ func (h *agentHandler) handleData(pkgType uint32, body []byte) {
 	}
 	if h.agent.connector.handlerFilter != nil {
 		h.agent.connector.handlerFilter.Before(servicePath+"."+serviceName, args)
+	}
+	if h.agent.connector.proxy == nil {
+		log.Error("proxy component is not configured, drop message")
+		return
 	}
 	h.agent.connector.proxy.Go(nodeName, servicePath, serviceName, h.agent.session, args, msgResp, h.agent.chanRet)
 	//rpcClientService.GetRpcClientService().Go(nodeName, servicePath, serviceName, h.agent.session, args, msgResp, h.agent.chanRet)

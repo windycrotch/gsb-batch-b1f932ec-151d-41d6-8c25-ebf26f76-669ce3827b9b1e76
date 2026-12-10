@@ -129,5 +129,5 @@ func (c ThriftCodec) Decode(data []byte, i interface{}) error {
 		Protocol:  p,
 	}
 	d.Transport.Close()
-	return d.Read(context.Background(), i.(thrift.TStruct), data)
+	return d.Read(i.(thrift.TStruct), data)
 }

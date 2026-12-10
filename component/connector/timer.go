@@ -3,6 +3,7 @@ package connector
 import (
 	"github.com/kudoochui/kudos/utils/timer"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -10,18 +11,14 @@ import (
 type Timers struct {
 	dispatcher  *timer.Dispatcher
 	timerDispatcherLen int
-	chanJob		chan *TimeJob
-	chanStop	chan *timer.Timer
-	closed 		bool
-	lock 		sync.RWMutex
+	closed 		int32
+	closeOnce	sync.Once
 }
 
 func NewTimer() *Timers {
 	return &Timers{
 		timerDispatcherLen: 20,
 		dispatcher:         timer.NewDispatcher(20),
-		chanJob:            make(chan *TimeJob, 5),
-		chanStop:           make(chan *timer.Timer, 20),
 	}
 }
 
@@ -31,59 +28,48 @@ type TimeJob struct {
 	f 		func()
 }
 
+// RunTimer consumes fired timers until closeSig is closed. After it returns
+// the dispatcher is closed and no timer goroutine is left behind.
 func (t *Timers) RunTimer(closeSig chan bool) {
-	//t.dispatcher = timer.NewDispatcher(t.timerDispatcherLen)
-
 	for {
 		select {
 		case <-closeSig:
-			t.lock.Lock()
-			t.closed = true
-			t.lock.Unlock()
+			t.Close()
 			return
 		case tt := <-t.dispatcher.ChanTimer:
 			tt.Cb()
-		case job := <-t.chanJob:
-			t.work(job)
-		case handler := <-t.chanStop:
-			handler.Stop()
 		}
-	}
-}
-func (t *Timers) work(job *TimeJob) {
-	if job.cronExpr != nil {
-
-	} else {
-
 	}
 }
 
 func (t *Timers) AfterFunc(d time.Duration, cb func()) *timer.Timer {
-	t.lock.RLock()
-	if t.closed {
-		t.lock.RUnlock()
+	if atomic.LoadInt32(&t.closed) == 1 {
 		return nil
 	}
-	t.lock.RUnlock()
 	return t.dispatcher.AfterFunc(d, cb)
 }
 
 func (t *Timers) CronFunc(cronExpr *timer.CronExpr, cb func()) *timer.Cron {
-	t.lock.RLock()
-	if t.closed {
-		t.lock.RUnlock()
+	if atomic.LoadInt32(&t.closed) == 1 {
 		return nil
 	}
-	t.lock.RUnlock()
 	return t.dispatcher.CronFunc(cronExpr, cb)
 }
 
+// ClearTimeout stops a pending timer. It is safe to call with a nil handler,
+// after the timer fired, and after the timers loop was closed.
 func (t *Timers) ClearTimeout(handler *timer.Timer){
-	t.lock.RLock()
-	if t.closed {
-		t.lock.RUnlock()
+	if handler == nil {
 		return
 	}
-	t.lock.RUnlock()
-	t.chanStop <- handler
+	handler.Stop()
+}
+
+// Close shuts the dispatcher down: pending timer goroutines exit instead of
+// leaking, and subsequent AfterFunc/CronFunc calls become no-ops.
+func (t *Timers) Close() {
+	t.closeOnce.Do(func() {
+		atomic.StoreInt32(&t.closed, 1)
+		t.dispatcher.Close()
+	})
 }

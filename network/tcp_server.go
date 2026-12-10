@@ -74,6 +74,12 @@ func (server *TCPServer) run() {
 		tempDelay = 0
 
 		server.mutexConns.Lock()
+		if server.conns == nil {
+			// server is closing: reject the connection
+			server.mutexConns.Unlock()
+			conn.Close()
+			continue
+		}
 		if len(server.conns) >= server.MaxConnNum {
 			server.mutexConns.Unlock()
 			conn.Close()
@@ -102,8 +108,15 @@ func (server *TCPServer) run() {
 	}
 }
 
+// CloseListener stops accepting new connections. Safe to call multiple times.
+func (server *TCPServer) CloseListener() {
+	if server.ln != nil {
+		server.ln.Close()
+	}
+}
+
 func (server *TCPServer) Close() {
-	server.ln.Close()
+	server.CloseListener()
 	server.wgLn.Wait()
 
 	server.mutexConns.Lock()

@@ -11,6 +11,9 @@ import (
 	"github.com/kudoochui/kudos/rpcx/client"
 	"net"
 	"reflect"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type agent struct {
@@ -21,6 +24,14 @@ type agent struct {
 	agentHandler	*agentHandler
 	chanRet		chan *client.Call
 	writeChan 	chan *[]byte
+
+	// see the pomelo agent for the lifecycle rationale: done is closed once,
+	// OnClose is idempotent, and pending tracks queued/in-flight writes so
+	// shutdown can drain gracefully.
+	done 		chan struct{}
+	closeOnce 	sync.Once
+	onCloseOnce sync.Once
+	pending 	int32
 }
 
 func NewAgent(conn network.Conn, connector *Connector) *agent{
@@ -31,8 +42,13 @@ func NewAgent(conn network.Conn, connector *Connector) *agent{
 		userData:  nil,
 		chanRet: make(chan *client.Call, 100),
 		writeChan: make(chan *[]byte, 100),
+		done: make(chan struct{}),
 	}
 	a.agentHandler = NewAgentHandler(a)
+	// arm the heartbeat window from the moment the connection is accepted:
+	// a client that never heartbeats is disconnected once the configured
+	// renewal window elapses.
+	a.agentHandler.resetHeartbeatTimer()
 	return a
 }
 
@@ -53,15 +69,21 @@ func (a *agent) Run() {
 					a.WriteResponse(args.MsgId, ri.Reply)
 				}
 			case b := <-a.writeChan:
-				if b == nil {
+				if !a.writeAndFree(b) {
 					return
 				}
-
-				err := a.conn.WriteMessage(*b)
-				protocol.FreePoolBuffer(b)
-				if err != nil {
-					log.Error("ws WriteMessage: %s", err.Error())
-					return
+			case <-a.done:
+				// flush queued writes (e.g. the shutdown notification), then
+				// leave; the deferred conn.Close unblocks the read loop.
+				for {
+					select {
+					case b := <-a.writeChan:
+						if !a.writeAndFree(b) {
+							return
+						}
+					default:
+						return
+					}
 				}
 			}
 		}
@@ -74,6 +96,8 @@ func (a *agent) Run() {
 			err := a.conn.ReadMsg(buffer)
 			if err != nil {
 				log.Debug("read message: %v", err)
+				buffer.Reset()
+				protocol.FreePoolMsg(buffer)
 				break
 			}
 
@@ -130,15 +154,37 @@ func (a *agent) Run() {
 		break
 	}
 
-	close(a.writeChan)
+	a.closeOnce.Do(func() { close(a.done) })
 }
 
-func (a *agent) OnClose() {
-	if a.agentHandler.timerHandler != nil {
-		a.connector.timers.ClearTimeout(a.agentHandler.timerHandler)
+// writeAndFree writes b to the wire and releases it back to the pool.
+// Returns false when the write failed and the writer goroutine should exit.
+func (a *agent) writeAndFree(b *[]byte) bool {
+	if b == nil {
+		return true
 	}
-	a.connector.connection.OnDisconnect(a.session)
-	a.connector.sessions.DelSession(a)
+	err := a.conn.WriteMessage(*b)
+	protocol.FreePoolBuffer(b)
+	atomic.AddInt32(&a.pending, -1)
+	if err != nil {
+		log.Error("ws WriteMessage: %s", err.Error())
+		return false
+	}
+	return true
+}
+
+// OnClose is idempotent: only the first invocation clears the heartbeat
+// timer, fires the disconnect listener and releases the session.
+func (a *agent) OnClose() {
+	a.onCloseOnce.Do(func() {
+		if a.agentHandler.timerHandler != nil {
+			a.connector.timers.ClearTimeout(a.agentHandler.timerHandler)
+		}
+		if a.connector.connection != nil {
+			a.connector.connection.OnDisconnect(a.session)
+		}
+		a.connector.sessions.DelSession(a)
+	})
 }
 
 func (a *agent) WriteResponse(msgId int, msg interface{}) {
@@ -158,9 +204,30 @@ func (a *agent) WriteResponse(msgId int, msg interface{}) {
 	}
 }
 
-// Write to channel. Make sure buffer from protocol.GetPoolBuffer()
+// Write to channel. Make sure buffer from protocol.GetPoolBuffer().
+// It never panics and never blocks forever: once the agent is done, the
+// buffer is returned to the pool and dropped instead of being written to a
+// closed connection.
 func (a *agent) Write(data *[]byte) {
-	a.writeChan <- data
+	select {
+	case <-a.done:
+		protocol.FreePoolBuffer(data)
+		return
+	default:
+	}
+
+	atomic.AddInt32(&a.pending, 1)
+	select {
+	case a.writeChan <- data:
+	case <-a.done:
+		atomic.AddInt32(&a.pending, -1)
+		protocol.FreePoolBuffer(data)
+	}
+}
+
+// PendingWrites reports how many writes are queued or in flight.
+func (a *agent) PendingWrites() int32 {
+	return atomic.LoadInt32(&a.pending)
 }
 
 func (a *agent) LocalAddr() net.Addr {
@@ -172,6 +239,13 @@ func (a *agent) RemoteAddr() net.Addr {
 }
 
 func (a *agent) Close() {
+	a.closeOnce.Do(func() { close(a.done) })
+	// give the writer a brief, bounded window to flush queued messages
+	// (e.g. the kick notification) before the socket goes away
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for atomic.LoadInt32(&a.pending) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	a.conn.Close()
 }
 

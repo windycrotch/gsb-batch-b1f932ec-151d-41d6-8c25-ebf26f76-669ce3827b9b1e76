@@ -134,8 +134,23 @@ func (server *WSServer) Start() {
 	go httpServer.Serve(ln)
 }
 
+// CloseListener stops accepting new connections. It is safe to call multiple
+// times and before Close.
+func (server *WSServer) CloseListener() {
+	if server.ln != nil {
+		server.ln.Close()
+	}
+}
+
+// Close shuts the server down: it stops accepting new connections, closes all
+// live connections and waits for their handlers to exit. Safe to call once or
+// more; a preceding CloseListener call is fine.
 func (server *WSServer) Close() {
-	server.ln.Close()
+	server.CloseListener()
+
+	if server.handler == nil {
+		return
+	}
 
 	server.handler.mutexConns.Lock()
 	for conn := range server.handler.conns {

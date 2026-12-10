@@ -9,7 +9,14 @@ import (
 	"github.com/kudoochui/kudos/log"
 	"github.com/kudoochui/kudos/network"
 	"github.com/kudoochui/kudos/rpc"
+	"sync/atomic"
+	"time"
 )
+
+// shutdownDrainTimeout bounds how long OnDestroy waits for the offline
+// notification to be flushed to online clients before their connections are
+// closed. The whole drain must finish well within the 5s shutdown budget.
+const shutdownDrainTimeout = 2 * time.Second
 
 type Connector struct{
 	opts 			*Options
@@ -42,14 +49,18 @@ func NewConnector(opts ...Option) *Connector{
 func (c *Connector) OnInit(server component.ServerImpl) {
 	c.nodeId = server.GetServerId()
 	//c.remote = server.GetComponent("remote").(*remote.Remote)
-	c.proxy = server.GetComponent("proxy").(*proxy.Proxy)
+	if com := server.GetComponent("proxy"); com != nil {
+		c.proxy = com.(*proxy.Proxy)
+	}
 }
 
 func (c *Connector) OnRun(closeSig chan bool) {
 	//c.remote.RegisterName(c.nodeId, c.sessionRemote,"")
 	//c.remote.RegisterName(c.nodeId, c.channelRemote,"")
-	c.proxy.Register(c.sessionRemote)
-	c.proxy.Register(c.channelRemote)
+	if c.proxy != nil {
+		c.proxy.Register(c.sessionRemote)
+		c.proxy.Register(c.channelRemote)
+	}
 
 	go c.timers.RunTimer(closeSig)
 
@@ -100,7 +111,20 @@ func (c *Connector) OnRun(closeSig chan bool) {
 	//}
 }
 
+// OnDestroy performs a graceful shutdown:
+//  1. stop accepting new connections;
+//  2. push an offline notification to every online connection and wait
+//     (bounded) for the notifications to be flushed;
+//  3. close the remaining connections and wait for their handlers to exit,
+//     which releases every session (counter returns to zero);
+//  4. close the timer dispatcher so no timer goroutine is left behind.
 func (c *Connector) OnDestroy() {
+	if c.wsServer != nil {
+		c.wsServer.CloseListener()
+	}
+
+	c.notifyShutdown("server shutdown", shutdownDrainTimeout)
+
 	if c.wsServer != nil {
 		c.wsServer.Close()
 		log.Info("websocket server %s closed", c.opts.WSAddr)
@@ -109,6 +133,36 @@ func (c *Connector) OnDestroy() {
 	//	tcpServer.Close()
 	//	log.Info("tcp server %s closed", c.opts.TCPAddr)
 	//}
+
+	c.timers.Close()
+}
+
+// notifyShutdown sends a kick/offline message to every online agent and waits
+// until all queued writes have been flushed or the timeout elapses.
+func (c *Connector) notifyShutdown(reason string, timeout time.Duration) {
+	var agents []*agent
+	c.sessions.Range(func(_, v interface{}) bool {
+		if a, ok := v.(*agent); ok {
+			agents = append(agents, a)
+		}
+		return true
+	})
+
+	for _, a := range agents {
+		a.KickMessage(reason)
+	}
+
+	deadline := time.Now().Add(timeout)
+	for {
+		var pending int32
+		for _, a := range agents {
+			pending += atomic.LoadInt32(&a.pending)
+		}
+		if pending == 0 || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (c *Connector) Route(f rpc.CustomerRoute){

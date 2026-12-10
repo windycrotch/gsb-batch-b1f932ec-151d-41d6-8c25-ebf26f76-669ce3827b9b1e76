@@ -24,7 +24,9 @@ func newWSConn(conn *websocket.Conn, pendingWriteNum int, maxMsgLen uint32) *WSC
 func (wsConn *WSConn) Close() {
 	wsConn.Lock()
 	defer wsConn.Unlock()
-	wsConn.conn.UnderlyingConn().(*net.TCPConn).SetLinger(0)
+	// graceful close: a hard RST (SetLinger(0)) would make the peer discard
+	// notifications that were already written but not yet read (kick /
+	// offline messages), so just close normally.
 	wsConn.conn.Close()
 }
 

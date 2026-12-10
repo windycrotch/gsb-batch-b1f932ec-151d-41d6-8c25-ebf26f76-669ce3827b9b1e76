@@ -24,7 +24,16 @@ func (s *SessionRemote) Bind(ctx context.Context, session *rpc.Session, args *rp
 		log.Error("Bind can't find session:%s", sessioinId)
 		return nil
 	}
-	agent.GetSession().SetUserId(args.MsgReq.(int64))
+	userId := args.MsgReq.(int64)
+	agent.GetSession().SetUserId(userId)
+	// the same player was already online on another connection: terminate the
+	// stale connection explicitly so it yields the session, and let the new
+	// connection take over (subsequent pushes reach the new connection).
+	if old, replaced := s.connector.GetSessionMap().BindUser(userId, agent); replaced {
+		log.Info("user %d reconnected, kick the stale connection", userId)
+		old.KickMessage("duplicate login")
+		old.Close()
+	}
 	log.Debug("Bind success: %d", agent.GetSession().GetUserId())
 	return nil
 }
@@ -36,6 +45,7 @@ func (s *SessionRemote) UnBind(ctx context.Context, session *rpc.Session, args *
 		log.Error("UnBind can't find session:%s", sessioinId)
 		return nil
 	}
+	s.connector.GetSessionMap().UnbindUser(agent.GetSession().GetUserId(), agent)
 	agent.GetSession().SetUserId(0)
 	log.Debug("UnBind success: %d", agent.GetSession().GetUserId())
 	return nil

@@ -223,6 +223,18 @@ func (c *ConfigContainer) DIY(key string) (v interface{}, err error) {
 	return nil, errors.New("not exist key")
 }
 
+
+// GetMap returns the map value stored under key.
+func (c *ConfigContainer) GetMap(key string) (map[string]interface{}, error) {
+	if v, err := c.DIY(key); err == nil {
+		if m, ok := v.(map[string]interface{}); ok {
+			return m, nil
+		}
+		return nil, errors.New("not a map " + key)
+	}
+	return nil, errors.New("nonexist map " + key)
+}
+
 func init() {
 	config.Register("xml", &Config{})
 }

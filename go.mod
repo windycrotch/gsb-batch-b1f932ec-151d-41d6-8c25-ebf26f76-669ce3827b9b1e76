@@ -61,3 +61,5 @@ require (
 	google.golang.org/protobuf v1.25.0
 	gotest.tools v2.2.0+incompatible
 )
+
+replace google.golang.org/grpc => google.golang.org/grpc v1.29.1

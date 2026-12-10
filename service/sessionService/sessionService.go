@@ -23,9 +23,9 @@ type SessionService struct {
 
 func (s *SessionService) KickBySid(nodeId string, sid int64, reason string) {
 	args := &rpc.Args{
-		Session: rpc.Session{SessionId:sid},
 		MsgReq: reason,
 	}
 	reply := &rpc.Reply{}
-	rpcClientService.GetRpcClientService().Call(nodeId, "SessionRemote","KickBySid", args, reply)
+	session := rpc.NewSessionFromRpc(nodeId, sid, 0)
+	rpcClientService.GetRpcClientService().Call(nodeId+".SessionRemote.KickBySid", session, args, reply)
 }
