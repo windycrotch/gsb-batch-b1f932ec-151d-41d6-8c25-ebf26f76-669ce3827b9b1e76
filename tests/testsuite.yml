@@ -1,0 +1,1227 @@
+name: Exec testsuite
+vars:
+  EMAIL: test@test.com
+
+testcases:
+
+- name: init
+  steps:
+  - type: exec
+    script: |
+      rm *.key *.pub *.pem || true
+
+- name: create RS256 RS384 RS512 keys
+  steps:
+  - type: exec
+    script: |
+      # RS256
+      ssh-keygen -t rsa -b 4096 -E SHA256 -m PEM -P "" -f RS256-private.pem
+      openssl rsa -in RS256-private.pem -pubout -outform PEM -out RS256-public.pem
+
+      # RS384
+      ssh-keygen -t rsa -b 4096 -E SHA384 -m PEM -P "" -f RS384-private.pem
+      openssl rsa -in RS384-private.pem -pubout -outform PEM -out RS384-public.pem
+
+      # RS512
+      ssh-keygen -t rsa -b 4096 -E SHA512 -m PEM -P "" -f RS512-private.pem
+      openssl rsa -in RS512-private.pem -pubout -outform PEM -out RS512-public.pem
+
+- name: create ES256 ES384 ES512 keys
+  steps:
+  - type: exec
+    script: |
+      # ES256
+      openssl ecparam -genkey -name prime256v1  -noout -out ES256-private.pem
+      openssl ec -in ES256-private.pem -pubout -out ES256-public.pem
+
+      # ES384
+      openssl ecparam -name secp384r1 -genkey -noout -out ES384-private.pem
+      openssl ec -in ES384-private.pem -pubout -out ES384-public.pem
+
+      # ES512
+      openssl ecparam -genkey -name secp521r1 -noout -out ES512-private.pem
+      openssl ec -in ES512-private.pem -pubout -out ES512-public.pem 
+
+
+- name: encode_JWT_with_RS256
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode rs256 --pk tests/RS256-private.pem --p '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with RS256 with private key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs256 --pk tests/RS256-private.pem --t '{{.encode_JWT_with_RS256.token}}'
+    # info: go run . decode rs256 --pk tests/RS256-private.pem --t '{{.encode_JWT_with_RS256.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode JWT with RS256 with public key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs256 --pubk tests/RS256-public.pem --t '{{.encode_JWT_with_RS256.token}}'
+    # info: go run . decode rs256 --pubk tests/RS256-public.pem --t '{{.encode_JWT_with_RS256.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: encode_JWT_with_RS384
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode rs384 --pk tests/RS384-private.pem --p '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJSUzM4NCIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with RS384 with private key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs384 --pk tests/RS384-private.pem --t '{{.encode_JWT_with_RS384.token}}'
+    # info: go run . decode rs384 --pk tests/RS384-private.pem --t '{{.encode_JWT_with_RS384.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode JWT with RS384 with public key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs384 --pubk tests/RS384-public.pem --t '{{.encode_JWT_with_RS384.token}}'
+    # info: go run . decode rs384 --pubk tests/RS384-public.pem --t '{{.encode_JWT_with_RS384.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+
+- name: encode_JWT_with_RS512
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode rs512 --pk tests/RS512-private.pem --p '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with RS512 with private key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs512 --pk tests/RS512-private.pem --t '{{.encode_JWT_with_RS512.token}}'
+    # info: go run . decode rs512 --pk tests/RS512-private.pem --t '{{.encode_JWT_with_RS512.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode JWT with RS512 with public key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs512 --pubk tests/RS512-public.pem --t '{{.encode_JWT_with_RS512.token}}'
+    # info: go run . decode rs512 --pubk tests/RS512-public.pem --t '{{.encode_JWT_with_RS512.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: encode_JWT_with_ES256
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode es256 --pk tests/ES256-private.pem --p '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with ES256 with private key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode es256 --pk tests/ES256-private.pem --t '{{.encode_JWT_with_ES256.token}}'
+    # info: go run . decode es256 --pk tests/ES256-private.pem --t '{{.encode_JWT_with_ES256.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode JWT with ES256 with public key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode es256 --pubk tests/ES256-public.pem --t '{{.encode_JWT_with_ES256.token}}'
+    # info: go run . decode es256 --pubk tests/ES256-public.pem --t '{{.encode_JWT_with_ES256.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: encode_JWT_with_ES384
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode es384 --pk tests/ES384-private.pem --p '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with ES384 with private key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode es384 --pk tests/ES384-private.pem --t '{{.encode_JWT_with_ES384.token}}'
+    # info: go run . decode es384 --pk tests/ES384-private.pem --t '{{.encode_JWT_with_ES384.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode JWT with ES384 with public key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode es384 --pubk tests/ES384-public.pem --t '{{.encode_JWT_with_ES384.token}}'
+    # info: go run . decode es384 --pubk tests/ES384-public.pem --t '{{.encode_JWT_with_ES384.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: encode_JWT_with_ES512
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode es512 --pk tests/ES512-private.pem --p '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJFUzUxMiIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with ES512 with private key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode es512 --pk tests/ES512-private.pem --t '{{.encode_JWT_with_ES512.token}}'
+    # info: go run . decode es256 --pk tests/ES512-private.pem --t '{{.encode_JWT_with_ES512.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode JWT with ES512 with public key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode es512 --pubk tests/ES512-public.pem --t '{{.encode_JWT_with_ES512.token}}'
+    # info: go run . decode es512 --pubk tests/ES512-public.pem --t '{{.encode_JWT_with_ES512.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: encode_JWT_with_HS256
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode hs256 --s "this-is-a-valid-32-byte-secret!!" --p '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with HS256
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode hs256 --s "this-is-a-valid-32-byte-secret!!"  --t '{{.encode_JWT_with_HS256.token}}'
+    # info: go run . decode hs256 --s "this-is-a-valid-32-byte-secret!!" --t '{{.encode_JWT_with_HS256.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+
+- name: encode_JWT_with_HS384
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode hs384 --s "this-is-a-valid-48-byte-secret-for-hs384-algo!!!" --p '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with HS384
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode hs384 --s "this-is-a-valid-48-byte-secret-for-hs384-algo!!!"  --t '{{.encode_JWT_with_HS384.token}}'
+    # info: go run . decode hs384 --s "this-is-a-valid-48-byte-secret-for-hs384-algo!!!" --t '{{.encode_JWT_with_HS384.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+
+- name: encode_JWT_with_HS512
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode hs512 --s "this-is-a-valid-64-byte-secret-for-hs512-algorithm-very-long!!!!" --p '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+        # regex: foo with a ([a-z]+) here
+
+- name: decode JWT with HS512
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode hs512 --s "this-is-a-valid-64-byte-secret-for-hs512-algorithm-very-long!!!!"  --t '{{.encode_JWT_with_HS512.token}}'
+    # info: go run . decode hs512 --s "this-is-a-valid-64-byte-secret-for-hs512-algorithm-very-long!!!!" --t '{{.encode_JWT_with_HS512.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+# PASETO Tests
+- name: generate_PASETO_local_key
+  steps:
+  - type: exec
+    script: |
+      openssl rand -hex 32
+    assertions:
+    - result.code ShouldEqual 0
+    vars:
+      paseto_key:
+        from: result.systemout
+
+- name: encode_PASETO_v4_local
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto encode local --version v4 --key '{{.generate_PASETO_local_key.paseto_key}}' --payload '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring v4.local.
+    vars:
+      token:
+        from: result.systemout
+
+- name: decode_PASETO_v4_local
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode local --version v4 --key '{{.generate_PASETO_local_key.paseto_key}}' --token '{{.encode_PASETO_v4_local.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: encode_PASETO_v3_local
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto encode local --version v3 --key '{{.generate_PASETO_local_key.paseto_key}}' --payload '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring v3.local.
+    vars:
+      token:
+        from: result.systemout
+
+- name: decode_PASETO_v3_local
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode local --version v3 --key '{{.generate_PASETO_local_key.paseto_key}}' --token '{{.encode_PASETO_v3_local.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: encode_PASETO_v2_local
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto encode local --version v2 --key '{{.generate_PASETO_local_key.paseto_key}}' --payload '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring v2.local.
+    vars:
+      token:
+        from: result.systemout
+
+- name: decode_PASETO_v2_local
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode local --version v2 --key '{{.generate_PASETO_local_key.paseto_key}}' --token '{{.encode_PASETO_v2_local.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: create_PASETO_v4_keypair
+  steps:
+  - type: exec
+    script: |
+      openssl genpkey -algorithm Ed25519 -out paseto-v4-private.pem
+      openssl pkey -in paseto-v4-private.pem -pubout -out paseto-v4-public.pem
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: encode_PASETO_v4_public
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto encode public --version v4 --private-key tests/paseto-v4-private.pem --payload '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring v4.public.
+    vars:
+      token:
+        from: result.systemout
+
+- name: decode_PASETO_v4_public_with_private_key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode public --version v4 --private-key tests/paseto-v4-private.pem --token '{{.encode_PASETO_v4_public.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: decode_PASETO_v4_public_with_public_key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode public --version v4 --public-key tests/paseto-v4-public.pem --token '{{.encode_PASETO_v4_public.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: create_PASETO_v2_keypair
+  steps:
+  - type: exec
+    script: |
+      openssl genpkey -algorithm Ed25519 -out paseto-v2-private.pem
+      openssl pkey -in paseto-v2-private.pem -pubout -out paseto-v2-public.pem
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: encode_PASETO_v2_public
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto encode public --version v2 --private-key tests/paseto-v2-private.pem --payload '{ "email": "{{.EMAIL}}" }' 
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring v2.public.
+    vars:
+      token:
+        from: result.systemout
+
+- name: decode_PASETO_v2_public_with_private_key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode public --version v2 --private-key tests/paseto-v2-private.pem --token '{{.encode_PASETO_v2_public.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: decode_PASETO_v2_public_with_public_key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode public --version v2 --public-key tests/paseto-v2-public.pem --token '{{.encode_PASETO_v2_public.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: create_PASETO_v3_keypair
+  steps:
+  - type: exec
+    script: |
+      openssl ecparam -genkey -name secp384r1 -noout -out paseto-v3-private.pem
+      openssl ec -in paseto-v3-private.pem -pubout -out paseto-v3-public.pem
+    assertions:
+    - result.code ShouldEqual 0
+
+- name: encode_PASETO_v3_public
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto encode public --version v3 --private-key tests/paseto-v3-private.pem --payload '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring v3.public.
+    vars:
+      token:
+        from: result.systemout
+
+- name: decode_PASETO_v3_public_with_private_key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode public --version v3 --private-key tests/paseto-v3-private.pem --token '{{.encode_PASETO_v3_public.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode_PASETO_v3_public_with_public_key
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto decode public --version v3 --public-key tests/paseto-v3-public.pem --token '{{.encode_PASETO_v3_public.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+# Execute the key-generation recipes the genkeys subcommands print, so a recipe
+# that produces an unusable key fails the suite.
+- name: PASETO_genkeys_v4_recipe_works
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      eval "$(go run . paseto genkeys v4 | grep '^openssl' | tail -2)"
+      TOKEN=$(go run . paseto encode public --version v4 --private-key paseto-v4-private.pem --payload '{ "email": "{{.EMAIL}}" }')
+      go run . paseto decode public --version v4 --public-key paseto-v4-public.pem --token "$TOKEN"
+      rm -f paseto-v4-private.pem paseto-v4-public.pem
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: PASETO_genkeys_v3_recipe_works
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      eval "$(go run . paseto genkeys v3 | grep '^openssl' | tail -2)"
+      TOKEN=$(go run . paseto encode public --version v3 --private-key paseto-v3-private.pem --payload '{ "email": "{{.EMAIL}}" }')
+      go run . paseto decode public --version v3 --public-key paseto-v3-public.pem --token "$TOKEN"
+      rm -f paseto-v3-private.pem paseto-v3-public.pem
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: PASETO_genkeys_v2_recipe_works
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      eval "$(go run . paseto genkeys v2 | grep '^openssl' | tail -2)"
+      TOKEN=$(go run . paseto encode public --version v2 --private-key paseto-v2-private.pem --payload '{ "email": "{{.EMAIL}}" }')
+      go run . paseto decode public --version v2 --public-key paseto-v2-public.pem --token "$TOKEN"
+      rm -f paseto-v2-private.pem paseto-v2-public.pem
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: PASETO_json_output
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      KEY=$(openssl rand -hex 32)
+      TOKEN=$(go run . paseto encode local --key "$KEY" --payload '{ "email": "{{.EMAIL}}" }')
+      go run . paseto decode local --json --key "$KEY" --token "$TOKEN"
+    assertions:
+    - result.code ShouldEqual 0
+    - 'result.systemout ShouldContainSubstring "success":'
+    - 'result.systemout ShouldContainSubstring "claims":'
+
+# ---------------------------------------------------------------------------
+# JWT JSON output
+# ---------------------------------------------------------------------------
+
+- name: JWT_json_output
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode hs256 --json --secret "this-is-a-valid-32-byte-secret!!" --token '{{.encode_JWT_with_HS256.token}}'
+    assertions:
+    - result.code ShouldEqual 0
+    - 'result.systemout ShouldContainSubstring "success":'
+    - 'result.systemout ShouldContainSubstring "claims":'
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+# ---------------------------------------------------------------------------
+# Negative paths.
+#
+# These assert a non-zero exit AND the specific stderr message: `go run .` also
+# exits non-zero when compilation fails, so an exit-code assertion on its own
+# would pass for the wrong reason. Errors go to stderr because the commands run
+# without --json (see cmd/output.go).
+#
+# Kept at the end of the suite on purpose: the decode cases above consume token
+# vars exported by earlier encode cases, and the Taskfile runs venom with
+# --stop-on-failure, so a failing case here cannot break that chain.
+# ---------------------------------------------------------------------------
+
+- name: decode_HS256_with_wrong_secret_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode hs256 --secret "this-is-a-DIFFERENT-32-byte-key!!" --token '{{.encode_JWT_with_HS256.token}}'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring decoding failed
+    - result.systemerr ShouldContainSubstring token signature is invalid
+    - result.systemout ShouldNotContainSubstring {{.EMAIL}}
+
+- name: decode_HS256_with_weak_secret_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode hs256 --secret "short" --token '{{.encode_JWT_with_HS256.token}}'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring weak secret
+    - result.systemerr ShouldContainSubstring minimum of 32 bytes
+
+- name: decode_RS256_with_wrong_key_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs256 --pubk tests/RS384-public.pem --token '{{.encode_JWT_with_RS256.token}}'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring token signature is invalid
+    - 'result.systemerr ShouldContainSubstring crypto/rsa: verification error'
+    - result.systemout ShouldNotContainSubstring {{.EMAIL}}
+
+- name: decode_ES256_with_wrong_key_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode es256 --pubk tests/ES384-public.pem --token '{{.encode_JWT_with_ES256.token}}'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring token signature is invalid
+    - 'result.systemerr ShouldContainSubstring crypto/ecdsa: verification error'
+    - result.systemout ShouldNotContainSubstring {{.EMAIL}}
+
+- name: decode_tampered_token_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      # Flip the last character of the signature segment.
+      TOKEN='{{.encode_JWT_with_HS256.token}}'
+      case "$TOKEN" in
+        *A) TAMPERED="${TOKEN%?}B" ;;
+        *)  TAMPERED="${TOKEN%?}A" ;;
+      esac
+      go run . decode hs256 --secret "this-is-a-valid-32-byte-secret!!" --token "$TAMPERED"
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring token signature is invalid
+
+- name: decode_expired_token_with_validate_claims_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="this-is-a-valid-32-byte-secret!!"
+      EXP=$(( $(date +%s) - 3600 ))
+      TOKEN=$(go run . encode hs256 --secret "$SECRET" --payload "{ \"email\": \"{{.EMAIL}}\", \"exp\": $EXP }")
+      go run . decode hs256 --secret "$SECRET" --token "$TOKEN" --validate-claims
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring token is expired
+
+# Pins the documented default: without --validate-claims an expired token still
+# decodes. If that ever changes silently, this case goes red.
+- name: decode_expired_token_without_validate_claims_succeeds
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="this-is-a-valid-32-byte-secret!!"
+      EXP=$(( $(date +%s) - 3600 ))
+      TOKEN=$(go run . encode hs256 --secret "$SECRET" --payload "{ \"email\": \"{{.EMAIL}}\", \"exp\": $EXP }")
+      go run . decode hs256 --secret "$SECRET" --token "$TOKEN"
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode_with_missing_token_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode hs256 --secret "this-is-a-valid-32-byte-secret!!"
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring token is required
+
+# The RS commands enforce a 2048-bit floor. These cases pin both halves of that:
+# the rejection carries the offending size, and --allow-weak-key lifts it.
+- name: encode_with_weak_rsa_key_fails
+  steps:
+  - type: exec
+    script: |
+      openssl genrsa -out weak-rsa-private.pem 1024
+      openssl rsa -in weak-rsa-private.pem -pubout -out weak-rsa-public.pem
+      cd ..
+      go run . encode rs256 --private-key tests/weak-rsa-private.pem --payload '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring RSA key is 1024 bits
+    - result.systemerr ShouldContainSubstring minimum 2048 required
+
+- name: encode_with_weak_rsa_key_and_opt_out_succeeds
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode rs256 --private-key tests/weak-rsa-private.pem \
+        --payload '{ "email": "{{.EMAIL}}" }' --allow-weak-key
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9
+    vars:
+      token:
+        from: result.systemout
+
+- name: decode_with_weak_rsa_key_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs256 --public-key tests/weak-rsa-public.pem \
+        --token '{{.encode_with_weak_rsa_key_and_opt_out_succeeds.token}}'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring RSA key is 1024 bits
+    - result.systemout ShouldNotContainSubstring {{.EMAIL}}
+
+- name: decode_with_weak_rsa_key_and_opt_out_succeeds
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs256 --public-key tests/weak-rsa-public.pem \
+        --token '{{.encode_with_weak_rsa_key_and_opt_out_succeeds.token}}' --allow-weak-key
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+# Key files are read under a 1 MiB bound. Without it, pointing a key flag at a
+# huge file (or an endless device like /dev/zero) grows the process until it is
+# OOM-killed. Uses a real oversized file rather than /dev/zero so a regression
+# fails this case instead of stalling the suite.
+- name: encode_with_oversized_key_file_fails
+  steps:
+  - type: exec
+    script: |
+      # 2 MiB spelled in bytes: BSD head (macOS) rejects the GNU "2M" suffix,
+      # which left the file empty and the assertion below chasing a PEM error.
+      head -c 2097152 /dev/urandom > oversized-key.pem
+      cd ..
+      go run . encode rs256 --private-key tests/oversized-key.pem --payload '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring key file too large
+    - result.systemerr ShouldContainSubstring exceeds 1048576 bytes
+
+- name: decode_with_oversized_key_file_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode rs256 --public-key tests/oversized-key.pem \
+        --token '{{.encode_JWT_with_RS256.token}}'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring key file too large
+    - result.systemout ShouldNotContainSubstring {{.EMAIL}}
+
+- name: paseto_with_oversized_key_file_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto encode public --version v4 --private-key tests/oversized-key.pem --payload '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring key file too large
+
+# Pins the --clock-skew behaviour the README documents: a token that expired
+# inside the tolerance window still decodes when validation is on.
+- name: decode_expired_token_within_clock_skew_succeeds
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="this-is-a-valid-32-byte-secret!!"
+      EXP=$(( $(date +%s) - 60 ))
+      TOKEN=$(go run . encode hs256 --secret "$SECRET" --payload "{ \"email\": \"{{.EMAIL}}\", \"exp\": $EXP }")
+      go run . decode hs256 --secret "$SECRET" --token "$TOKEN" --validate-claims --clock-skew 5m
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode_expired_token_outside_clock_skew_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="this-is-a-valid-32-byte-secret!!"
+      EXP=$(( $(date +%s) - 3600 ))
+      TOKEN=$(go run . encode hs256 --secret "$SECRET" --payload "{ \"email\": \"{{.EMAIL}}\", \"exp\": $EXP }")
+      go run . decode hs256 --secret "$SECRET" --token "$TOKEN" --validate-claims --clock-skew 30s
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring token is expired
+
+# PASETO parity with the JWT --validate-claims cases above: off by default, and
+# --clock-skew widens the window once it is on.
+- name: paseto_decode_expired_token_fails_with_validate_claims
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      KEY=$(openssl rand -hex 32)
+      EXP=$(( $(date +%s) - 3600 ))
+      TOKEN=$(go run . paseto encode local --key "$KEY" --payload "{ \"email\": \"{{.EMAIL}}\", \"exp\": $EXP }")
+      go run . paseto decode local --key "$KEY" --token "$TOKEN" --validate-claims
+    assertions:
+    - result.code ShouldNotEqual 0
+    - 'result.systemerr ShouldContainSubstring claims validation failed: token has expired'
+    - result.systemout ShouldNotContainSubstring {{.EMAIL}}
+
+- name: paseto_decode_expired_token_within_clock_skew_succeeds
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      KEY=$(openssl rand -hex 32)
+      EXP=$(( $(date +%s) - 60 ))
+      TOKEN=$(go run . paseto encode local --key "$KEY" --payload "{ \"email\": \"{{.EMAIL}}\", \"exp\": $EXP }")
+      go run . paseto decode local --key "$KEY" --token "$TOKEN" --validate-claims --clock-skew 5m
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: paseto_decode_without_exp_succeeds_with_validate_claims
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      KEY=$(openssl rand -hex 32)
+      TOKEN=$(go run . paseto encode local --key "$KEY" --payload '{ "email": "{{.EMAIL}}" }')
+      go run . paseto decode local --key "$KEY" --token "$TOKEN" --validate-claims
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+# ---------------------------------------------------------------------------
+# CLI contract.
+#
+# Nothing above pinned any of this, which is how a mistyped algorithm came to
+# exit 0 with help text on stdout: a scripted `cmd || exit 1` passed while
+# verifying nothing.
+#
+# These cases neither produce nor consume token vars, so they are safe at the
+# end of the suite alongside the negative paths.
+# ---------------------------------------------------------------------------
+
+- name: invalid_encode_algorithm_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode hs257
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring invalid argument
+    - result.systemerr ShouldContainSubstring hs257
+
+- name: invalid_decode_algorithm_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . decode hs257
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring invalid argument
+    - result.systemerr ShouldContainSubstring hs257
+
+- name: invalid_genkeys_algorithm_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . genkeys bogus
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring invalid argument
+    - result.systemerr ShouldContainSubstring bogus
+
+- name: invalid_paseto_subcommand_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto bogus
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring invalid argument
+    - result.systemerr ShouldContainSubstring bogus
+
+- name: invalid_paseto_purpose_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto encode bogus
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring invalid argument
+    - result.systemerr ShouldContainSubstring bogus
+
+- name: invalid_paseto_genkeys_version_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto genkeys v9
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring invalid argument
+    - result.systemerr ShouldContainSubstring v9
+
+# Naming no subcommand stays a help-and-exit-0 case: a bare group is how the
+# algorithms are discovered. Only a word that matches no subcommand is an error.
+- name: bare_encode_group_prints_help
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode
+    assertions:
+    - result.code ShouldEqual 0
+    - 'result.systemout ShouldContainSubstring Available Commands:'
+    - result.systemout ShouldContainSubstring hs256
+
+# The unknown-command path at the root must keep erroring: it relies on rootCmd
+# having no Args validator, which is why one was not added there.
+- name: unknown_top_level_command_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . deocde
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring unknown command
+
+- name: trailing_positional_argument_rejected
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="my-32-byte-secret-key-for-hs2560"
+      go run . encode hs256 --payload '{ "email": "{{.EMAIL}}" }' --secret "$SECRET" extra-arg
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring unknown command
+    - result.systemerr ShouldContainSubstring extra-arg
+
+- name: cross_family_flag_rejected
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode rs256 --private-key tests/RS256-private.pem \
+        --payload '{ "email": "{{.EMAIL}}" }' --secret irrelevant
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring unknown flag
+
+# An ECDSA key size is fixed by the curve, so the ES commands do not offer the
+# flag at all rather than accepting it and ignoring it.
+- name: es_allow_weak_key_rejected
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode es256 --private-key tests/ES256-private.pem \
+        --payload '{ "email": "{{.EMAIL}}" }' --allow-weak-key
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring unknown flag
+
+# ---------------------------------------------------------------------------
+# --json on failure paths.
+#
+# These assert on systemout, not systemerr: in JSON mode the envelope goes to
+# stdout so a caller can parse one stream.
+# ---------------------------------------------------------------------------
+
+- name: invalid_algorithm_json_envelope
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . --json encode hs257
+    assertions:
+    - result.code ShouldNotEqual 0
+    - 'result.systemout ShouldContainSubstring "success":'
+    - 'result.systemout ShouldContainSubstring "error":'
+    - result.systemout ShouldContainSubstring invalid argument
+
+# Regression test: pflag abandons parsing at the first unknown flag, so --json
+# after one was never bound and the failure came back as plain text.
+- name: unknown_flag_before_json_still_json
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . encode hs256 --bogus-flag x --json
+    assertions:
+    - result.code ShouldNotEqual 0
+    - 'result.systemout ShouldContainSubstring "success":'
+    - 'result.systemout ShouldContainSubstring "error":'
+    - result.systemout ShouldContainSubstring unknown flag
+
+- name: unknown_command_with_json_is_json
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . bogus --json
+    assertions:
+    - result.code ShouldNotEqual 0
+    - 'result.systemout ShouldContainSubstring "success":'
+    - 'result.systemout ShouldContainSubstring "error":'
+
+# ---------------------------------------------------------------------------
+# Claims validation gaps.
+# ---------------------------------------------------------------------------
+
+# --validate-claims advertised "(exp, nbf, iat)" but never checked iat.
+- name: decode_future_iat_with_validate_claims_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="my-32-byte-secret-key-for-hs2560"
+      IAT=$(( $(date +%s) + 3600 ))
+      TOKEN=$(go run . encode hs256 --payload "{ \"email\": \"{{.EMAIL}}\", \"iat\": $IAT }" --secret "$SECRET")
+      go run . decode hs256 --token "$TOKEN" --secret "$SECRET" --validate-claims
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring token used before issued
+
+- name: decode_future_iat_within_clock_skew_succeeds
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="my-32-byte-secret-key-for-hs2560"
+      IAT=$(( $(date +%s) + 30 ))
+      TOKEN=$(go run . encode hs256 --payload "{ \"email\": \"{{.EMAIL}}\", \"iat\": $IAT }" --secret "$SECRET")
+      go run . decode hs256 --token "$TOKEN" --secret "$SECRET" --validate-claims --clock-skew 5m
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}
+
+- name: decode_with_negative_clock_skew_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="my-32-byte-secret-key-for-hs2560"
+      EXP=$(( $(date +%s) + 3600 ))
+      TOKEN=$(go run . encode hs256 --payload "{ \"email\": \"{{.EMAIL}}\", \"exp\": $EXP }" --secret "$SECRET")
+      go run . decode hs256 --token "$TOKEN" --secret "$SECRET" --validate-claims --clock-skew -5m
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring must not be negative
+
+- name: paseto_decode_with_negative_clock_skew_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      KEY=$(openssl rand -hex 32)
+      TOKEN=$(go run . paseto encode local --key "$KEY" --payload '{ "email": "{{.EMAIL}}" }')
+      go run . paseto decode local --key "$KEY" --token "$TOKEN" --validate-claims --clock-skew -5m
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring must not be negative
+
+# A literal "null" unmarshals into a nil map without error, so it used to be
+# signed into a token whose payload segment was the four bytes "null".
+- name: encode_null_payload_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="my-32-byte-secret-key-for-hs2560"
+      go run . encode hs256 --payload 'null' --secret "$SECRET"
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring payload must be a JSON object
+
+- name: decode_out_of_range_exp_fails
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      SECRET="my-32-byte-secret-key-for-hs2560"
+      TOKEN=$(go run . encode hs256 --payload '{ "email": "{{.EMAIL}}", "exp": 9223372036854775807 }' --secret "$SECRET")
+      go run . decode hs256 --token "$TOKEN" --secret "$SECRET" --validate-claims
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring claim out of range
+    - result.systemerr ShouldNotContainSubstring expired
+
+# ---------------------------------------------------------------------------
+# Key handling.
+# ---------------------------------------------------------------------------
+
+# An encrypted key used to surface as a raw ASN.1 structure error, which reads
+# like a corrupt file.
+- name: encode_with_encrypted_private_key_fails
+  steps:
+  - type: exec
+    script: |
+      openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out plain-key.pem 2>/dev/null
+      openssl pkcs8 -topk8 -in plain-key.pem -out encrypted-key.pem -passout pass:hunter2 2>/dev/null
+      cd ..
+      go run . encode rs256 --private-key tests/encrypted-key.pem --payload '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring password-protected
+    - result.systemerr ShouldNotContainSubstring asn1
+
+- name: encode_with_legacy_encrypted_private_key_fails
+  steps:
+  - type: exec
+    script: |
+      openssl ecparam -genkey -name prime256v1 -noout -out plain-ec-key.pem 2>/dev/null
+      openssl ec -in plain-ec-key.pem -aes256 -out legacy-encrypted-key.pem -passout pass:hunter2 2>/dev/null
+      cd ..
+      go run . encode es256 --private-key tests/legacy-encrypted-key.pem --payload '{ "email": "{{.EMAIL}}" }'
+    assertions:
+    - result.code ShouldNotEqual 0
+    - result.systemerr ShouldContainSubstring password-protected
+
+# ---------------------------------------------------------------------------
+# genkeys --json.
+#
+# README promised every command supported --json; both genkeys trees ignored it.
+# The plain-text form is a compatibility surface (the eval cases above depend on
+# it), so the JSON form is additive only.
+# ---------------------------------------------------------------------------
+
+- name: genkeys_json_output
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . genkeys rs256 --json
+    assertions:
+    - result.code ShouldEqual 0
+    - 'result.systemout ShouldContainSubstring "success":'
+    - 'result.systemout ShouldContainSubstring "algorithm":'
+    - result.systemout ShouldContainSubstring rs256
+    - 'result.systemout ShouldContainSubstring "commands"'
+
+- name: paseto_genkeys_json_output
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      go run . paseto genkeys v3 --json
+    assertions:
+    - result.code ShouldEqual 0
+    - 'result.systemout ShouldContainSubstring "local_key_command"'
+    - 'result.systemout ShouldContainSubstring "public_key_commands"'
+    # The commentary belongs to the printed form only.
+    - result.systemout ShouldNotContainSubstring Generate private key
+
+# The JWT recipes had no end-to-end coverage, unlike the PASETO ones above.
+- name: genkeys_es256_recipe_works
+  steps:
+  - type: exec
+    script: |
+      cd ..
+      cd tests
+      eval "$(go run .. genkeys es256)"
+      cd ..
+      TOKEN=$(go run . encode es256 --private-key tests/ES256-private.pem --payload '{ "email": "{{.EMAIL}}" }')
+      go run . decode es256 --token "$TOKEN" --public-key tests/ES256-public.pem
+    assertions:
+    - result.code ShouldEqual 0
+    - result.systemout ShouldContainSubstring {{.EMAIL}}

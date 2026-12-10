@@ -1,0 +1,8 @@
+/.task
+/dist
+log
+/jwt-cli
+*pem
+*.pub
+*.key
+/govulncheck.sarif

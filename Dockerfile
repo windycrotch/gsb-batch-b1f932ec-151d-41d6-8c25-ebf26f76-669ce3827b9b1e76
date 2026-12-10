@@ -1,0 +1,4 @@
+FROM scratch
+ARG TARGETPLATFORM
+COPY $TARGETPLATFORM/jwt-cli /jwt-cli
+ENTRYPOINT ["/jwt-cli"]
