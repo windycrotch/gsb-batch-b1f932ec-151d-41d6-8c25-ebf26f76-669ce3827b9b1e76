@@ -2,28 +2,74 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/291-Group/LAN-Orangutan/internal/network"
 	"github.com/291-Group/LAN-Orangutan/internal/notify"
+	"github.com/291-Group/LAN-Orangutan/internal/scanlock"
+	"github.com/291-Group/LAN-Orangutan/internal/storage"
+	"github.com/291-Group/LAN-Orangutan/internal/types"
 )
 
 // percentUnknown is reported when a network has never been scanned before and
 // there is therefore no timing history to estimate progress from.
 const percentUnknown = -1
 
+// scanLockWait bounds how long a job waits for another process (a CLI scan, or
+// another server on the same data directory) to release the cross-process scan
+// lock. A scan runs for minutes, so queuing behind one indefinitely would leave
+// the progress panel stuck in "starting" with nothing to show; failing fast with
+// a clear message is the honest behaviour, and the caller can retry. It is a
+// variable rather than a const only so tests can grant more headroom on a
+// saturated machine; production always uses the value set here.
+var scanLockWait = 2 * time.Second
+
+// Job statuses. "starting", "committing" and "cancelling" are internal
+// transitions; snapshot maps them onto the public running/cancelled vocabulary
+// so the UI keeps its four-state contract while every transition is
+// synchronously observable inside the process.
+const (
+	statusStarting   = "starting"
+	statusRunning    = "running"
+	statusCommitting = "committing"
+	statusCancelling = "cancelling"
+	statusDone       = "done"
+	statusCancelled  = "cancelled"
+	statusFailed     = "failed"
+)
+
+// scanExecutor is the part of the scanner a scan job drives. The production
+// implementation is *scanner.Scanner; tests substitute a deterministic fake so
+// the cancellation, mutual-exclusion and commit contracts can be exercised
+// without a network or nmap installed.
+type scanExecutor interface {
+	Scan(ctx context.Context, cidr string) (*types.ScanResult, error)
+	CheckRateLimit(lastScan time.Time) (bool, time.Duration)
+	DiscoverARP(ctx context.Context, cidrs []string) []types.Device
+	DiscoverIPv6(ctx context.Context) []types.Device
+	DiscoverMDNS(ctx context.Context) []types.Device
+}
+
 // scanJob tracks a scan running in the background. Scans of large networks take
 // minutes, which is far too long to hold an HTTP request open, so the scan runs
 // detached and the UI polls for progress.
+//
+// A job never writes the device list while it runs: every finding is buffered in
+// commit and written once, atomically, by storage.CommitScan when the job
+// completes. Cancellation and process exit therefore discard the buffer and
+// leave the inventory exactly as it was, with no half-written records.
 type scanJob struct {
 	id       string
 	networks []string
 	cancel   context.CancelFunc
+	// done is closed once the job reaches a terminal state.
+	done chan struct{}
 
 	mu     sync.RWMutex
-	status string // running, done, cancelled or failed
+	status string
 	// discovering is set once every network has been swept and the job is on
 	// the supplemental passes (ARP table, IPv6 neighbours, mDNS), which have
 	// no timing history and no per-network identity to report.
@@ -38,6 +84,13 @@ type scanJob struct {
 	estimatedSeconds float64
 	results          []networkScanSummary
 	err              string
+	// lockErr is the cross-process lock failure, when Acquire is what stopped
+	// the job, so callers can answer 409 instead of a generic failure.
+	lockErr error
+
+	// commit buffers everything the job finds. It reaches storage only through
+	// CommitScan, once, at successful completion.
+	commit storage.ScanCommit
 
 	// automatic marks a scan the background scanner started, as opposed to one
 	// the user clicked. Set once at creation. The UI uses it to stay quiet for
@@ -71,6 +124,67 @@ type scanProgress struct {
 	Automatic bool `json:"automatic"`
 }
 
+// publicStatus maps an internal status onto the four statuses the UI knows.
+// Crucially, "cancelling" is already observable as "cancelled": the moment a
+// cancel request is accepted, the next progress poll stops seeing "running",
+// without waiting for the scan goroutine to unwind.
+func publicStatus(status string) string {
+	switch status {
+	case statusStarting, statusCommitting:
+		return statusRunning
+	case statusCancelling:
+		return statusCancelled
+	default:
+		return status
+	}
+}
+
+// isRunning reports whether the job still owns the single scan slot. A job that
+// is cancelling or committing has not released it yet, so a second start must
+// attach or be refused rather than race it for the cross-process lock.
+func (j *scanJob) isRunning() bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	switch j.status {
+	case statusStarting, statusRunning, statusCommitting, statusCancelling:
+		return true
+	}
+	return false
+}
+
+// requestCancel atomically asks for the job to stop. It returns false (and
+// changes nothing) when the job has already run to completion, failed or been
+// cancelled, so a cancel that arrives a beat too late is answered with a
+// conflict rather than a fake success. On success the status flips to
+// cancelling synchronously and the scan context is cancelled, which kills the
+// running nmap child and unwinds the job.
+func (j *scanJob) requestCancel() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	switch j.status {
+	case statusStarting, statusRunning:
+		j.status = statusCancelling
+		j.cancel()
+		return true
+	default:
+		return false
+	}
+}
+
+// enterCommitting is the single gate through which a job may publish its
+// buffered results. It fails if a cancel landed while the last sweep was
+// finishing, so a cancelled job can never commit, however close to the end the
+// cancellation arrived.
+func (j *scanJob) enterCommitting() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.status != statusRunning {
+		return false
+	}
+	j.status = statusCommitting
+	return true
+}
+
 // snapshot returns the current progress of the job. The estimate is based on
 // how long each network took to scan previously, which is real measured data,
 // but it is only ever an estimate: nmap cannot report incremental progress for
@@ -79,9 +193,10 @@ func (j *scanJob) snapshot() scanProgress {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 
+	status := publicStatus(j.status)
 	p := scanProgress{
 		JobID:          j.id,
-		Status:         j.status,
+		Status:         status,
 		CurrentNetwork: j.currentNetwork,
 		NetworkIndex:   j.networkIndex,
 		NetworkCount:   len(j.networks),
@@ -96,11 +211,11 @@ func (j *scanJob) snapshot() scanProgress {
 	// Only a job that ran to completion is 100%. A cancelled or failed job
 	// stopped wherever it stopped, so leave its progress unknown rather than
 	// reporting it as finished.
-	if j.status == "done" {
+	if j.status == statusDone {
 		p.Percent = 100
 		return p
 	}
-	if j.status != "running" {
+	if status != statusRunning {
 		return p
 	}
 
@@ -145,10 +260,12 @@ func (h *Handler) startScanJob(networks []string, automatic bool) *scanJob {
 		id:        fmt.Sprintf("scan-%d", time.Now().UnixNano()),
 		networks:  networks,
 		cancel:    cancel,
-		status:    "running",
+		done:      make(chan struct{}),
+		status:    statusStarting,
 		startedAt: time.Now(),
 		results:   make([]networkScanSummary, 0, len(networks)),
 		automatic: automatic,
+		commit:    storage.ScanCommit{Networks: make([]storage.NetworkScan, 0, len(networks))},
 	}
 
 	h.scanWG.Add(1)
@@ -159,11 +276,16 @@ func (h *Handler) startScanJob(networks []string, automatic bool) *scanJob {
 	return job
 }
 
-// run scans each network in turn, recording the outcome of each. A network that
-// is rate limited or fails does not abort the job, so one bad interface cannot
-// hide results from the others.
+// run executes the whole scan lifecycle: take the cross-process lock, sweep the
+// networks, run the supplemental passes, and either commit the buffered
+// findings atomically or discard them. A network that is rate limited or fails
+// does not abort the job, so one bad interface cannot hide results from the
+// others.
 func (j *scanJob) run(ctx context.Context, h *Handler) {
-	// Tell the webhooks what this scan changed, once it is over.
+	// Signal waiters (the synchronous endpoint and shutdown) exactly once.
+	defer close(j.done)
+	// Tell the webhooks what this scan changed, once it is over. A discarded
+	// (cancelled) job changes nothing, so Finish finds no events.
 	defer notify.Begin(h.store).Finish()
 
 	// The storage limits and the service-detection flag live in components
@@ -172,12 +294,34 @@ func (j *scanJob) run(ctx context.Context, h *Handler) {
 	// state file says before every scan.
 	h.applyLiveSettings()
 
+	// Mutual exclusion across processes: the CLI and another server sharing
+	// this data directory must not merge into the device file at the same time.
+	// The lock is held for the whole scan-and-commit sequence and released on
+	// every exit path, including cancellation.
+	lock := scanlock.New(h.dataDir)
+	if err := lock.Acquire(scanLockWait); err != nil {
+		j.mu.Lock()
+		j.lockErr = err
+		j.mu.Unlock()
+		j.finish(statusFailed, "could not start scan: "+err.Error())
+		return
+	}
+	defer func() { _ = lock.Release() }()
+
+	// A cancel (or shutdown) that arrived while queued for the lock means the
+	// job never starts scanning.
+	if ctx.Err() != nil {
+		j.finish(statusCancelled, "")
+		return
+	}
+	j.setStatus(statusRunning)
+
 	// The networks that actually completed, for the ARP-table pass below.
 	var scannedCIDRs []string
 
 	for i, cidr := range j.networks {
 		if ctx.Err() != nil {
-			j.finish("cancelled", "")
+			j.finish(statusCancelled, "")
 			return
 		}
 
@@ -186,20 +330,21 @@ func (j *scanJob) run(ctx context.Context, h *Handler) {
 		summary := networkScanSummary{Network: cidr}
 
 		lastScan := h.store.GetLastScan(cidr)
-		if canScan, waitTime := h.scanner.CheckRateLimit(lastScan); !canScan {
+		if canScan, waitTime := h.exec.CheckRateLimit(lastScan); !canScan {
 			summary.Status = "skipped"
 			summary.Error = "rate limited, wait " + waitTime.Round(time.Second).String()
 			j.addResult(summary, 0)
 			continue
 		}
 
-		// scanNetwork applies its own per-network timeout.
-		result, err := h.scanNetwork(ctx, cidr)
+		// scanNetworkBuffered applies its own per-network timeout and only
+		// returns findings; nothing is written yet.
+		result, err := h.scanNetworkBuffered(ctx, cidr)
 
 		if err != nil {
 			// A cancelled job surfaces as a scan error, but it is not a failure.
 			if ctx.Err() != nil {
-				j.finish("cancelled", "")
+				j.finish(statusCancelled, "")
 				return
 			}
 			summary.Status = "failed"
@@ -212,6 +357,12 @@ func (j *scanJob) run(ctx context.Context, h *Handler) {
 		summary.DeviceCount = result.DeviceCount
 		summary.Duration = result.Duration
 		j.addResult(summary, result.DeviceCount)
+		j.commit.Networks = append(j.commit.Networks, storage.NetworkScan{
+			CIDR:     cidr,
+			Devices:  result.Devices,
+			Duration: result.Duration,
+			Scanner:  result.Scanner,
+		})
 		scannedCIDRs = append(scannedCIDRs, cidr)
 	}
 
@@ -223,31 +374,83 @@ func (j *scanJob) run(ctx context.Context, h *Handler) {
 	// sleeps. Restricted to the networks just scanned so container bridges and
 	// VPN peers cannot appear as LAN devices.
 	j.beginDiscovery()
-	if ctx.Err() == nil {
-		if arp := h.scanner.DiscoverARP(ctx, scannedCIDRs); len(arp) > 0 {
-			if err := h.store.MergeSupplemental(arp); err == nil {
-				j.addResult(networkScanSummary{Network: "ARP table", Status: "scanned", DeviceCount: len(arp)}, 0)
-			}
+	if ctx.Err() != nil {
+		j.finish(statusCancelled, "")
+		return
+	}
+	if arp := h.exec.DiscoverARP(ctx, scannedCIDRs); len(arp) > 0 {
+		if ctx.Err() != nil {
+			j.finish(statusCancelled, "")
+			return
 		}
+		j.commit.Supplemental = append(j.commit.Supplemental, storage.SupplementalScan{Devices: arp})
+		j.addResult(networkScanSummary{Network: "ARP table", Status: "scanned", DeviceCount: len(arp)}, 0)
 	}
 	// An IPv6 network in the list was already scanned through the neighbour
 	// table, so running the neighbour pass again would count its devices twice.
 	if ctx.Err() == nil && !network.HasIPv6Network(scannedCIDRs) {
-		if ipv6 := h.scanner.DiscoverIPv6(ctx); len(ipv6) > 0 {
-			if err := h.store.MergeIPv6Neighbors(ipv6); err == nil {
-				j.addResult(networkScanSummary{Network: "IPv6 neighbors", Status: "scanned", DeviceCount: len(ipv6)}, len(ipv6))
+		if ipv6 := h.exec.DiscoverIPv6(ctx); len(ipv6) > 0 {
+			if ctx.Err() != nil {
+				j.finish(statusCancelled, "")
+				return
 			}
+			j.commit.IPv6 = &storage.IPv6Scan{Devices: ipv6}
+			j.addResult(networkScanSummary{Network: "IPv6 neighbors", Status: "scanned", DeviceCount: len(ipv6)}, len(ipv6))
 		}
 	}
-	if ctx.Err() == nil {
-		if mdns := h.scanner.DiscoverMDNS(ctx); len(mdns) > 0 {
-			if err := h.store.MergeSupplemental(mdns); err == nil {
-				j.addResult(networkScanSummary{Network: "mDNS", Status: "scanned", DeviceCount: len(mdns)}, len(mdns))
-			}
+	if ctx.Err() != nil {
+		j.finish(statusCancelled, "")
+		return
+	}
+	if mdns := h.exec.DiscoverMDNS(ctx); len(mdns) > 0 {
+		if ctx.Err() != nil {
+			j.finish(statusCancelled, "")
+			return
 		}
+		j.commit.Supplemental = append(j.commit.Supplemental, storage.SupplementalScan{Devices: mdns})
+		j.addResult(networkScanSummary{Network: "mDNS", Status: "scanned", DeviceCount: len(mdns)}, len(mdns))
 	}
 
-	j.finish("done", "")
+	if ctx.Err() != nil {
+		j.finish(statusCancelled, "")
+		return
+	}
+
+	// Publish atomically, but only if no cancel landed during the final passes.
+	// enterCommitting is the last race check: after this point a cancel request
+	// is answered with a conflict, because the job is already publishing.
+	if !j.enterCommitting() {
+		j.finish(statusCancelled, "")
+		return
+	}
+	if err := h.store.CommitScan(j.commit); err != nil {
+		j.finish(statusFailed, "failed to save devices: "+err.Error())
+		return
+	}
+	j.finish(statusDone, "")
+}
+
+// scanNetworkBuffered scans one network and returns its findings without
+// touching storage. The per-network timeout mirrors the old synchronous path.
+func (h *Handler) scanNetworkBuffered(ctx context.Context, cidr string) (*types.ScanResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	result, err := h.exec.Scan(ctx, cidr)
+	if err != nil {
+		return nil, err
+	}
+	if !result.Success {
+		return nil, errors.New(result.Error)
+	}
+	return result, nil
+}
+
+// setStatus records an internal status transition.
+func (j *scanJob) setStatus(status string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.status = status
 }
 
 // beginNetwork records that the job has started scanning a network.
@@ -277,20 +480,27 @@ func (j *scanJob) addResult(summary networkScanSummary, devices int) {
 	j.deviceCount += devices
 }
 
-// finish marks the job as no longer running.
-func (j *scanJob) finish(status, err string) {
+// finish marks the job as no longer running. A terminal status is never
+// overwritten, so the done/cancelled/failed decision taken inside run cannot be
+// changed by a late transition.
+func (j *scanJob) finish(status, errMsg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	switch j.status {
+	case statusDone, statusCancelled, statusFailed:
+		return
+	}
 	j.status = status
-	j.err = err
+	j.err = errMsg
 	j.currentNetwork = ""
 }
 
-// isRunning reports whether the job is still in progress.
-func (j *scanJob) isRunning() bool {
+// lockFailure reports the cross-process lock error that stopped the job, if
+// that is what happened.
+func (j *scanJob) lockFailure() error {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	return j.status == "running"
+	return j.lockErr
 }
 
 // adopt marks a running job as user-initiated. When someone clicks Scan while

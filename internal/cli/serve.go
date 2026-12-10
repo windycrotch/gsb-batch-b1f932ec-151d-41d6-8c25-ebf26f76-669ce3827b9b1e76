@@ -169,7 +169,19 @@ func runServe(cmd *cobra.Command, args []string) error {
 	go func() {
 		<-quit
 		fmt.Println("\nShutting down server...")
-		scanCancel() // stop the background scanner promptly
+
+		// Cancel every scan context immediately. That kills the running nmap
+		// child and stops the background scanner. The 5-second unwind budget is
+		// measured from this instant (not after the HTTP shutdown), matching the
+		// guarantee that a scan stops within five seconds of the exit signal.
+		scanCancel()
+		scansDone := make(chan struct{})
+		go func() {
+			apiHandler.WaitForScans()
+			close(scansDone)
+		}()
+		scanWait := time.NewTimer(5 * time.Second)
+		defer scanWait.Stop()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -185,18 +197,15 @@ func runServe(cmd *cobra.Command, args []string) error {
 			fmt.Fprintln(os.Stderr, "Some webhook notifications were still being sent and were abandoned.")
 		}
 
-		// scanCancel above cancels the context of any scan in flight, which
-		// kills its nmap child and lets the job return. Wait for that goroutine
-		// to unwind so we do not exit mid-write, bounded so a stuck scan cannot
-		// block shutdown forever.
-		scansDone := make(chan struct{})
-		go func() {
-			apiHandler.WaitForScans()
-			close(scansDone)
-		}()
+		// Wait for the scan goroutine to unwind so we do not exit mid-write.
+		// A cancelled scan only discards its buffered results (nothing was
+		// written while it ran) or finishes its atomic commit, so either
+		// outcome leaves the device list consistent; this just ensures the
+		// commit is not abandoned. The budget began at the signal.
 		select {
 		case <-scansDone:
-		case <-time.After(5 * time.Second):
+		case <-scanWait.C:
+			fmt.Fprintln(os.Stderr, "A scan was still unwinding when the shutdown budget expired.")
 		}
 
 		close(done)

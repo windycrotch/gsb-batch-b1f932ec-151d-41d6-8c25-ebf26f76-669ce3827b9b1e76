@@ -2,16 +2,21 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/291-Group/LAN-Orangutan/internal/network"
 	"github.com/291-Group/LAN-Orangutan/internal/notify"
+	"github.com/291-Group/LAN-Orangutan/internal/scanlock"
 	"github.com/291-Group/LAN-Orangutan/internal/scanner"
+	"github.com/291-Group/LAN-Orangutan/internal/storage"
 )
 
 var scanCmd = &cobra.Command{
@@ -49,15 +54,47 @@ func runScan(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to apply storage limits: %w", err)
 	}
 
+	// Take the cross-process scan lock before touching anything. A running
+	// server scan (or another CLI scan) on the same data directory holds it;
+	// rather than merge into the device file concurrently, refuse with a clear
+	// message. The lock is released on every exit path, including an interrupt.
+	lock := scanlock.New(cfg.Storage.DataDir)
+	if err := lock.Acquire(0); err != nil {
+		if errors.Is(err, scanlock.ErrLocked) {
+			return fmt.Errorf("a scan is already running against %s; wait for it to finish or stop it first", cfg.Storage.DataDir)
+		}
+		return fmt.Errorf("could not take the scan lock: %w", err)
+	}
+	defer func() { _ = lock.Release() }()
+
 	// Tell the webhooks what this scan changed, once it is over. The process
 	// exits as soon as the scan returns, so unlike the server it waits for the
 	// deliveries, with a limit so an unreachable webhook cannot hang the
-	// command.
+	// command. A scan abandoned after an interrupt commits nothing, so Finish
+	// finds no events.
 	events := notify.Begin(store)
 	defer func() {
 		events.Finish()
 		if !notify.Wait(time.Minute) {
 			fmt.Fprintln(os.Stderr, "Some webhook notifications were still being sent and were abandoned.")
+		}
+	}()
+
+	// A second interrupt stops the process outright. The first one only cancels
+	// the scan context, which kills the running nmap child and winds the scan up
+	// without committing anything, so an interrupted run leaves no partial
+	// device records.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		second := make(chan os.Signal, 1)
+		signal.Notify(second, os.Interrupt, syscall.SIGTERM)
+		select {
+		case <-ctx.Done():
+			signal.Stop(second)
+		case <-second:
+			fmt.Fprintln(os.Stderr, "\nSecond interrupt: exiting immediately")
+			os.Exit(130)
 		}
 	}()
 
@@ -105,13 +142,23 @@ func runScan(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no networks to scan")
 	}
 
+	// Everything the scan finds is buffered here and written once, atomically,
+	// at the end. Nothing reaches the device list while the scan runs, so an
+	// interrupt or a failed sweep can never leave half-written records.
+	commit := storage.ScanCommit{Networks: make([]storage.NetworkScan, 0, len(networks))}
 	// The networks that completed, for the ARP-table pass below, and the ones
 	// that did not, with the reason, reported once that pass has had its say.
 	var scanned []string
 	type failure struct{ cidr, reason string }
 	var failed []failure
+	interrupted := false
 
 	for _, cidr := range networks {
+		if ctx.Err() != nil {
+			interrupted = true
+			break
+		}
+
 		// Check rate limit
 		lastScan := store.GetLastScan(cidr)
 		canScan, waitTime := s.CheckRateLimit(lastScan)
@@ -122,12 +169,16 @@ func runScan(cmd *cobra.Command, args []string) error {
 
 		fmt.Printf("Scanning %s...\n", cidr)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		result, err := s.Scan(ctx, cidr)
+		scanCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		result, scanErr := s.Scan(scanCtx, cidr)
 		cancel()
 
-		if err != nil {
-			failed = append(failed, failure{cidr, err.Error()})
+		if ctx.Err() != nil {
+			interrupted = true
+			break
+		}
+		if scanErr != nil {
+			failed = append(failed, failure{cidr, scanErr.Error()})
 			continue
 		}
 		if !result.Success {
@@ -135,17 +186,14 @@ func runScan(cmd *cobra.Command, args []string) error {
 			continue
 		}
 
-		// Merge devices
-		if err := store.MergeScan(cidr, result.Devices); err != nil {
-			fmt.Fprintf(os.Stderr, "Error saving devices: %v\n", err)
-			continue
-		}
+		// Buffer the findings; the device list is untouched until CommitScan.
+		commit.Networks = append(commit.Networks, storage.NetworkScan{
+			CIDR:     cidr,
+			Devices:  result.Devices,
+			Duration: result.Duration,
+			Scanner:  result.Scanner,
+		})
 		scanned = append(scanned, cidr)
-
-		// Update last scan time
-		if err := store.SetLastScan(cidr, time.Now()); err != nil {
-			fmt.Fprintf(os.Stderr, "Error updating scan state: %v\n", err)
-		}
 
 		fmt.Printf("Found %d devices using %s (%.2fs)\n\n", result.DeviceCount, result.Scanner, result.Duration)
 
@@ -184,18 +232,22 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if interrupted {
+		// Discard the whole buffer: no partial results, no half-written file,
+		// no moved last-scan timestamps. The lock releases via defer.
+		fmt.Fprintln(os.Stderr, "Scan interrupted; no partial results were saved.")
+		return exitCode(130)
+	}
+
 	// The ARP table holds devices this machine has already spoken to that did not
 	// answer nmap's ARP probe during the sweep, which is ordinary behaviour for
 	// hardware that sleeps to save power. Runs for any scan, not just "all",
 	// because a single-network scan misses those devices in exactly the same way.
 	// Restricted to the networks that were scanned, as the server does, so
 	// container bridges and VPN peers cannot show up as LAN devices.
-	if arp := s.DiscoverARP(context.Background(), scanned); len(arp) > 0 {
-		if err := store.MergeSupplemental(arp); err != nil {
-			fmt.Fprintf(os.Stderr, "Error saving ARP table entries: %v\n", err)
-		} else {
-			fmt.Printf("Found %s in the ARP table\n", count(len(arp), "device", "devices"))
-		}
+	if arp := s.DiscoverARP(ctx, scanned); len(arp) > 0 {
+		commit.Supplemental = append(commit.Supplemental, storage.SupplementalScan{Devices: arp})
+		fmt.Printf("Found %s in the ARP table\n", count(len(arp), "device", "devices"))
 	}
 
 	// A network nmap could not scan may still be partly known from the ARP
@@ -208,40 +260,36 @@ func runScan(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(os.Stderr, "Scan failed for %s: %s\n", f.cidr, f.reason)
 			continue
 		}
-		if err := store.MergeSupplemental(arp); err != nil {
-			fmt.Fprintf(os.Stderr, "Scan failed for %s: %s\n", f.cidr, f.reason)
-			fmt.Fprintf(os.Stderr, "Error saving ARP table entries: %v\n", err)
-			continue
-		}
+		commit.Supplemental = append(commit.Supplemental, storage.SupplementalScan{Devices: arp})
 		fmt.Fprintf(os.Stderr, "nmap failed for %s (%s); fell back to the ARP table and found %s\n", f.cidr, f.reason, count(len(arp), "device", "devices"))
 		fallback++
 	}
 
 	// When scanning everything, also pick up IPv6 neighbors and mDNS
 	// announcements, which cannot be reached by sweeping a range. IPv6 neighbors
-	// go through MergeIPv6Neighbors, as the dashboard scan does, so a dual-stack
-	// device is matched by MAC and enriched rather than listed twice. mDNS merges
-	// as an ordinary secondary source.
+	// go through the IPv6 guards, as the dashboard scan does, so a dual-stack
+	// device is matched by MAC and enriched rather than listed twice. mDNS
+	// merges as an ordinary secondary source.
 	// An IPv6 network in the scanned set has already been through neighbour
 	// discovery, so the post-pass would only repeat it.
 	if target == "all" {
-		ctx := context.Background()
+		discCtx := context.Background()
 		if !network.HasIPv6Network(scanned) {
-			if ipv6 := s.DiscoverIPv6(ctx); len(ipv6) > 0 {
-				if err := store.MergeIPv6Neighbors(ipv6); err != nil {
-					fmt.Fprintf(os.Stderr, "Error saving IPv6 neighbors: %v\n", err)
-				} else {
-					fmt.Printf("Found %s\n", count(len(ipv6), "IPv6 neighbor", "IPv6 neighbors"))
-				}
+			if ipv6 := s.DiscoverIPv6(discCtx); len(ipv6) > 0 {
+				commit.IPv6 = &storage.IPv6Scan{Devices: ipv6}
+				fmt.Printf("Found %s\n", count(len(ipv6), "IPv6 neighbor", "IPv6 neighbors"))
 			}
 		}
-		if mdns := s.DiscoverMDNS(ctx); len(mdns) > 0 {
-			if err := store.MergeSupplemental(mdns); err != nil {
-				fmt.Fprintf(os.Stderr, "Error saving mDNS devices: %v\n", err)
-			} else {
-				fmt.Printf("Found %s\n", count(len(mdns), "mDNS device", "mDNS devices"))
-			}
+		if mdns := s.DiscoverMDNS(discCtx); len(mdns) > 0 {
+			commit.Supplemental = append(commit.Supplemental, storage.SupplementalScan{Devices: mdns})
+			fmt.Printf("Found %s\n", count(len(mdns), "mDNS device", "mDNS devices"))
 		}
+	}
+
+	// One atomic commit: devices and scan history move together, and nothing
+	// was written earlier that a failure here could leave half-applied.
+	if err := store.CommitScan(commit); err != nil {
+		return fmt.Errorf("error saving devices: %w", err)
 	}
 
 	// Exit status tells a script what it got: 0 when every network was

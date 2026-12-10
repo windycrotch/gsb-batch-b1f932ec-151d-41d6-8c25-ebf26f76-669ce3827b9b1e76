@@ -168,9 +168,9 @@ Main endpoints:
 | `GET /api/status` | The running server's port, bind address and API setting |
 | `GET /api/settings` | Effective settings |
 | `GET` and `POST /api/scan/interval` | Read or change the scan interval, body `{"seconds": 600}` |
-| `POST /api/scan/start?network=<cidr or all>` | Start a scan |
+| `POST /api/scan/start?network=<cidr or all>` | Start a scan. While one is already running, this attaches to it (same job and progress) rather than starting a second scan |
 | `GET /api/scan/progress` | Progress of the running scan |
-| `POST /api/scan/cancel` | Stop it |
+| `POST /api/scan/cancel` | Stop it; `409` when nothing is running or it already finished. A cancelled scan saves no partial results |
 | `POST /api/device` | Change `label`, `custom_hostname`, `group`, `location`, `notes`, `type` or `expected` for an `ip` |
 | `GET` and `POST /api/snapshots` | List or save snapshots |
 | `GET /api/snapshots/compare?from=<id>&to=<id or current>` | What changed |

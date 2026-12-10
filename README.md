@@ -429,8 +429,8 @@ login, so a token is no use for sharing a dashboard link.
 
 | Endpoint | What it does |
 |---|---|
-| `POST /api/scan/start?network=<cidr>` | Start a scan of one network, or `all` |
-| `POST /api/scan/cancel` | Stop the scan in progress |
+| `POST /api/scan/start?network=<cidr>` | Start a scan of one network, or `all`. Only one scan runs at a time: while one is running, this attaches to it and returns the same job and progress instead of starting a second writer |
+| `POST /api/scan/cancel` | Stop the scan in progress. Returns `409 Conflict` if no scan is running or it already finished; on success the next progress read is already non-running and no partial results are saved |
 | `POST /api/device` | Update a device's `label`, `custom_hostname`, `group`, `location`, `notes`, `type` or `expected`. An empty `custom_hostname` goes back to the scanned name |
 | `POST /api/devices/mark-expected` | Mark everything currently present as expected. Body `{"expected": true}`, or `false` to clear the flag from every device |
 | `POST /api/groups` | Create, rename or delete a group |

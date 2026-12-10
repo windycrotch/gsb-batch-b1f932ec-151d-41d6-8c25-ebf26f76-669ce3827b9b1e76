@@ -591,7 +591,16 @@ func (s *Storage) MergeDevices(discovered []types.Device) error {
 	defer s.mu.Unlock()
 	s.syncLocked()
 
-	now := time.Now()
+	s.mergeDevicesLocked(discovered, time.Now())
+	s.enforceLimitsLocked(time.Now())
+	return s.saveDevices()
+}
+
+// mergeDevicesLocked applies one primary scan's findings to the in-memory
+// inventory. Callers hold s.mu (for writing) and are responsible for persisting
+// the result, so a job that buffers several sources can apply them all and save
+// once, atomically.
+func (s *Storage) mergeDevicesLocked(discovered []types.Device, now time.Time) {
 	for _, d := range discovered {
 		if existing, ok := s.devices[d.IP]; ok {
 			// A primary scan is authoritative. It replaces the probe fields
@@ -622,9 +631,89 @@ func (s *Storage) MergeDevices(discovered []types.Device) error {
 			s.addNewDeviceLocked(&dev, now)
 		}
 	}
+}
+
+// NetworkScan is one primary network sweep whose results are part of a scan
+// job's atomic commit. Devices are held here until the whole job ends, so a
+// cancelled or interrupted job never writes half of its findings to the device
+// list.
+type NetworkScan struct {
+	CIDR    string
+	Devices []types.Device
+	// Duration records how long the sweep took, for the progress estimate of
+	// the next scan. Zero leaves any previous estimate untouched.
+	Duration float64
+	// Scanner names the tool that produced the sweep (nmap, arp-scan, ...), so
+	// callers that wait on the job can report it the way the synchronous scan
+	// endpoint did before jobs existed.
+	Scanner string
+}
+
+// SupplementalScan is one secondary discovery pass (ARP table, mDNS) whose
+// findings enrich rather than overwrite the primary sweep.
+type SupplementalScan struct {
+	Devices []types.Device
+}
+
+// IPv6Scan is one IPv6-neighbour discovery pass. Its findings follow the
+// MAC-matching guards in mergeIPv6NeighborsLocked.
+type IPv6Scan struct {
+	Devices []types.Device
+}
+
+// ScanCommit is the complete, buffered result of one scan job, written all at
+// once or not at all. Nothing a scan finds reaches the device list until
+// CommitScan runs, which is what makes cancellation and process exit leave no
+// half-written records.
+type ScanCommit struct {
+	// Networks holds every primary sweep that completed, in scan order.
+	Networks []NetworkScan
+	// Supplemental holds the ARP-table and mDNS passes, in their run order.
+	Supplemental []SupplementalScan
+	// IPv6 holds the neighbour-discovery pass, when one ran.
+	IPv6 *IPv6Scan
+}
+
+// CommitScan applies an entire scan job's buffered findings and scan history in
+// one atomic transaction: one lock, one devices file and one state file. A
+// reader can therefore never observe a partially applied scan, and the per-CIDR
+// last-scan timestamps cannot move without the devices they describe.
+func (s *Storage) CommitScan(commit ScanCommit) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncLocked()
+
+	now := time.Now()
+	for i := range commit.Networks {
+		n := &commit.Networks[i]
+		// An IPv6 sweep reads the neighbour cache, the same source as the
+		// neighbour pass, so it goes through the IPv6 guards rather than
+		// creating a device per ephemeral privacy address.
+		if ip, _, err := net.ParseCIDR(n.CIDR); err == nil && ip.To4() == nil {
+			s.mergeIPv6NeighborsLocked(n.Devices, now)
+		} else {
+			s.mergeDevicesLocked(n.Devices, now)
+		}
+		s.state.LastScan[n.CIDR] = now
+		if n.Duration > 0 {
+			if s.state.LastDuration == nil {
+				s.state.LastDuration = make(map[string]float64)
+			}
+			s.state.LastDuration[n.CIDR] = n.Duration
+		}
+	}
+	for i := range commit.Supplemental {
+		s.mergeSupplementalLocked(commit.Supplemental[i].Devices, now)
+	}
+	if commit.IPv6 != nil {
+		s.mergeIPv6NeighborsLocked(commit.IPv6.Devices, now)
+	}
 
 	s.enforceLimitsLocked(now)
-	return s.saveDevices()
+	if err := s.saveDevices(); err != nil {
+		return err
+	}
+	return s.saveState()
 }
 
 // MergeScan saves the devices a scan of cidr found. A scan of an IPv6 network
@@ -649,7 +738,14 @@ func (s *Storage) MergeSupplemental(discovered []types.Device) error {
 	defer s.mu.Unlock()
 	s.syncLocked()
 
-	now := time.Now()
+	s.mergeSupplementalLocked(discovered, time.Now())
+	s.enforceLimitsLocked(time.Now())
+	return s.saveDevices()
+}
+
+// mergeSupplementalLocked applies one secondary source's findings to the
+// in-memory inventory. Callers hold s.mu and persist the result themselves.
+func (s *Storage) mergeSupplementalLocked(discovered []types.Device, now time.Time) {
 	for _, d := range discovered {
 		// A link-local IPv6 address is never a device (same reasoning as
 		// MergeIPv6Neighbors); skip it so a supplemental source like mDNS cannot
@@ -676,9 +772,6 @@ func (s *Storage) MergeSupplemental(discovered []types.Device) error {
 			s.addNewDeviceLocked(&dev, now)
 		}
 	}
-
-	s.enforceLimitsLocked(now)
-	return s.saveDevices()
 }
 
 // MergeIPv6Neighbors folds IPv6 neighbour-discovery results into the inventory.
@@ -697,6 +790,18 @@ func (s *Storage) MergeIPv6Neighbors(discovered []types.Device) error {
 	s.syncLocked()
 
 	now := time.Now()
+	if !s.mergeIPv6NeighborsLocked(discovered, now) {
+		return nil
+	}
+	s.enforceLimitsLocked(now)
+	return s.saveDevices()
+}
+
+// mergeIPv6NeighborsLocked applies one neighbour-discovery pass to the
+// in-memory inventory and reports whether it added or changed anything.
+// Callers hold s.mu and persist the result themselves. The guards are
+// documented on MergeIPv6Neighbors.
+func (s *Storage) mergeIPv6NeighborsLocked(discovered []types.Device, now time.Time) bool {
 	changed := false
 	for _, d := range discovered {
 		parsed := net.ParseIP(d.IP)
@@ -736,12 +841,7 @@ func (s *Storage) MergeIPv6Neighbors(discovered []types.Device) error {
 			changed = true
 		}
 	}
-
-	if changed {
-		s.enforceLimitsLocked(now)
-		return s.saveDevices()
-	}
-	return nil
+	return changed
 }
 
 // addNewDeviceLocked stores a device newly seen at its IP. If one with the same

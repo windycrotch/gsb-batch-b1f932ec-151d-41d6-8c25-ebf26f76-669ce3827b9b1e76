@@ -14,6 +14,9 @@ orangutan-*
 # Config with secrets
 config.ini
 
+# Runtime cross-process scan lock (a directory created inside the data dir)
+.scan-lock/
+
 # IDE
 .idea/
 .vscode/

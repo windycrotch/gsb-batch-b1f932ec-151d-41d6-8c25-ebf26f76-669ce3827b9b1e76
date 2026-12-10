@@ -18,7 +18,6 @@ import (
 	"github.com/291-Group/LAN-Orangutan/internal/config"
 	"github.com/291-Group/LAN-Orangutan/internal/i18n"
 	"github.com/291-Group/LAN-Orangutan/internal/network"
-	"github.com/291-Group/LAN-Orangutan/internal/notify"
 	"github.com/291-Group/LAN-Orangutan/internal/report"
 	"github.com/291-Group/LAN-Orangutan/internal/scanner"
 	"github.com/291-Group/LAN-Orangutan/internal/snapshot"
@@ -32,13 +31,24 @@ type Handler struct {
 	store   *storage.Storage
 	cfg     *config.Config
 	scanner *scanner.Scanner
+	// exec is the scan driver the job machinery calls. It defaults to scanner
+	// but is an interface so tests can run deterministic scans without nmap or
+	// a network. Every scan in the process goes through it.
+	exec scanExecutor
+
+	// dataDir holds the cross-process scan lock alongside the device files, so
+	// a CLI scan and a server scan of the same data directory exclude each
+	// other.
+	dataDir string
 
 	// auth is held so the API token can be created and revoked through the
 	// API itself, which is how the Settings page does it.
 	auth *auth.Authenticator
 
 	// jobMu guards job, which holds the most recent background scan. Only one
-	// scan runs at a time.
+	// scan runs at a time: it serialises every scan-starting path in the
+	// process (the async endpoint, the synchronous endpoint and the background
+	// scanner), while the scanlock handles exclusion across processes.
 	jobMu sync.Mutex
 	job   *scanJob
 
@@ -64,6 +74,8 @@ func NewHandler(store *storage.Storage, cfg *config.Config, authn *auth.Authenti
 		cfg:     cfg,
 		auth:    authn,
 		scanner: s,
+		exec:    s,
+		dataDir: cfg.Storage.DataDir,
 		scanCtx: context.Background(),
 	}
 }
@@ -367,7 +379,12 @@ func uniqueNetworks(nets []types.Network) []types.Network {
 	return out
 }
 
-// handleScan handles GET /api/scan
+// handleScan handles GET /api/scan, the legacy synchronous scan kept for
+// scripts. It no longer scans on its own: the request creates the same scan job
+// the background endpoint uses and waits on it, so it shares the one-scan-at-a
+// -time guard, the cross-process lock and the all-or-nothing commit. A scan
+// already running makes the request attach and wait for that same job rather
+// than writing the store concurrently.
 func (h *Handler) handleScan(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		h.error(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -380,56 +397,185 @@ func (h *Handler) handleScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// "all" scans every detected network, matching the CLI's behaviour
-	if strings.EqualFold(cidr, "all") {
-		h.scanAllNetworks(w, r)
-		return
-	}
-
-	// Validate CIDR
-	if !network.ValidateCIDR(cidr) {
-		h.fail(w, http.StatusBadRequest, invalidNetwork(cidr))
-		return
-	}
-
-	// Check rate limit
-	lastScan := h.store.GetLastScan(cidr)
-	canScan, waitTime := h.scanner.CheckRateLimit(lastScan)
-	if !canScan {
-		h.error(w, http.StatusTooManyRequests,
-			"rate limited, wait "+waitTime.Round(time.Second).String())
-		return
-	}
-
-	// Tell the webhooks what this scan changed, once it is over. Started only
-	// now, past every check that can reject the request, so a refused scan
-	// never advances the notifier's state.
-	defer notify.Begin(h.store).Finish()
-
-	// Perform scan
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
-	defer cancel()
-
-	result, err := h.scanner.Scan(ctx, cidr)
+	networks, err := h.resolveScanTargets(cidr)
 	if err != nil {
-		h.error(w, http.StatusInternalServerError, err.Error())
+		h.fail(w, http.StatusBadRequest, err)
 		return
 	}
 
-	if !result.Success {
-		h.error(w, http.StatusInternalServerError, result.Error)
+	// Preserve the old single-network behaviour of refusing a rate-limited
+	// sweep up front with a 429. A scan-all request instead records the skip per
+	// network, which the job does while it runs.
+	if !strings.EqualFold(cidr, "all") {
+		lastScan := h.store.GetLastScan(networks[0])
+		if canScan, waitTime := h.scanner.CheckRateLimit(lastScan); !canScan {
+			h.error(w, http.StatusTooManyRequests,
+				"rate limited, wait "+waitTime.Round(time.Second).String())
+			return
+		}
+	}
+
+	job, attached := h.startInlineScan(networks)
+	if job == nil {
+		// Unreachable given the current startInlineScan contract, but keeps the
+		// failure explicit rather than panicking on a nil job.
+		h.error(w, http.StatusInternalServerError, "could not start scan")
 		return
 	}
 
-	// Merge devices into storage
-	if err := h.store.MergeScan(cidr, result.Devices); err != nil {
-		h.error(w, http.StatusInternalServerError, "failed to save devices")
+	// A disconnect may cancel only a job this request owns. An attached job
+	// belongs to another caller (or the background scanner); letting one client
+	// hang up on it would cancel someone else's scan.
+	if !attached {
+		stop := context.AfterFunc(r.Context(), func() { job.requestCancel() })
+		defer stop()
+	}
+
+	select {
+	case <-job.done:
+	case <-r.Context().Done():
+		// Even when the caller gave up, let the job reach its terminal state so
+		// the response below reads a settled status.
+		<-job.done
+	}
+
+	if strings.EqualFold(cidr, "all") {
+		h.respondScanAll(w, job)
+		return
+	}
+	h.respondScanOne(w, job, networks[0])
+}
+
+// startInlineScan registers a synchronous scan under the single-flight guard.
+// When a job is already running it attaches to that job (the caller waits on the
+// same progress and gets the same committed results) instead of starting a
+// second writer; attached is true in that case so the caller knows it does not
+// own the job's lifecycle. The returned job is nil only if a new job could not
+// even be created, which the current implementation never does.
+func (h *Handler) startInlineScan(networks []string) (job *scanJob, attached bool) {
+	h.jobMu.Lock()
+	defer h.jobMu.Unlock()
+
+	if h.job != nil && h.job.isRunning() {
+		// A user's synchronous request adopts an automatic background scan so
+		// its overlay, if the UI is also open, follows the same job.
+		h.job.adopt()
+		return h.job, true
+	}
+
+	job = h.startScanJob(networks, false)
+	h.job = job
+	return job, false
+}
+
+// respondScanOne builds the legacy single-network response from a finished job.
+func (h *Handler) respondScanOne(w http.ResponseWriter, job *scanJob, cidr string) {
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+
+	if job.lockErr != nil {
+		h.error(w, http.StatusConflict, "could not start scan: "+job.lockErr.Error())
+		return
+	}
+	switch job.status {
+	case statusDone:
+	case statusCancelled:
+		h.error(w, http.StatusConflict, "scan was cancelled before it completed")
+		return
+	case statusFailed:
+		h.error(w, http.StatusInternalServerError, orDefault(job.err, "scan failed"))
+		return
+	default:
+		h.error(w, http.StatusInternalServerError, "scan did not finish")
 		return
 	}
 
-	// Update last scan time
-	h.store.SetLastScan(cidr, time.Now())
+	// The requested CIDR is not part of the job that finished. This happens when
+	// the request attached to a different, already-running scan rather than
+	// starting its own: refusing with a conflict is more honest than reporting a
+	// generic internal error for something that never ran.
+	coversCIDR := false
+	for i := range job.commit.Networks {
+		if job.commit.Networks[i].CIDR == cidr {
+			coversCIDR = true
+			break
+		}
+	}
+	if !coversCIDR {
+		h.error(w, http.StatusConflict, "another scan was already running and did not cover "+cidr)
+		return
+	}
 
+	for i := range job.commit.Networks {
+		n := &job.commit.Networks[i]
+		if n.CIDR != cidr {
+			continue
+		}
+		h.success(w, &types.ScanResult{
+			Success:     true,
+			Devices:     n.Devices,
+			DeviceCount: len(n.Devices),
+			Network:     n.CIDR,
+			Scanner:     n.Scanner,
+			Duration:    n.Duration,
+			Timestamp:   job.startedAt,
+		})
+		return
+	}
+
+	// The network was skipped (rate limit) or failed: surface its summary.
+	for _, summary := range job.results {
+		if summary.Network == cidr {
+			h.error(w, http.StatusInternalServerError, orDefault(summary.Error, "scan did not run"))
+			return
+		}
+	}
+	h.error(w, http.StatusInternalServerError, "scan produced no result for "+cidr)
+}
+
+func orDefault(s, def string) string {
+	if s != "" {
+		return s
+	}
+	return def
+}
+
+// respondScanAll builds the legacy scan-all response from a finished job's
+// buffered per-network outcomes.
+func (h *Handler) respondScanAll(w http.ResponseWriter, job *scanJob) {
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+
+	if job.lockErr != nil {
+		h.error(w, http.StatusConflict, "could not start scan: "+job.lockErr.Error())
+		return
+	}
+	switch job.status {
+	case statusDone:
+	case statusCancelled:
+		h.error(w, http.StatusConflict, "scan was cancelled before it completed")
+		return
+	case statusFailed:
+		h.error(w, http.StatusInternalServerError, orDefault(job.err, "scan failed"))
+		return
+	default:
+		h.error(w, http.StatusInternalServerError, "scan did not finish")
+		return
+	}
+
+	result := scanAllResult{
+		Networks:     append([]networkScanSummary(nil), job.results...),
+		NetworkCount: len(job.networks),
+		Timestamp:    job.startedAt,
+	}
+	for _, summary := range result.Networks {
+		if summary.Status == "scanned" {
+			result.ScannedCount++
+		}
+		result.DeviceCount += summary.DeviceCount
+	}
+	// Only a request where nothing at all could be scanned counts as a failure.
+	result.Success = result.ScannedCount > 0
 	h.success(w, result)
 }
 
@@ -451,106 +597,6 @@ type scanAllResult struct {
 	ScannedCount int                  `json:"scanned_count"`
 	DeviceCount  int                  `json:"device_count"`
 	Timestamp    time.Time            `json:"timestamp"`
-}
-
-// scanAllNetworks scans every detected network. A network that is rate limited
-// or fails is reported in the response rather than failing the whole request,
-// so one bad interface cannot mask results from the others.
-func (h *Handler) scanAllNetworks(w http.ResponseWriter, r *http.Request) {
-	detected, err := network.DetectNetworks()
-	if err != nil {
-		h.error(w, http.StatusInternalServerError, "failed to detect networks: "+err.Error())
-		return
-	}
-	detected = uniqueNetworks(network.WithConfigured(detected, h.networkFilter()))
-	if len(detected) == 0 {
-		h.error(w, http.StatusNotFound, "no networks detected")
-		return
-	}
-
-	// Tell the webhooks what this scan changed, once it is over (see
-	// handleScan for why this waits until the request is accepted).
-	defer notify.Begin(h.store).Finish()
-
-	result := scanAllResult{
-		Networks:     make([]networkScanSummary, 0, len(detected)),
-		NetworkCount: len(detected),
-		Timestamp:    time.Now(),
-	}
-
-	// The networks that actually completed, for the ARP-table pass below.
-	var scannedCIDRs []string
-
-	for _, n := range detected {
-		summary := networkScanSummary{Network: n.CIDR}
-
-		lastScan := h.store.GetLastScan(n.CIDR)
-		if canScan, waitTime := h.scanner.CheckRateLimit(lastScan); !canScan {
-			summary.Status = "skipped"
-			summary.Error = "rate limited, wait " + waitTime.Round(time.Second).String()
-			result.Networks = append(result.Networks, summary)
-			continue
-		}
-
-		scan, err := h.scanNetwork(r.Context(), n.CIDR)
-		if err != nil {
-			summary.Status = "failed"
-			summary.Error = err.Error()
-			result.Networks = append(result.Networks, summary)
-			continue
-		}
-
-		summary.Status = "scanned"
-		summary.DeviceCount = scan.DeviceCount
-		summary.Duration = scan.Duration
-		result.Networks = append(result.Networks, summary)
-		result.ScannedCount++
-		result.DeviceCount += scan.DeviceCount
-		scannedCIDRs = append(scannedCIDRs, n.CIDR)
-	}
-
-	// Supplemental sources, once for the whole request. IPv6 neighbors (an IPv6
-	// subnet cannot be swept) enrich devices by MAC rather than being listed per
-	// address, so they go through MergeIPv6Neighbors. mDNS announcements merge as
-	// an ordinary secondary source.
-	// The ARP table holds devices this machine has spoken to that did not answer
-	// nmap's ARP probe during the sweep, which is ordinary for hardware that
-	// sleeps. Restricted to the networks just scanned so container bridges and
-	// VPN peers cannot appear as LAN devices.
-	if arp := h.scanner.DiscoverARP(r.Context(), scannedCIDRs); len(arp) > 0 {
-		if err := h.store.MergeSupplemental(arp); err == nil {
-			result.Networks = append(result.Networks, networkScanSummary{
-				Network: "ARP table", Status: "scanned", DeviceCount: len(arp),
-			})
-			result.ScannedCount++
-		}
-	}
-	// An IPv6 network in the list was already scanned through the neighbour
-	// table, so running the neighbour pass again would count its devices twice.
-	if !network.HasIPv6Network(scannedCIDRs) {
-		if ipv6 := h.scanner.DiscoverIPv6(r.Context()); len(ipv6) > 0 {
-			if err := h.store.MergeIPv6Neighbors(ipv6); err == nil {
-				result.Networks = append(result.Networks, networkScanSummary{
-					Network: "IPv6 neighbors", Status: "scanned", DeviceCount: len(ipv6),
-				})
-				result.ScannedCount++
-				result.DeviceCount += len(ipv6)
-			}
-		}
-	}
-	if mdns := h.scanner.DiscoverMDNS(r.Context()); len(mdns) > 0 {
-		if err := h.store.MergeSupplemental(mdns); err == nil {
-			result.Networks = append(result.Networks, networkScanSummary{
-				Network: "mDNS", Status: "scanned", DeviceCount: len(mdns),
-			})
-			result.ScannedCount++
-			result.DeviceCount += len(mdns)
-		}
-	}
-
-	// Only a request where nothing at all could be scanned counts as a failure.
-	result.Success = result.ScannedCount > 0
-	h.success(w, result)
 }
 
 // resolveScanTargets turns the network parameter into the list of networks to
@@ -583,6 +629,10 @@ func (h *Handler) resolveScanTargets(cidr string) ([]string, error) {
 // background and returns immediately. Scanning a large network takes minutes,
 // so the UI starts a job and polls /api/scan/progress rather than holding a
 // request open for the duration.
+//
+// At most one scan runs at a time. A second start while one is running attaches
+// to that job and receives the same progress snapshot, so two concurrent
+// requests can never become two writers of the device list.
 func (h *Handler) handleScanStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		h.error(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -608,7 +658,8 @@ func (h *Handler) handleScanStart(w http.ResponseWriter, r *http.Request) {
 		// A scan is already running, most often the background scanner. Rather
 		// than rejecting the user's click with a 409, attach to that scan and
 		// adopt it as user-initiated so the progress overlay follows it and the
-		// user gets the fresh results it is already producing.
+		// user gets the fresh results it is already producing. Both callers
+		// observe one job and one commit.
 		h.job.adopt()
 		h.success(w, h.job.snapshot())
 		return
@@ -637,6 +688,13 @@ func (h *Handler) handleScanProgress(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleScanCancel handles POST /api/scan/cancel.
+//
+// The accept/conflict decision and the status change happen atomically inside
+// requestCancel. If the job is still in its running phases the response is a
+// guaranteed cancellation: progress already reads "cancelled" by the time this
+// returns, so the panel cannot keep showing a running scan that later jumps to
+// done. If the job has already finished (done, failed or already cancelled), the
+// request is refused with 409 Conflict instead of pretending to cancel it.
 func (h *Handler) handleScanCancel(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		h.error(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -647,12 +705,11 @@ func (h *Handler) handleScanCancel(w http.ResponseWriter, r *http.Request) {
 	job := h.job
 	h.jobMu.Unlock()
 
-	if job == nil || !job.isRunning() {
+	if job == nil || !job.requestCancel() {
 		h.error(w, http.StatusConflict, "no scan is running")
 		return
 	}
 
-	job.cancel()
 	h.success(w, map[string]string{"message": "scan cancelled"})
 }
 
@@ -1098,30 +1155,6 @@ func (h *Handler) handleReport(w http.ResponseWriter, r *http.Request) {
 	data := report.NewData(h.store.GetDevices(), h.store.GetStats(), networkCount, time.Now())
 	data.Lang = i18n.FromRequest(r)
 	_ = report.Render(w, data)
-}
-
-// scanNetwork scans a single network and merges the results into storage.
-func (h *Handler) scanNetwork(ctx context.Context, cidr string) (*types.ScanResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-
-	result, err := h.scanner.Scan(ctx, cidr)
-	if err != nil {
-		return nil, err
-	}
-	if !result.Success {
-		return nil, errors.New(result.Error)
-	}
-
-	if err := h.store.MergeScan(cidr, result.Devices); err != nil {
-		return nil, errors.New("failed to save devices")
-	}
-	h.store.SetLastScan(cidr, time.Now())
-	// Remember how long this took so the next scan of the same network can show
-	// a progress estimate based on real measured time.
-	h.store.SetLastDuration(cidr, result.Duration)
-
-	return result, nil
 }
 
 // handleTailscale handles GET /api/tailscale
