@@ -18,8 +18,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -197,5 +202,101 @@ func TestDescribe_RequiresFingerprintAndInstance(t *testing.T) {
 	}
 	if _, err := Describe(in, "", "x", ""); err == nil {
 		t.Error("a missing instance should fail with named instances")
+	}
+}
+
+// sharedRefreshInstances is a registry client group, as the multi-instance
+// config produces, where every instance shares one token_command and starts on
+// the same expired token. It returns the instances and the number of times the
+// command ran, read from the file the command appends to.
+func sharedRefreshInstances(t *testing.T, serverURL string, n int) (grafana.Instances, func() int) {
+	t.Helper()
+	names := []string{"eu-prod", "us-prod", "ap-prod", "eu-stage", "us-stage", "eu-dev", "us-dev", "sandbox"}[:n]
+	dir := t.TempDir()
+	command := "sleep 0.05; printf x >> '" + filepath.Join(dir, "runs") + "'; echo fresh-token"
+	var b strings.Builder
+	fmt.Fprintf(&b, `{"token_command":%q,"instances":{`, command)
+	for i, name := range names {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `%q:{"url":%q,"token":"expired","logs_datasource_uid":"l","metrics_datasource_uid":"m"}`,
+			name, serverURL+"/"+name)
+	}
+	b.WriteString("}}")
+	path := filepath.Join(t.TempDir(), "cfg.json")
+	if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := grafana.LoadRegistry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := func() int {
+		data, err := os.ReadFile(filepath.Join(dir, "runs"))
+		if os.IsNotExist(err) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(data)
+	}
+	return grafana.RegistryInstances(reg, grafana.DefaultUserAgent), runs
+}
+
+// alertServer accepts fresh-token and answers each instance with one alert; a
+// request without it 401s.
+func alertServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fresh-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		inst := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")[0]
+		fmt.Fprintf(w, `[{"fingerprint":%q,"status":{"state":"active"},"labels":{"alertname":"X","namespace":%q}}]`, inst+"-fp", inst)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// Several callers run a batch at once and all hit the expired token together:
+// the command must not run once per caller. Once it finishes, the new token
+// serves every caller and every later request.
+func TestList_ConcurrentBatchesShareOneRefresh(t *testing.T) {
+	const n = 8
+	srv := alertServer(t)
+	in, runs := sharedRefreshInstances(t, srv.URL, n)
+
+	const callers = 4
+	var wg sync.WaitGroup
+	results := make([]Result, callers)
+	errs := make([]error, callers)
+	for i := range callers {
+		wg.Go(func() {
+			results[i], errs[i] = List(in, "", grafana.AlertFilter{}, DefaultLimit)
+		})
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d: %v", i, err)
+		}
+		if len(results[i].Alerts) != n {
+			t.Errorf("caller %d: want %d alerts, got %d", i, n, len(results[i].Alerts))
+		}
+	}
+	if got := runs(); got != 1 {
+		t.Errorf("expected one refresh across %d concurrent batches, ran %d times", callers, got)
+	}
+
+	// A later batch reuses the token without any refresh.
+	if _, err := List(in, "", grafana.AlertFilter{}, DefaultLimit); err != nil {
+		t.Fatal(err)
+	}
+	if got := runs(); got != 1 {
+		t.Errorf("a later batch should reuse the token, ran the command %d times", got)
 	}
 }

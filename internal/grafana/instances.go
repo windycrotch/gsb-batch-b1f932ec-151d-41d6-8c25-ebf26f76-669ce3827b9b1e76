@@ -46,9 +46,15 @@ func SingleInstance(q Querier) Instances {
 // RegistryInstances serves the registry's instances. Each client is created on
 // first use and kept, so a token refreshed after a 401 serves later calls too.
 // Each client sends userAgent.
+//
+// Instances that share a token_command share one TokenRefresher: their tokens
+// expire together, and without it every instance in a batch query would run the
+// same command on its own 401. One refresh then serves the whole batch. An
+// instance whose token still works is untouched until a refresh succeeds.
 func RegistryInstances(reg *Registry, userAgent string) Instances {
 	var mu sync.Mutex
 	clients := map[string]*Client{}
+	refreshers := map[string]*TokenRefresher{}
 	names := reg.InstanceNames()
 	return Instances{Names: names, Get: func(name string) (Querier, error) {
 		if name == "" {
@@ -64,6 +70,14 @@ func RegistryInstances(reg *Registry, userAgent string) Instances {
 			return nil, err
 		}
 		c := NewClientFromInstance(inst, userAgent)
+		if inst.TokenCommand != "" {
+			r, ok := refreshers[inst.TokenCommand]
+			if !ok {
+				r = NewTokenRefresher(inst.TokenCommand)
+				refreshers[inst.TokenCommand] = r
+			}
+			c.refresher = r
+		}
 		clients[name] = c
 		return c, nil
 	}}

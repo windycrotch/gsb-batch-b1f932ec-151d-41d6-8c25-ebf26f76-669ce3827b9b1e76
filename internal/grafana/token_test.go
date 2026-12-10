@@ -106,8 +106,8 @@ func TestTokenCommand_RefreshesOn401AndRetries(t *testing.T) {
 	if seen[1] != "Bearer fresh-token" {
 		t.Errorf("retry should carry the refreshed token, got %q", seen[1])
 	}
-	if c.Token != "fresh-token" {
-		t.Errorf("refreshed token should be stored on the client, got %q", c.Token)
+	if token := c.currentToken(); token != "fresh-token" {
+		t.Errorf("refreshed token should be stored on the client, got %q", token)
 	}
 }
 
@@ -228,6 +228,7 @@ func TestTokenCommand_StderrOnlyWhenItFails(t *testing.T) {
 
 	for _, command := range []string{"echo 'no credentials' >&2; exit 3", "echo 'no credentials' >&2"} {
 		stderr.Reset()
+		// This client has no shared refresher, so its token is the plain field.
 		c.Token, c.TokenCommand = "bad", command
 		if _, err := c.QueryMetricsInstant("up", ""); err == nil {
 			t.Fatalf("%q: want an error", command)
@@ -308,7 +309,7 @@ func TestTokenCommand_ConcurrentRefreshRunsCommandOnce(t *testing.T) {
 			t.Errorf("unexpected Authorization header %q", h)
 		}
 	}
-	if c.Token != "fresh-token" {
-		t.Errorf("expected the refreshed token to stick, got %q", c.Token)
+	if token := c.currentToken(); token != "fresh-token" {
+		t.Errorf("expected the refreshed token to stick, got %q", token)
 	}
 }

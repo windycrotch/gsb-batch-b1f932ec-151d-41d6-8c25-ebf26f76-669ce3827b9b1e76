@@ -94,7 +94,7 @@ A long-running MCP server outlives most tokens. Rather than fail every call afte
 
 On a `401`, `gq` runs the command via `sh -c`, takes its trimmed stdout as the new token, and retries the request once. If the retry also fails, the error surfaces normally — the command runs once per failure, never in a loop. A non-zero exit or empty output is reported as an error, so a broken auth helper says so rather than looking like a Grafana outage. When the command fails, its stderr goes to `gq`'s own stderr (your terminal, or the MCP client's log), never into the error message: an auth helper may print secrets, and MCP errors reach the agent. A successful run drops it, so warnings a helper prints every time stay out of `gq`'s output.
 
-Concurrent calls that all hit an expired token refresh once between them, not once each.
+Concurrent calls that all hit an expired token refresh once between them, not once each. The same holds across instances: those that share a `token_command` share its refresh, so one `gq alerts` across several instances whose token expires together runs the command once and then queries them all with the new token. If that shared refresh fails, only the instances reusing the stale token report the failure — instances that still answer return their alerts.
 
 `token_command` is a config-file field. It does not apply to cookie auth, where the cookie is what was rejected and a new token could not help.
 

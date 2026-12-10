@@ -69,15 +69,22 @@ type Client struct {
 	// Token is a Grafana service account or API token for Bearer auth.
 	//
 	// Set it at construction. Once the Client is in use, TokenCommand may
-	// replace it from another goroutine — read it through currentToken, which
-	// takes tokenMu, rather than touching the field directly.
+	// replace it from another goroutine — read it through currentToken, rather
+	// than touching the field directly. In a registry group the refreshed value
+	// lives in the shared refresher, not here.
 	Token string
 	// TokenCommand is an optional shell command run via sh -c on 401 to obtain
-	// a fresh token. Its stdout (trimmed) replaces Token and the request is
-	// retried once. Read-only after construction.
+	// a fresh token. Its stdout (trimmed) becomes the token in force and the
+	// request is retried once. Read-only after construction.
 	TokenCommand string
-	// tokenMu guards Token and serialises TokenCommand execution, so that a
-	// burst of concurrent 401s refreshes once instead of once per request.
+	// refresher holds the refreshed token and coalesces refreshes across the
+	// registry clients sharing this command. Nil means this client stands
+	// alone: it keeps its token in Token, guarded by tokenMu. Until a shared
+	// refresh succeeds, currentToken falls back to Token.
+	refresher *TokenRefresher
+	// tokenMu guards Token and serialises TokenCommand execution of a Client
+	// without a shared refresher, so that a burst of concurrent 401s refreshes
+	// once instead of once per request.
 	tokenMu sync.Mutex
 	// LogsDatasourceUID is the Grafana datasource UID for VictoriaLogs.
 	LogsDatasourceUID string
@@ -192,6 +199,12 @@ func (c *Client) do(method, endpoint string, body io.Reader, contentType string)
 
 // currentToken returns the token in effect right now.
 func (c *Client) currentToken() string {
+	if c.refresher != nil {
+		if token, ok := c.refresher.Token(); ok {
+			return token
+		}
+		return c.Token // no refresh yet: use the token this client started with
+	}
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
 	return c.Token
@@ -201,14 +214,18 @@ func (c *Client) currentToken() string {
 //
 // stale is the token the server just rejected. If another goroutine has already
 // replaced it, that newer token is returned without running the command again —
-// so N concurrent 401s cost one refresh, not N.
+// so N concurrent 401s cost one refresh, not N. A client in a registry group
+// shares that refreshing with its siblings through the common refresher.
 func (c *Client) refreshToken(stale string) (string, error) {
+	if c.refresher != nil {
+		return c.refresher.Refresh(stale, c.BaseURL)
+	}
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
 	if c.Token != stale {
 		return c.Token, nil
 	}
-	token, err := c.runTokenCommand()
+	token, err := runTokenCommand(c.TokenCommand, c.BaseURL)
 	if err != nil {
 		return "", err
 	}
@@ -237,20 +254,22 @@ func (c *Client) doOnce(method, endpoint string, body io.Reader, contentType, to
 	return c.httpClient().Do(req)
 }
 
-// runTokenCommand executes TokenCommand via sh -c and returns trimmed stdout.
-// Callers must hold tokenMu.
+// runTokenCommand executes a token_command via sh -c and returns trimmed
+// stdout.
 //
-// {url} is substituted here rather than at config load, so it works the same
-// whether the command came from a single-instance config, a per-instance
-// override, or a registry-level default — one rule to document, one to test.
+// {url} is substituted with baseURL here rather than at config load, so it
+// works the same whether the command came from a single-instance config, a
+// per-instance override, or a registry-level default — one rule to document,
+// one to test. For a registry group the triggering client's URL is used: the
+// command is shared because the helper mints one token for the whole group.
 //
 // When the command fails, its stderr goes to gq's own stderr (the terminal for
 // the CLI, the client's log for `gq mcp`), never into the error: an auth helper
 // may print secrets, and in MCP mode errors reach the agent and its model
 // provider. A successful run drops it, so warnings a helper prints on every run
 // stay out of gq's output.
-func (c *Client) runTokenCommand() (string, error) {
-	command := strings.ReplaceAll(c.TokenCommand, "{url}", c.BaseURL)
+func runTokenCommand(command, baseURL string) (string, error) {
+	command = strings.ReplaceAll(command, "{url}", baseURL)
 	cmd := exec.Command("sh", "-c", command) //nolint:gosec // user-supplied config
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
