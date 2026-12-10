@@ -351,8 +351,8 @@ func withWorkingDir(dir string) runOption {
 }
 
 // withConfig seeds the config file the server starts with (e.g.
-// map[string]any{"read_only": "prod"}), which also decides which tools are
-// registered. Repeated withConfig options merge, later values winning per key.
+// map[string]any{"read_only": "prod"}). Repeated withConfig options merge,
+// later values winning per key.
 func withConfig(values map[string]any) runOption {
 	return func(rc *runConfig) {
 		if rc.configValues == nil {
@@ -364,8 +364,7 @@ func withConfig(values map[string]any) runOption {
 
 // withConfigAfterStart rewrites the config file once the server is running,
 // for behavior driven by a config change the per-request reload picks up
-// after tool registration has already happened (e.g. read_only=all refusing a
-// call to a tool it would never have registered).
+// after startup (e.g. read_only=all refusing a write-tool call mid-session).
 func withConfigAfterStart(values map[string]any) runOption {
 	return func(rc *runConfig) {
 		if rc.configAfterStart == nil {

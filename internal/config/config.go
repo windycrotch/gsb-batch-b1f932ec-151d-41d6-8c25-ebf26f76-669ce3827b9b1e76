@@ -415,6 +415,13 @@ func GetConfigFile(dir string) string {
 	return filepath.Join(dir, ConfigFileName)
 }
 
+// GetEffectiveConfigDir resolves the config directory Load would use for the
+// given flag set. Exported so callers that watch the config file (e.g.
+// common.App's load cache) stat the same file Load reads.
+func GetEffectiveConfigDir(flags *pflag.FlagSet) string {
+	return getEffectiveConfigDir(flags)
+}
+
 // getEffectiveConfigDir resolves the config directory from the --config-dir
 // flag, then TIGER_CONFIG_DIR, then the default location.
 func getEffectiveConfigDir(flags *pflag.FlagSet) string {

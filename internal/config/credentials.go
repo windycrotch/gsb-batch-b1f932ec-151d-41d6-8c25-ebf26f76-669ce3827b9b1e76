@@ -1,0 +1,189 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/zalando/go-keyring"
+	"golang.org/x/oauth2"
+)
+
+// Keyring parameters
+const (
+	// KeyringServiceName is the service name for all Tiger CLI keyring
+	// entries (stored credentials here, saved service passwords in
+	// internal/common).
+	KeyringServiceName = "tiger-cli"
+
+	keyringUsername = "credentials"
+)
+
+// storedCredentials represents the JSON structure for stored credentials.
+// Exactly one of APIKey (PAT) or OAuth (PKCE) is populated per login.
+type storedCredentials struct {
+	APIKey    string        `json:"api_key,omitempty"`
+	OAuth     *oauth2.Token `json:"oauth,omitempty"`
+	ProjectID string        `json:"project_id"`
+}
+
+// Credentials is the resolved form of what's in keyring/file. Exactly one of
+// APIKey (PAT) or OAuth (PKCE) is populated.
+type Credentials struct {
+	APIKey    string
+	OAuth     *oauth2.Token
+	ProjectID string
+}
+
+func (c *Config) credentialsFileName() string {
+	return fmt.Sprintf("%s/credentials", c.ConfigDir)
+}
+
+// StoreCredentials stores a PAT credential.
+func (c *Config) StoreCredentials(apiKey, projectID string) error {
+	return c.storeCredentials(storedCredentials{
+		APIKey:    apiKey,
+		ProjectID: projectID,
+	})
+}
+
+// StoreOAuthCredentials stores an OAuth token (access + refresh + expiry) and
+// project ID. Use this for the PKCE login path; use StoreCredentials for PAT.
+func (c *Config) StoreOAuthCredentials(token *oauth2.Token, projectID string) error {
+	if token == nil {
+		return fmt.Errorf("oauth token must not be nil")
+	}
+	return c.storeCredentials(storedCredentials{
+		OAuth:     token,
+		ProjectID: projectID,
+	})
+}
+
+// storeCredentialsToFile stores credentials in the config dir's fallback file,
+// bypassing the keyring. Only the file-fallback tests call it directly; normal
+// storage goes through StoreCredentials, which tries the keyring first.
+func (c *Config) storeCredentialsToFile(apiKey, projectID string) error {
+	creds := storedCredentials{
+		APIKey:    apiKey,
+		ProjectID: projectID,
+	}
+
+	credentialsJSON, err := json.Marshal(creds)
+	if err != nil {
+		return fmt.Errorf("failed to marshal credentials: %w", err)
+	}
+
+	return c.storeToFile(string(credentialsJSON))
+}
+
+func (c *Config) storeCredentials(creds storedCredentials) error {
+	credentialsJSON, err := json.Marshal(creds)
+	if err != nil {
+		return fmt.Errorf("failed to marshal credentials: %w", err)
+	}
+
+	if err := storeToKeyring(string(credentialsJSON)); err == nil {
+		return nil
+	}
+	return c.storeToFile(string(credentialsJSON))
+}
+
+func storeToKeyring(credentials string) error {
+	return keyring.Set(KeyringServiceName, keyringUsername, credentials)
+}
+
+// storeToFile stores credentials to ~/.config/tiger/credentials with restricted permissions
+func (c *Config) storeToFile(credentials string) error {
+	credentialsFile := c.credentialsFileName()
+	if err := os.MkdirAll(filepath.Dir(credentialsFile), 0o755); err != nil {
+		return fmt.Errorf("failed to create config directory: %w", err)
+	}
+
+	file, err := os.OpenFile(credentialsFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to create credentials file: %w", err)
+	}
+	defer file.Close()
+
+	if _, err := file.WriteString(credentials); err != nil {
+		return fmt.Errorf("failed to write credentials to file: %w", err)
+	}
+
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close file: %w", err)
+	}
+
+	return nil
+}
+
+var ErrNotLoggedIn = errors.New("not logged in")
+
+func (c *Config) GetStoredCredentials() (*Credentials, error) {
+	raw, err := c.loadCredentialsBlob()
+	if err != nil {
+		return nil, err
+	}
+
+	var stored storedCredentials
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return nil, fmt.Errorf("failed to parse credentials: %w", err)
+	}
+	if stored.ProjectID == "" {
+		return nil, fmt.Errorf("project ID not found in stored credentials")
+	}
+
+	switch {
+	case stored.OAuth != nil && stored.OAuth.AccessToken != "":
+		return &Credentials{OAuth: stored.OAuth, ProjectID: stored.ProjectID}, nil
+	case stored.APIKey != "":
+		return &Credentials{APIKey: stored.APIKey, ProjectID: stored.ProjectID}, nil
+	default:
+		return nil, fmt.Errorf("stored credentials have neither API key nor OAuth token")
+	}
+}
+
+// loadCredentialsBlob returns the raw JSON blob from keyring or file fallback.
+func (c *Config) loadCredentialsBlob() (string, error) {
+	if blob, err := keyring.Get(KeyringServiceName, keyringUsername); err == nil {
+		if blob == "" {
+			return "", ErrNotLoggedIn
+		}
+		return blob, nil
+	}
+
+	credentialsFile := c.credentialsFileName()
+	data, err := os.ReadFile(credentialsFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", ErrNotLoggedIn
+		}
+		return "", fmt.Errorf("failed to read credentials file: %w", err)
+	}
+	if len(data) == 0 {
+		return "", ErrNotLoggedIn
+	}
+	return string(data), nil
+}
+
+// RemoveCredentials removes stored credentials from keyring and file fallback
+func (c *Config) RemoveCredentials() error {
+	// Remove from keyring (ignore errors as it might not exist)
+	removeCredentialsFromKeyring()
+	return c.removeCredentialsFile()
+}
+
+// removeCredentialsFromKeyring removes credentials from keyring (test helper)
+func removeCredentialsFromKeyring() {
+	keyring.Delete(KeyringServiceName, keyringUsername)
+}
+
+// removeCredentialsFile removes credentials file
+func (c *Config) removeCredentialsFile() error {
+	credentialsFile := c.credentialsFileName()
+	if err := os.Remove(credentialsFile); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove credentials file: %w", err)
+	}
+	return nil
+}

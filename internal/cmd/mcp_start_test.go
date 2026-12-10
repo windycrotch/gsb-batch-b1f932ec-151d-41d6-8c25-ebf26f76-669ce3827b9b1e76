@@ -55,28 +55,13 @@ ERROR server run cancelled error="context canceled"
 			wantErr: `unknown command "bogus" for "tiger mcp start stdio"`,
 		},
 		{
-			// Read-only mode removes capabilities, so each skipped write tool
-			// is logged: a client that can't find a tool it expected can see
-			// why. The read tools stay registered and are not logged.
-			name: "read-only mode skips write tools",
-			args: []string{"mcp", "start"},
-			opts: append(noDocsProxy(map[string]any{"read_only": true}), withContext(cancelled)),
-			wantStderr: matchLog(docsDisabledLog + `INFO Skipping write tool in read-only mode tool=service_create
-INFO Skipping write tool in read-only mode tool=service_fork
-INFO Skipping write tool in read-only mode tool=service_update_password
-INFO Skipping write tool in read-only mode tool=service_start
-INFO Skipping write tool in read-only mode tool=service_stop
-INFO Skipping write tool in read-only mode tool=service_resize
-INFO Skipping write tool in read-only mode tool=service_rename
-INFO Skipping write tool in read-only mode tool=service_delete
-INFO Skipping write tool in read-only mode tool=branch_create
-INFO Skipping write tool in read-only mode tool=branch_delete
-INFO Skipping write tool in read-only mode tool=branch_start
-INFO Skipping write tool in read-only mode tool=branch_stop
-INFO Skipping write tool in read-only mode tool=branch_resize
-INFO Skipping write tool in read-only mode tool=branch_rename
-INFO Skipping write tool in read-only mode tool=branch_update_password
-` + stdioLog),
+			// Read-only mode no longer changes what startup logs: the full
+			// tool set is always registered, and the policy middleware hides
+			// the write tools per request instead.
+			name:       "read-only mode starts like read-write",
+			args:       []string{"mcp", "start"},
+			opts:       append(noDocsProxy(map[string]any{"read_only": true}), withContext(cancelled)),
+			wantStderr: matchLog(docsDisabledLog + stdioLog),
 		},
 	})
 }

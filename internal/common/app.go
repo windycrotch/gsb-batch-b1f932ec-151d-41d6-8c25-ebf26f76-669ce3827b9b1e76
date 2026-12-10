@@ -2,7 +2,10 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"sync"
 
 	"github.com/spf13/pflag"
@@ -34,7 +37,12 @@ type App struct {
 	projectID     string
 	clientErr     error         // returned by GetClient/GetAll when client is nil
 	clientFactory ClientFactory // nil in production; set in tests
-	lock          sync.RWMutex  // protects config, client, projectID, clientErr
+
+	// configFingerprint fingerprints the config file as of the last
+	// successful Load; see configFileFingerprint. Empty until the first one.
+	configFingerprint string
+
+	lock sync.RWMutex // protects config, client, projectID, clientErr, configFingerprint
 }
 
 // ClientFactory creates an API client from the loaded config. Tests use it to
@@ -59,19 +67,51 @@ func (a *App) SetFlags(flags *pflag.FlagSet) {
 // API client errors are stored and surfaced by GetClient/GetAll instead (the
 // returned client is simply nil), so commands that don't need the client still
 // run when the user isn't logged in.
+//
+// Re-parsing the config file is the dominant cost of a Load, and the MCP
+// server Loads once per request, so when the file hasn't changed since the
+// last successful Load (see configFileFingerprint) the parsed config is
+// reused. The client is always rebuilt, so credential changes — a login or
+// logout in another process — take effect even then.
 func (a *App) Load(ctx context.Context) (*config.Config, api.ClientWithResponsesInterface, string, error) {
 	a.lock.Lock()
 	defer a.lock.Unlock()
+
+	// Fingerprint before loading, so a change that lands during the load is
+	// caught by the next one.
+	fingerprint := configFileFingerprint(config.GetEffectiveConfigDir(a.flags))
+
+	if a.config != nil && fingerprint != "" && fingerprint == a.configFingerprint {
+		a.client, a.projectID, a.clientErr = a.newAPIClient(ctx, a.config)
+		return a.config, a.client, a.projectID, nil
+	}
 
 	cfg, err := config.Load(a.flags)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("failed to load config: %w", err)
 	}
 	a.config = cfg
+	a.configFingerprint = fingerprint
 
 	a.client, a.projectID, a.clientErr = a.newAPIClient(ctx, a.config)
 
 	return a.config, a.client, a.projectID, nil
+}
+
+// configFileFingerprint fingerprints the config file in dir by mtime and
+// size, so Load can tell a rewrite from the file it already parsed without
+// re-reading it. A missing file fingerprints as a constant, so its later
+// creation is noticed. Other stat errors return "", which never matches a
+// stored fingerprint and so forces a full load.
+func configFileFingerprint(dir string) string {
+	info, err := os.Stat(config.GetConfigFile(dir))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "missing"
+		}
+		return ""
+	}
+	return fmt.Sprintf("%x:%x", info.ModTime().UnixNano(), info.Size())
 }
 
 func (a *App) newAPIClient(ctx context.Context, cfg *config.Config) (api.ClientWithResponsesInterface, string, error) {
