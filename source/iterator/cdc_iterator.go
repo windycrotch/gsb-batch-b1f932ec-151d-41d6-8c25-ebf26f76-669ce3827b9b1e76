@@ -137,6 +137,16 @@ type CDCIterator struct {
 	fullWarned time.Time
 	// sampled rate-limits the per-poll multipart warnings.
 	sampled *zerolog.Logger
+
+	// Poll diagnostics, written only by the poll goroutine (or a synchronous
+	// step call in tests). They make the memory bound and the slow-poll
+	// behaviour observable without sampling the runtime heap: lastSettledBytes
+	// is the exact byte size of the settled candidate set the last poll
+	// staged, which never exceeds MaxSettledBytesPerPoll.
+	lastSettledBytes int64
+	lastDeferred     bool
+	lastPollDuration time.Duration
+	slowPollWarnings int
 }
 
 // NewCDCIterator starts change capture from state (S, E, R) and polls every
@@ -239,11 +249,16 @@ func (w *CDCIterator) Next(ctx context.Context) (opencdc.Record, error) {
 	}
 }
 
+// Stop signals the poll goroutine to stop and waits for it to close the buffer
+// and exit. After it returns there is no background goroutine left: every
+// SDK call the poll was in is cancelled through the tomb context, and every
+// response body it fetched was closed in deliver. It is safe to call twice.
 func (w *CDCIterator) Stop() {
 	if w.ticker != nil {
 		w.ticker.Stop()
 	}
 	w.tomb.Kill(errors.New("cdc iterator is stopped"))
+	w.tomb.Wait()
 }
 
 // State returns the current (S, E, R). Tests and the handoff use it.
@@ -252,6 +267,39 @@ func (w *CDCIterator) State() position.CDCV2 {
 		S:       w.s,
 		Early:   append([]position.EarlyEntry(nil), w.early...),
 		Tracked: append([]position.TrackedUpload(nil), w.r...),
+	}
+}
+
+// PollStats is a point-in-time snapshot of the change-capture poll diagnostics.
+// It is for tests and operational inspection: the fields are read-only views of
+// what the last poll did, never inputs to the delivery set.
+type PollStats struct {
+	// LastSettledBytes is the exact byte size of the settled candidates the
+	// last completed poll staged for delivery. The bound
+	// MaxSettledBytesPerPoll always holds, including when candidates were
+	// deferred to later polls.
+	LastSettledBytes int64
+	// LastDeferred says the last poll left settled candidates out for the byte
+	// budget. They stay above S and are delivered on later polls, never skipped.
+	LastDeferred bool
+	// LastPollDuration is the wall-clock duration of the last completed poll.
+	LastPollDuration time.Duration
+	// SlowPollWarnings counts the polls whose duration exceeded lookback; each
+	// one also emitted the s3.source.poll_slow warning. The warning never
+	// changes what the poll delivers.
+	SlowPollWarnings int
+}
+
+// Stats returns the current poll diagnostics. The fields are written by the
+// poll goroutine at the end of every poll, so a concurrent read is a
+// best-effort snapshot: it is for observability only and never feeds back into
+// a delivery decision.
+func (w *CDCIterator) Stats() PollStats {
+	return PollStats{
+		LastSettledBytes: w.lastSettledBytes,
+		LastDeferred:     w.lastDeferred,
+		LastPollDuration: w.lastPollDuration,
+		SlowPollWarnings: w.slowPollWarnings,
 	}
 }
 
@@ -355,6 +403,7 @@ func (w *CDCIterator) step(ctx context.Context, emit func(opencdc.Record) error)
 		return err
 	}
 	if d := w.cfg.Now().Sub(start); d > w.cfg.Lookback && w.cfg.Lookback > 0 {
+		w.slowPollWarnings++
 		w.log.Warn().Str("code", "s3.source.poll_slow").Dur("duration", d).Dur("lookback", w.cfg.Lookback).
 			Msg("a poll took longer than lookbackPeriod: delivery is still exact (the cut uses the first page's Date), but latency suffers; narrow the prefix or expire noncurrent versions")
 	}
@@ -403,6 +452,16 @@ func (w *CDCIterator) step(ctx context.Context, emit func(opencdc.Record) error)
 		}
 	}
 	w.warnEarlyWindowFull(plan.waiting)
+	// Diagnostics: the exact footprint of the settled set this poll staged,
+	// whether it left work for later polls, and the poll's wall-clock cost. The
+	// byte sum here is the same accounting the planner bounds the heap with.
+	var settledBytes int64
+	for _, c := range plan.settled {
+		settledBytes += c.bytes()
+	}
+	w.lastSettledBytes = settledBytes
+	w.lastDeferred = plan.deferred
+	w.lastPollDuration = w.cfg.Now().Sub(start)
 	return nil
 }
 

@@ -477,6 +477,14 @@ func TestNewS3Client_Proxy(t *testing.T) {
 				"HOME=" + t.TempDir(),
 				"PATH=" + os.Getenv("PATH"),
 			}
+			// The child gets a hand-built environment, so pass the temp
+			// directory through explicitly: without TMP/TEMP, testing.TempDir
+			// falls back to the system root, which is not writable on Windows.
+			for _, k := range []string{"TMP", "TEMP", "TMPDIR"} {
+				if v := os.Getenv(k); v != "" {
+					cmd.Env = append(cmd.Env, k+"="+v)
+				}
+			}
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("child failed: %v\n%s", err, out)
