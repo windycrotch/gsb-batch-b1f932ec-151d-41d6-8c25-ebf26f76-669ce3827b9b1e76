@@ -22,6 +22,7 @@ Available Commands:
   genkeys     Print commands to generate cryptographic keys
   help        Help about any command
   paseto      Encode and decode PASETO tokens
+  serve       Run an HTTP token verification service
   version     Print version information
 
 Flags:
@@ -366,6 +367,132 @@ Two deliberate exceptions:
   since build metadata is not a token result. It also accepts `-j`, which no
   other command does.
 - `--help` output is plain text in both modes.
+
+# HTTP verification service
+
+`jwt-cli serve` runs a long-lived HTTP service that verifies tokens submitted by
+other systems. It reuses the same cryptographic primitives as `decode` and
+`paseto decode` — real signature and authentication-tag verification, never a
+mock — and reports failures in a form a machine can branch on.
+
+```bash
+$ jwt-cli serve --addr 127.0.0.1:8080
+listening on http://127.0.0.1:8080
+```
+
+## Request
+
+`POST /verify` (or `POST /validate`) takes a JSON body:
+
+```json
+{
+  "token": "eyJhbGci...",
+  "family": "jwt",
+  "algorithm": "hs256",
+  "key": "my-32-byte-secret-key-for-hs256",
+  "validate_claims": true,
+  "clock_tolerance_seconds": 30
+}
+```
+
+| Field | Applies to | Meaning |
+| --- | --- | --- |
+| `token` | both | The encoded token. Required. |
+| `family` | both | `jwt` or `paseto`. Optional: inferred from `algorithm`, or from `version` plus `purpose`. |
+| `algorithm` | JWT | `hs256/384/512`, `rs256/384/512`, `es256/384/512`. |
+| `version` | PASETO | `v2`, `v3`, `v4`. |
+| `purpose` | PASETO | `local` or `public`. |
+| `key` | both | Key material. PEM or bare bytes for JWT and PASETO public; hex for PASETO local. |
+| `key_encoding` | both | `pem` (default, also `text`), `hex`, or `base64`. |
+| `validate_claims` | both | Enforce `exp`, `nbf` and (JWT) `iat`. Default `false`. |
+| `clock_tolerance_seconds` | both | Tolerance applied to both ends. Default `0`. Must not be negative. |
+
+A misspelled field is rejected rather than ignored, so `"validate_claim": true`
+cannot silently leave validation off.
+
+## Success
+
+```json
+HTTP/1.1 200 OK
+
+{ "success": true, "claims": { "email": "myemail@me.com" } }
+```
+
+A PASETO token carrying a footer reports it in an additional `footer` field.
+
+## Failure
+
+```json
+HTTP/1.1 422 Unprocessable Entity
+
+{
+  "success": false,
+  "error": { "code": "claim_expired", "message": "token has expired (exp 2025-01-01T00:00:00Z)" }
+}
+```
+
+The `code` is stable; the `message` is for humans. Branch on the code.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `invalid_request` | 400 | The request body is malformed, or the tolerance is negative. The token was not examined. |
+| `unsupported_algorithm` | 400 | The named algorithm, version or purpose is not supported. |
+| `token_malformed` | 400 | The token is not structurally a token of the named family. |
+| `key_unusable` | 422 | The key material could not be parsed. Affects this request only. |
+| `signature_invalid` | 422 | The signature or authentication tag did not verify. |
+| `claim_expired` | 422 | The signature verified, but `exp` has been reached. |
+| `claim_not_yet_valid` | 422 | The signature verified, but `nbf` has not been reached. |
+| `claim_unusable` | 422 | The signature verified, but a time claim is not a usable timestamp, or a JWT `iat` is in the future. |
+
+Two properties follow from the ordering of verification:
+
+- A claim error is only ever reported for a token whose signature or
+  authentication tag verified. A token with a bad signature and an expired `exp`
+  reports `signature_invalid`.
+- A key failure is reported before the token is examined, and is confined to the
+  request that supplied the key. One request's unusable key cannot affect
+  another's verification.
+
+## Time boundaries
+
+The JWT and PASETO paths use one implementation of the window rules, so they
+agree exactly:
+
+- `exp` is reached **at** `exp`: a token whose `exp` equals the current time is
+  expired.
+- `nbf` is valid **from** `nbf`: a token whose `nbf` equals the current time is
+  valid.
+- A tolerance widens **both** ends: `exp` may lie `tolerance` in the past, and
+  `nbf` may lie `tolerance` in the future.
+- A negative tolerance is refused (`invalid_request`), never applied as a
+  silent narrowing.
+- PASETO's `iat` is never checked. A JWT `iat` in the future is rejected as
+  `claim_unusable`, matching `decode`.
+
+These are the same bounds the `--validate-claims` and `--clock-skew` flags use,
+so a token accepted by `decode` is accepted by the service and vice versa.
+
+## Concurrency and shutdown
+
+The handler holds no mutable state: each request is verified from its own body,
+against keys supplied with it. Concurrent verifications of the same key do not
+interfere, and a key that fails to parse yields an error for that request alone.
+The service is designed for 200 concurrent verifications at P95 ≤ 50 ms and
+P99 ≤ 120 ms with resident memory under 256 MiB; request bodies are bounded at
+1 MiB to keep memory flat under load.
+
+On `SIGINT` or `SIGTERM` the service stops accepting new connections, waits for
+in-flight requests to finish (up to 30 s by default), and exits with status 0. A
+second signal terminates immediately. A bind failure or a drain that overruns its
+deadline exits non-zero.
+
+```bash
+# Bound the drain time
+$ jwt-cli serve --shutdown-timeout 10s
+
+# Structured logs on stderr
+$ jwt-cli serve --log-format json
+```
 
 # Shell Completion
 

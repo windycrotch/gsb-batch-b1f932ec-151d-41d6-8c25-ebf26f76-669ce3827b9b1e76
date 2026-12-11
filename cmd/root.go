@@ -93,6 +93,11 @@ func init() {
 
 	registerJWTCommands()
 	registerPasetoCommands()
+
+	// serve exposes the verification service. It is registered separately
+	// because it is a long-lived server rather than a one-shot token command.
+	registerServeFlags(serveCmd)
+	rootCmd.AddCommand(serveCmd)
 }
 
 // registerJWTCommands wires the JWT encode, decode and genkeys trees onto root.
