@@ -106,6 +106,9 @@ support page](https://github.com/xdp-project/xdp-project/blob/master/areas/drive
 * ✅ Observability via a web console, Elasticsearch logging (in development) and Prometheus metrics
 * ✅ IPv6 support and ability to mix IPv4 and IPv6 backends with either type of VIP.
 * ✅ Layer 3 traffic distribution with IP-in-IP, GRE, FOU and GUE support.
+* ✅ Snapshot-consistent console/metrics under reload, health churn and shutdown
+  (see [doc/status-consistency.md](doc/status-consistency.md), with a
+  reproducible stress harness in `acceptance/`)
 
 ## Quickstart
 

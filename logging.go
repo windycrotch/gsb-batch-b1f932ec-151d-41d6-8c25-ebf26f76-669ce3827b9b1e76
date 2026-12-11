@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"log/syslog"
 	"net/http"
 	"os"
 	//"runtime"
@@ -259,7 +258,13 @@ func (s *sink) _event(kind uint8, lev uint8, facility string, action string, eve
 
 	js, _ := json.Marshal(event)
 
-	s.e <- &ent{text: text, json: js, level: level, facility: facility, time: now, alert: alert}
+	// The sink channel is best-effort: dropping a log entry is
+	// preferable to stalling the health-check or reconcile loop when
+	// state is churning faster than the console can consume it.
+	select {
+	case s.e <- &ent{text: text, json: js, level: level, facility: facility, time: now, alert: alert}:
+	default:
+	}
 }
 
 func (s *sink) Get(start uint64) (h []entry) {
@@ -465,14 +470,10 @@ func payload(l ent) []byte {
 	case "teams":
 		js, _ := adaptiveCard(fmt.Sprintf("%s %s[%s]:", l.host, l.facility, level(l.level)), l.text)
 		return js
-	case "slack":
-		fallthrough
 	default:
 		js, _ := simpleMessage(fmt.Sprintf("%s %s[%s]: %s", l.host, l.facility, level(l.level), l.text))
 		return js
 	}
-
-	return nil
 }
 
 func deliver(dest string, js []byte) bool {
@@ -500,61 +501,6 @@ func webhookSink(url string, fail *atomic.Uint64) chan ent {
 			}
 		}
 	}()
-	return c
-}
-
-func syslogSink() chan ent {
-
-	s, err := syslog.New(syslog.LOG_WARNING|syslog.LOG_DAEMON, "")
-
-	if err != nil {
-		return nil
-	}
-
-	c := make(chan ent, 1000)
-
-	go func() {
-		// This is probably overkill, but remember hearing something about syslog blocking threads.
-		/*
-			orig := runtime.GOMAXPROCS(0)
-
-			runtime.GOMAXPROCS(orig + 1)
-
-			procs := runtime.GOMAXPROCS(0)
-
-			fmt.Println("procs", orig, procs)
-
-			runtime.LockOSThread()
-
-			defer func() {
-				runtime.UnlockOSThread()
-				defer runtime.GOMAXPROCS(orig)
-				defer fmt.Println("EXITING")
-			}()
-		*/
-
-		for e := range c {
-			switch e.level {
-			case EMERG:
-				err = s.Emerg(e.text)
-			case ALERT:
-				err = s.Alert(e.text)
-			case CRIT:
-				err = s.Crit(e.text)
-			case ERR:
-				err = s.Err(e.text)
-			case WARNING:
-				err = s.Warning(e.text)
-			case NOTICE:
-				err = s.Notice(e.text)
-			case INFO:
-				err = s.Info(e.text)
-			case DEBUG:
-				err = s.Debug(e.text)
-			}
-		}
-	}()
-
 	return c
 }
 

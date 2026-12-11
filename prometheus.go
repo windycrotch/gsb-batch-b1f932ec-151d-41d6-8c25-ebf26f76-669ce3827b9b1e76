@@ -21,15 +21,26 @@ package vc5
 import (
 	"fmt"
 	"net/netip"
+	"sort"
 	"strings"
 	"time"
 )
 
-func Prometheus(p string, services servicemap, summary Summary, vips map[netip.Addr]state) []string {
+func Prometheus(p string, view *View) []string {
+	if view == nil {
+		view = &View{}
+	}
+
+	services := view.Services
+	summary := view.Summary
+	vips := view.VIPs
 	r := []string{help(p)}
 
 	var defcon uint8
 
+	if view.Generation > 0 {
+		r = append(r, fmt.Sprintf(p+`_generation %d`, view.Generation))
+	}
 	r = append(r, fmt.Sprintf(p+`_uptime %d`, summary.Uptime))
 	r = append(r, fmt.Sprintf(p+`_defcon %d`, defcon))
 	r = append(r, fmt.Sprintf(p+`_latency %d`, summary.Latency))
@@ -55,11 +66,23 @@ func Prometheus(p string, services servicemap, summary Summary, vips map[netip.A
 		return "down"
 	}
 
-	now := time.Now()
+	now := view.At
+	if now.IsZero() {
+		now = time.Now()
+	}
 
-	for vip, s := range vips {
+	// Sort VIPs so the output is stable and cheap to diff.
+	vipList := make([]netip.Addr, 0, len(vips))
+	for vip := range vips {
+		vipList = append(vipList, vip)
+	}
+	sort.Slice(vipList, func(i, j int) bool { return vipList[i].Compare(vipList[j]) < 0 })
+
+	for _, vip := range vipList {
+		s := vips[vip]
 		r = metric(r, p+`_vip_status{vip="%s"} %d`, vip, zeroone(s.Up()))
-		r = metric(r, p+`_vip_status_duration{vip="%s",status="%s"} %d`, vip, updown(s.Up()), now.Sub(s.Time())/time.Second)
+		r = metric(r, p+`_vip_available{vip="%s"} %d`, vip, zeroone(s.Available()))
+		r = metric(r, p+`_vip_status_duration{vip="%s",status="%s"} %d`, vip, updown(s.Up()), durationSeconds(now, s.Time()))
 	}
 
 	for _, x := range services {
@@ -110,7 +133,8 @@ func metric(l []string, f string, a ...any) []string {
 }
 
 func help(p string) string {
-	return `# TYPE ` + p + `_uptime counter
+	return `# TYPE ` + p + `_generation gauge
+# TYPE ` + p + `_uptime counter
 # TYPE ` + p + `_defcon gauge
 # TYPE ` + p + `_latency gauge
 # TYPE ` + p + `_sessions gauge

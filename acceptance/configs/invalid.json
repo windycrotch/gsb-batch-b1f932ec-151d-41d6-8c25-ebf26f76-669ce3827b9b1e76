@@ -1,0 +1,15 @@
+{
+  "bgp": {},
+  "services": {
+    "10.9.0.0:80:tcp": {
+      "name": "invalid",
+      "description": "This configuration must be rejected: a service port of 0 is invalid",
+      "need": 1,
+      "reals": {
+        "10.8.0.0:0": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 }
+      },
+      "scheduler": "roundrobin",
+      "sticky": false
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "bgp": {},
+  "services": {
+    "10.9.0.0:80:tcp": {
+      "name": "acceptance-a",
+      "description": "Reduced backend set after a reload",
+      "need": 1,
+      "reals": {
+        "10.8.0.0:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.0.5:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 }
+      },
+      "scheduler": "roundrobin",
+      "sticky": false
+    },
+    "10.9.0.2:80:tcp": {
+      "name": "acceptance-d",
+      "description": "A brand new VIP introduced by the reload",
+      "need": 1,
+      "reals": {
+        "10.8.3.0:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.3.1:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 }
+      },
+      "scheduler": "roundrobin",
+      "sticky": false
+    }
+  }
+}

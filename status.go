@@ -19,7 +19,6 @@
 package vc5
 
 import (
-	"fmt"
 	"net/netip"
 	"sort"
 	"time"
@@ -61,13 +60,52 @@ type dest struct {
 	MAC        string     `json:"mac"`
 }
 
+// state is the (immutable once published) state of a VIP. There are
+// two distinct notions which the console and Prometheus output must
+// never conflate:
+//
+//   - available: every service sharing the VIP satisfies its
+//     availability condition (available >= required) according to the
+//     health checker. This is the condition which permits advertisement.
+//
+//   - up: the VIP is actually being advertised (present in the BGP
+//     RIB). It can only be true when the VIP is available, the data
+//     plane has accepted the corresponding configuration and the
+//     advertisement maturity delay (if any) has elapsed. When the VIP
+//     stops being available this is cleared immediately (there is no
+//     down-maturity delay), so a withdrawn VIP can never be reported
+//     as up.
 type state struct {
-	up   bool
-	time time.Time
+	up      bool      // currently advertised in the BGP RIB
+	avail   bool      // meets the service availability condition
+	time    time.Time // when "up" last changed
+	changed time.Time // when "avail" last changed
 }
 
 func (s *state) Up() bool        { return s.up }
 func (s *state) Time() time.Time { return s.time }
+
+func (s *state) Available() bool           { return s.avail }
+func (s *state) AvailableSince() time.Time { return s.changed }
+func (s *state) transition(up, avail bool, now time.Time) state {
+	out := *s
+	if out.avail != avail {
+		out.changed = now
+	}
+	// If we have no record at all then both timers start now.
+	if out.changed.IsZero() {
+		out.changed = now
+	}
+	if out.up != up {
+		out.time = now
+	}
+	if out.time.IsZero() {
+		out.time = now
+	}
+	out.up = up
+	out.avail = avail
+	return out
+}
 
 type Stats struct {
 	IngressOctets  uint64 `json:"ingress_octets"`
@@ -134,26 +172,61 @@ func (s *Stats) add(x Stats) {
 }
 
 type vipstats struct {
-	VIP   netip.Addr `json:"vip"`
-	Up    bool       `json:"up"`
-	Stats Stats      `json:"stats"`
-	For   uint64     `json:"for"`
+	VIP          netip.Addr `json:"vip"`
+	Up           bool       `json:"up"`
+	Available    bool       `json:"available"`
+	Stats        Stats      `json:"stats"`
+	For          uint64     `json:"for"`
+	AvailableFor uint64     `json:"available_for"`
 }
 
-func vipStatus(in servicemap, state map[netip.Addr]state) (out []vipstats) {
+func vipStatus(in servicemap, state map[netip.Addr]state, now time.Time) (out []vipstats) {
+	if now.IsZero() {
+		now = time.Now()
+	}
 
+	// Iterate over the union of VIPs known to the servicemap and the
+	// VIP state machine so that a VIP which has just been removed (and
+	// is therefore no longer advertised) is still rendered from the
+	// same snapshot rather than vanishing mid-request.
 	for vip, list := range in {
 		var stats Stats
 		for _, s := range list {
 			stats.add(s.Stats)
 		}
 
-		r, ok := state[vip]
-		if !ok {
-			r.time = time.Now()
+		r := state[vip]
+		if r.changed.IsZero() {
+			r.changed = now
+		}
+		if r.time.IsZero() {
+			r.time = now
 		}
 
-		out = append(out, vipstats{VIP: vip, Stats: stats, Up: r.up, For: uint64(time.Now().Sub(r.time) / time.Second)})
+		out = append(out, vipstats{
+			VIP:          vip,
+			Up:           r.up,
+			Available:    r.avail,
+			Stats:        stats,
+			For:          durationSeconds(now, r.time),
+			AvailableFor: durationSeconds(now, r.changed),
+		})
+	}
+
+	for vip, r := range state {
+		if _, ok := in[vip]; ok {
+			continue
+		}
+		if r.time.IsZero() {
+			r.time = now
+		}
+		out = append(out, vipstats{
+			VIP:          vip,
+			Up:           r.up,
+			Available:    r.avail,
+			For:          durationSeconds(now, r.time),
+			AvailableFor: durationSeconds(now, r.changed),
+		})
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -163,54 +236,13 @@ func vipStatus(in servicemap, state map[netip.Addr]state) (out []vipstats) {
 	return
 }
 
-func vipState(services []cue.Service, old map[netip.Addr]state, priorities map[netip.Addr]priority, logs Logger, mature bool) map[netip.Addr]state {
-	F := "vip"
-
-	rib := map[netip.Addr]bool{}
-	new := map[netip.Addr]state{}
-
-	for _, v := range cue.HealthyVIPs(services) {
-		rib[v] = true
+// durationSeconds converts a timestamp into whole seconds elapsed since
+// it; it clamps negative or zero values to zero.
+func durationSeconds(now, then time.Time) uint64 {
+	if then.IsZero() || now.Before(then) {
+		return 0
 	}
-
-	for _, v := range cue.AllVIPs(services) {
-
-		up, _ := rib[v]
-		severity := priorityToSeverity(priorities[v])
-
-		if o, ok := old[v]; ok {
-
-			if o.up != up {
-				new[v] = state{up: up, time: time.Now()}
-				text := fmt.Sprintf("VIP %s went %s", v, upDown(up))
-				if mature {
-					logs.Alert(severity, F, "state", KV{"service.ip": v, "service.state": upDown(up)}, text)
-				}
-			} else {
-				new[v] = o
-			}
-
-		} else {
-			new[v] = state{up: rib[v], time: time.Now()}
-			if mature {
-				logs.Event(DEBUG, F, "added", KV{"service.ip": v, "service.state": upDown(up)})
-			}
-		}
-
-		if mature {
-			logs.State(F, "state", KV{"service.ip": v, "service.state": upDown(up)})
-		}
-	}
-
-	for vip, _ := range old {
-		if _, exists := new[vip]; !exists {
-			if mature {
-				logs.Event(DEBUG, F, "removed", KV{"service.ip": vip})
-			}
-		}
-	}
-
-	return new
+	return uint64(now.Sub(then) / time.Second)
 }
 
 func upDown(b bool) string {
@@ -319,9 +351,9 @@ type Balancer interface {
 	Metrics() ([]string, []string)
 }
 
-func calculateRate(s Stats, o Stats) Stats {
+func calculateRateAt(s Stats, o Stats, now time.Time) Stats {
 
-	s.time = time.Now()
+	s.time = now
 
 	if o.time.Unix() != 0 {
 		diff := uint64(s.time.Sub(o.time) / time.Millisecond)
@@ -336,83 +368,6 @@ func calculateRate(s Stats, o Stats) Stats {
 	}
 
 	return s
-}
-
-func serviceStatus(config *Config, balancer Balancer, director *cue.Director, old map[Instance]Stats) (Summary, servicemap, map[Instance]Stats) {
-
-	var current uint32
-
-	stats := map[Instance]Stats{}
-	status := map[netip.Addr][]serv{}
-	summary, allstats := balancer.Stats()
-	//summary := balancer.Summary()
-
-	for _, svc := range director.Status() {
-		cnf, _ := config.Services[_Manifest(svc).Service()]
-		//key := serviceInstance(svc)
-		key := _Manifest(svc).Instance()
-		lbs := map[Destination]Stats{}
-
-		for k, v := range allstats {
-			if k.Service == key.Service {
-				lbs[k.Destination] = v
-			}
-		}
-
-		var sum Stats
-		for _, s := range lbs {
-			sum.add(s)
-		}
-
-		serv := serv{
-			Name:        cnf.Name,
-			Description: cnf.Description,
-			Address:     svc.Address,
-			Port:        svc.Port,
-			Protocol:    protocol(svc.Protocol),
-			Required:    svc.Required,
-			Available:   svc.Available(),
-			Up:          svc.Up,
-			For:         uint64(time.Now().Sub(svc.When) / time.Second),
-			Sticky:      svc.Sticky,
-			Scheduler:   svc.Scheduler,
-			Stats:       calculateRate(sum, old[key]),
-		}
-
-		for _, dst := range svc.Destinations {
-			foo := lbs[destination(dst)]
-
-			key := instance(svc, dst)
-			dest := dest{
-				Address:    dst.Address,
-				Port:       dst.Port,
-				Disabled:   dst.Disabled,
-				Up:         dst.Status.OK,
-				For:        uint64(time.Now().Sub(dst.Status.When) / time.Second),
-				Took:       uint64(dst.Status.Took / time.Millisecond),
-				Diagnostic: dst.Status.Diagnostic,
-				Weight:     dst.Weight,
-				Stats:      calculateRate(lbs[destination(dst)], old[key]),
-				MAC:        lbs[destination(dst)].MAC,
-			}
-
-			current += foo.Current
-			stats[key] = dest.Stats
-			serv.Destinations = append(serv.Destinations, dest)
-		}
-
-		stats[key] = serv.Stats
-
-		sort.SliceStable(serv.Destinations, func(i, j int) bool {
-			return serv.Destinations[i].Address.Compare(serv.Destinations[j].Address) < 0
-		})
-
-		status[svc.Address] = append(status[svc.Address], serv)
-	}
-
-	summary.Current = current
-
-	return summary, status, stats
 }
 
 func destination(d cue.Destination) Destination { return Destination{Address: d.Address, Port: d.Port} }

@@ -1,0 +1,11 @@
+# build artefacts
+/vc5
+/config.json
+/config.yaml
+/*.exe
+/*.test.exe
+/*.log
+/generated.json
+/generated-reload.json
+/acc*.json
+/*.heap

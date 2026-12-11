@@ -1,0 +1,42 @@
+{
+  "bgp": {},
+  "services": {
+    "10.9.0.0:80:tcp": {
+      "name": "acceptance-a",
+      "description": "Four backends, need=1",
+      "need": 1,
+      "reals": {
+        "10.8.0.0:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.0.1:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.0.2:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.0.3:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 }
+      },
+      "scheduler": "roundrobin",
+      "sticky": false
+    },
+    "10.9.0.1:80:tcp": {
+      "name": "acceptance-b",
+      "description": "Four backends, need=2",
+      "need": 2,
+      "reals": {
+        "10.8.1.0:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.1.1:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.1.2:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.1.3:80": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 }
+      },
+      "scheduler": "roundrobin",
+      "sticky": false
+    },
+    "10.9.0.1:81:tcp": {
+      "name": "acceptance-c",
+      "description": "Second service sharing VIP 10.9.0.1 - the VIP is only advertised when both are healthy",
+      "need": 1,
+      "reals": {
+        "10.8.2.0:81": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 },
+        "10.8.2.1:81": { "checks": [{"type": "syn"}], "disabled": false, "weight": 1 }
+      },
+      "scheduler": "roundrobin",
+      "sticky": false
+    }
+  }
+}

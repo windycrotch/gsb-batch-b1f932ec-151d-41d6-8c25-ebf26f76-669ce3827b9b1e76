@@ -157,10 +157,19 @@ function vips_t(vips, dsr) {
     append(th, "th", "Active")
 
 
+    var state = function(v) {
+        // "ADVERTISED" means the VIP is in the BGP RIB. "AVAILABLE" means
+        // the service condition is met but the VIP is not (yet) being
+        // advertised (e.g. waiting for the maturity timer).
+        if(v.up) return "ADVERTISED";
+        if(v.available) return "AVAILABLE (not advertised)";
+        return "DOWN (no healthy backends)";
+    }
+
     var row = function(v) {
 	var tr = append(t, "tr", null, v.up ? "up" : "dn")
 	append(tr, "td", `<a href="#`+v.vip+`">`+v.vip+`</a>`)
-	append(tr, "td",  dhms(v.for) + " " + (v.up ? "UP" : "DOWN"))
+	append(tr, "td",  dhms(v.for) + " " + state(v))
 	append(tr, "td", tsf(v.stats.ingress_octets_per_second*8)+"bits/s in")
 	if(!dsr) append(tr, "td", tsf(v.stats.egress_octets_per_second*8)+"bits/s out")
 	append(tr, "td", tsf(v.stats.ingress_packets_per_second)+"packets/s in")

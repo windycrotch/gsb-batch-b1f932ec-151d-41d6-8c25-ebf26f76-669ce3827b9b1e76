@@ -62,6 +62,7 @@ func main() {
 	webserver := flag.String("w", ":80", "Webserver listen address")
 	asn := flag.Uint("A", 0, "Autonomous System Number to enable loopback BGP")
 	hardfail := flag.Bool("H", false, "Hard fail on balancer configuration error")
+	maturity := flag.Duration("M", time.Second, "Minimum time a VIP must be continuously available before it is advertised")
 	closeidle := flag.Bool("c", false, "Close idle HTTP connections")
 	hostid := flag.String("I", "", "Host ID for logging")
 	user := flag.String("user", "", "Username to switch to (drop root privileges)")
@@ -240,6 +241,7 @@ func main() {
 		BGPLoopback: uint16(*asn),            // If non-zero then loopback BGP is enabled
 		Interval:    2,                       // Delay in seconds between updating statistics
 		HardFail:    *hardfail,               // Exit if apply (not load) of config fails, when set
+		Maturity:    *maturity,               // Minimum continuous availability before a VIP is advertised
 	}
 
 	if err := manager.Manage(ctx, config); err != nil {
@@ -263,11 +265,19 @@ func main() {
 			logs.Alert(vc5.NOTICE, FACILITY, "reload", KV{}, "Reload signal received")
 			conf, err := vc5.Load(file)
 			if err == nil {
-				config = conf
-				c := xvs.Config{IPv4VLANs: config.Prefixes(), IPv6VLANs: config.Prefixes6()}
-				err := client.SetConfig(c)
-				log.Println(err)
-				manager.Configure(conf)
+				c := xvs.Config{IPv4VLANs: conf.Prefixes(), IPv6VLANs: conf.Prefixes6()}
+				if err := client.SetConfig(c); err != nil {
+					log.Println(err)
+				}
+				// Configure returns only once the configuration has been
+				// applied and the published view has converged, or after
+				// it was rejected (in which case the previous known-good
+				// configuration remains in force).
+				if err := manager.Configure(conf); err != nil {
+					logs.Alert(vc5.ALERT, FACILITY, "config", KV{"file.path": file, "error.message": err.Error()}, "Configuration rejected: "+err.Error())
+				} else {
+					config = conf
+				}
 			} else {
 				text := "Couldn't load config file " + file + " :" + err.Error()
 				logs.Alert(vc5.ALERT, FACILITY, "config", KV{"file.path": file, "error.message": err.Error()}, text)
@@ -277,6 +287,15 @@ func main() {
 			fallthrough
 		case syscall.SIGQUIT:
 			logs.Alert(vc5.ALERT, FACILITY, "exiting", KV{}, "Exiting")
+			// Cancel the manager's context, which withdraws all
+			// advertisements and publishes a final view with no VIP up
+			// before Done is closed.
+			shutdown()
+			waitCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if err := manager.Wait(waitCtx); err != nil {
+				logs.Alert(vc5.ERR, FACILITY, "exiting", KV{"error.message": err.Error()}, "Timed out waiting for clean shutdown: "+err.Error())
+			}
+			cancel()
 			return
 		}
 	}
