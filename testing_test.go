@@ -363,7 +363,6 @@ func newLocalFileWithCleanup(ctx context.Context) (*file, error) {
 		prettyJSON: true,
 		parent:     NewMemory(ctx),
 		modTime:    nullModTime,
-		lock:       sync.RWMutex{},
 	}, nil
 }
 

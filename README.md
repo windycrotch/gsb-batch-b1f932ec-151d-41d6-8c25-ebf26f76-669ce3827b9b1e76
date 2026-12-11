@@ -151,6 +151,31 @@ docker run -it --rm --entrypoint /cli ghcr.io/metal-stack/go-ipam
 http://localhost:2112/metrics
 ```
 
+## Health & graceful shutdown
+
+The server exposes a health endpoint at `/healthz` on the metrics endpoint and the
+standard gRPC health service (`grpc.health.v1.Health`) on the gRPC endpoint.
+
+On `SIGTERM`/`SIGINT` the server shuts down gracefully:
+
+1. The health status flips to `NOT_SERVING` (`/healthz` returns `503`) so a load
+   balancer takes the instance out of rotation, and new requests are rejected
+   with an explicit `Unavailable` error instead of a connection reset.
+2. In-flight requests are allowed to complete.
+3. The storage is closed, which flushes any buffered state to disk.
+4. The process exits.
+
+The whole shutdown is bounded to 10 seconds by default; configure it with
+`--shutdown-timeout` (or `GOIPAM_SHUTDOWN_TIMEOUT`). If requests are still in
+flight when the budget is exhausted, the server closes the storage, logs the
+number of unfinished requests and exits with a non-zero status.
+
+The local file backend (`server file --path ...`) writes the state file
+atomically (temporary file + fsync + rename) and only reports a mutation as
+successful after it has been persisted. This means a successfully returned
+allocation survives a restart, and concurrent allocations in different namespaces
+never overwrite each other.
+
 ## pprof
 
 ```bash
@@ -191,7 +216,7 @@ curl -v -X POST -d '{}' -H 'Content-Type: application/json' localhost:9090/api.v
 | Database    | Acquire Child Prefix |  Acquire IP |  New Prefix | Prefix Overlap | Production-Ready | Geo-Redundant |
 |:------------|---------------------:|------------:|------------:|---------------:|:-----------------|:--------------|
 | In-Memory   |          106,861/sec | 196,687/sec | 330,578/sec |        248/sec | N                | N             |
-| File        |                      |             |             |                | N                | N             |
+| File        |                      |             |             |                | N (single instance) | N          |
 | KeyDB       |              777/sec |     975/sec |   2,271/sec |                | Y                | Y             |
 | Redis       |              773/sec |     958/sec |   2,349/sec |                | Y                | N             |
 | MongoDB     |              415/sec |     682/sec |     772/sec |                | Y                | Y             |

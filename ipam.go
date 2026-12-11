@@ -76,6 +76,10 @@ type Ipamer interface {
 type ipamer struct {
 	mu      sync.Mutex
 	storage Storage
+	// locks serializes read-modify-write cycles per prefix within this
+	// process. It complements the optimistic locking of the storage backends,
+	// which remains responsible for cross-process safety.
+	locks keyedMutex
 }
 
 // New returns a Ipamer with in memory storage for networks, prefixes and ips.

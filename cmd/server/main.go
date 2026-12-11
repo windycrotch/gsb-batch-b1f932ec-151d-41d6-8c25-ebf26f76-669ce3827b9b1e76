@@ -6,6 +6,7 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"time"
 
 	goipam "github.com/metal-stack/go-ipam"
 	"github.com/metal-stack/v"
@@ -31,6 +32,12 @@ var (
 		Value:   "info",
 		Usage:   "log-level can be one of error|warn|info|debug",
 		Sources: cli.EnvVars("GOIPAM_LOG_LEVEL"),
+	}
+	flagShutdownTimeout = &cli.DurationFlag{
+		Name:    "shutdown-timeout",
+		Value:   10 * time.Second,
+		Usage:   "maximum time to drain in-flight requests before forcing exit on SIGTERM",
+		Sources: cli.EnvVars("GOIPAM_SHUTDOWN_TIMEOUT"),
 	}
 	flagFilePath = &cli.StringFlag{
 		Name:        "path",
@@ -164,6 +171,7 @@ func main() {
 			flagGrpcServerEndpoint,
 			flagMetricsEndpoint,
 			flagLogLevel,
+			flagShutdownTimeout,
 		},
 		Commands: []*cli.Command{
 			{
@@ -174,7 +182,7 @@ func main() {
 					c := getConfig(cmd)
 					c.Storage = goipam.NewMemory(ctx)
 					s := newServer(c)
-					return s.Run()
+					return s.Run(ctx)
 				},
 			},
 			{
@@ -188,7 +196,7 @@ func main() {
 					c := getConfig(cmd)
 					c.Storage = goipam.NewLocalFile(ctx, cmd.String(flagFilePath.Name))
 					s := newServer(c)
-					return s.Run()
+					return s.Run(ctx)
 				},
 			},
 			{
@@ -217,7 +225,7 @@ func main() {
 					}
 					c.Storage = pgStorage
 					s := newServer(c)
-					return s.Run()
+					return s.Run(ctx)
 				},
 			},
 			{
@@ -238,7 +246,7 @@ func main() {
 					}
 
 					s := newServer(c)
-					return s.Run()
+					return s.Run(ctx)
 				},
 			},
 			{
@@ -272,7 +280,7 @@ func main() {
 						return err
 					}
 					s := newServer(c)
-					return s.Run()
+					return s.Run(ctx)
 				},
 			},
 			{
@@ -313,7 +321,7 @@ func main() {
 					c.Storage = db
 
 					s := newServer(c)
-					return s.Run()
+					return s.Run(ctx)
 				},
 			},
 		},
@@ -340,5 +348,6 @@ func getConfig(cmd *cli.Command) config {
 		GrpcServerEndpoint: cmd.String(flagGrpcServerEndpoint.Name),
 		MetricsEndpoint:    cmd.String(flagMetricsEndpoint.Name),
 		Log:                slog.New(slog.NewJSONHandler(os.Stdout, opts)),
+		ShutdownTimeout:    cmd.Duration(flagShutdownTimeout.Name),
 	}
 }

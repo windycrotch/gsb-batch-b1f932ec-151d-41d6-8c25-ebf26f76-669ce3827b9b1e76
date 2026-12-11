@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/avast/retry-go/v4"
 	"go4.org/netipx"
@@ -137,6 +138,9 @@ func (i *ipamer) NewPrefix(ctx context.Context, cidr string) (*Prefix, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = i.waitDurable(ctx); err != nil {
+		return nil, err
+	}
 
 	return &newPrefix, nil
 }
@@ -157,30 +161,51 @@ func (i *ipamer) DeletePrefix(ctx context.Context, cidr string) (*Prefix, error)
 	if err != nil {
 		return nil, fmt.Errorf("delete prefix:%s %w", cidr, err)
 	}
+	if err = i.waitDurable(ctx); err != nil {
+		return nil, err
+	}
 
 	return &prefix, nil
 }
 
 func (i *ipamer) AcquireChildPrefix(ctx context.Context, parentCidr string, length uint8) (*Prefix, error) {
 	namespace := namespaceFromContext(ctx)
+
 	var prefix *Prefix
-	err := retryOnOptimisticLock(func() error {
-		var err error
-		prefix, err = i.acquireChildPrefixInternal(ctx, namespace, parentCidr, "", int(length))
-		return err
+	err := withPrefixLock(&i.locks, parentCidr, func() error {
+		return retryOnOptimisticLock(func() error {
+			var err error
+			prefix, err = i.acquireChildPrefixInternal(ctx, namespace, parentCidr, "", int(length))
+			return err
+		})
 	})
-	return prefix, err
+	if err != nil {
+		return prefix, err
+	}
+	if err := i.waitDurable(ctx); err != nil {
+		return nil, err
+	}
+	return prefix, nil
 }
 
 func (i *ipamer) AcquireSpecificChildPrefix(ctx context.Context, parentCidr, childCidr string) (*Prefix, error) {
 	namespace := namespaceFromContext(ctx)
+
 	var prefix *Prefix
-	err := retryOnOptimisticLock(func() error {
-		var err error
-		prefix, err = i.acquireChildPrefixInternal(ctx, namespace, parentCidr, childCidr, 0)
-		return err
+	err := withPrefixLock(&i.locks, parentCidr, func() error {
+		return retryOnOptimisticLock(func() error {
+			var err error
+			prefix, err = i.acquireChildPrefixInternal(ctx, namespace, parentCidr, childCidr, 0)
+			return err
+		})
 	})
-	return prefix, err
+	if err != nil {
+		return prefix, err
+	}
+	if err := i.waitDurable(ctx); err != nil {
+		return nil, err
+	}
+	return prefix, nil
 }
 
 // acquireChildPrefixInternal will return a Prefix with a smaller length from the given Prefix.
@@ -290,9 +315,16 @@ func (i *ipamer) acquireChildPrefixInternal(ctx context.Context, namespace, pare
 
 func (i *ipamer) ReleaseChildPrefix(ctx context.Context, child *Prefix) error {
 	namespace := namespaceFromContext(ctx)
-	return retryOnOptimisticLock(func() error {
-		return i.releaseChildPrefixInternal(ctx, namespace, child)
+
+	err := withPrefixLock(&i.locks, child.ParentCidr, func() error {
+		return retryOnOptimisticLock(func() error {
+			return i.releaseChildPrefixInternal(ctx, namespace, child)
+		})
 	})
+	if err != nil {
+		return err
+	}
+	return i.waitDurable(ctx)
 }
 
 // releaseChildPrefixInternal will mark this child Prefix as available again.
@@ -337,13 +369,22 @@ func (i *ipamer) PrefixFrom(ctx context.Context, cidr string) (*Prefix, error) {
 
 func (i *ipamer) AcquireSpecificIP(ctx context.Context, prefixCidr, specificIP string) (*IP, error) {
 	namespace := namespaceFromContext(ctx)
+
 	var ip *IP
-	err := retryOnOptimisticLock(func() error {
-		var err error
-		ip, err = i.acquireSpecificIPInternal(ctx, namespace, prefixCidr, specificIP)
-		return err
+	err := withPrefixLock(&i.locks, prefixCidr, func() error {
+		return retryOnOptimisticLock(func() error {
+			var err error
+			ip, err = i.acquireSpecificIPInternal(ctx, namespace, prefixCidr, specificIP)
+			return err
+		})
 	})
-	return ip, err
+	if err != nil {
+		return ip, err
+	}
+	if err := i.waitDurable(ctx); err != nil {
+		return nil, err
+	}
+	return ip, nil
 }
 
 // acquireSpecificIPInternal will acquire given IP and mark this IP as used, if already in use, return nil.
@@ -456,9 +497,16 @@ func (i *ipamer) ReleaseIP(ctx context.Context, ip *IP) (*Prefix, error) {
 
 func (i *ipamer) ReleaseIPFromPrefix(ctx context.Context, prefixCidr, ip string) error {
 	namespace := namespaceFromContext(ctx)
-	return retryOnOptimisticLock(func() error {
-		return i.releaseIPFromPrefixInternal(ctx, namespace, prefixCidr, ip)
+
+	err := withPrefixLock(&i.locks, prefixCidr, func() error {
+		return retryOnOptimisticLock(func() error {
+			return i.releaseIPFromPrefixInternal(ctx, namespace, prefixCidr, ip)
+		})
 	})
+	if err != nil {
+		return err
+	}
+	return i.waitDurable(ctx)
 }
 
 // releaseIPFromPrefixInternal will release the given IP for later usage.
@@ -560,6 +608,9 @@ func (i *ipamer) Load(ctx context.Context, dump string) error {
 }
 
 func (i *ipamer) NamespacedLoad(ctx context.Context, namespace, dump string) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
 	existingpfxs, err := i.storage.ReadAllPrefixes(ctx, namespace)
 	if err != nil {
 		return err
@@ -581,7 +632,7 @@ func (i *ipamer) NamespacedLoad(ctx context.Context, namespace, dump string) err
 			return err
 		}
 	}
-	return nil
+	return i.waitDurable(ctx)
 }
 
 // ReadAllPrefixCidrs retrieves all existing Prefix CIDRs from the underlying storage
@@ -591,7 +642,10 @@ func (i *ipamer) ReadAllPrefixCidrs(ctx context.Context) ([]string, error) {
 
 // CreateNamespaces creates a namespace with the given name.
 func (i *ipamer) CreateNamespace(ctx context.Context, namespace string) error {
-	return i.storage.CreateNamespace(ctx, namespace)
+	if err := i.storage.CreateNamespace(ctx, namespace); err != nil {
+		return err
+	}
+	return i.waitDurable(ctx)
 }
 
 // ListNamespaces returns a list of all namespaces.
@@ -608,7 +662,10 @@ func (i *ipamer) DeleteNamespace(ctx context.Context, namespace string) error {
 	if len(prefixes) > 0 {
 		return fmt.Errorf("cannot delete namespace with allocated prefixes")
 	}
-	return i.storage.DeleteNamespace(ctx, namespace)
+	if err := i.storage.DeleteNamespace(ctx, namespace); err != nil {
+		return err
+	}
+	return i.waitDurable(ctx)
 }
 
 func (p *Prefix) String() string {
@@ -743,8 +800,42 @@ func retryOnOptimisticLock(retryableFunc retry.RetryableFunc) error {
 			return errors.Is(err, ErrOptimisticLockError)
 		}),
 		retry.Attempts(10),
+		// Keep the delay short: conflicts are expected under load and the
+		// per-prefix serialization already avoids most of them. A short
+		// backoff keeps the tail latency of concurrent allocations low.
+		retry.Delay(2*time.Millisecond),
+		retry.MaxJitter(2*time.Millisecond),
 		retry.DelayType(retry.CombineDelay(retry.BackOffDelay, retry.RandomDelay)),
 		retry.LastErrorOnly(true))
+}
+
+// withPrefixLock runs fn while holding the per-prefix lock for cidr. The lock
+// is released before the caller waits for durability.
+func withPrefixLock(locks *keyedMutex, cidr string, fn func() error) error {
+	unlock := locks.Lock(prefixLockKey(cidr))
+	defer unlock()
+	return fn()
+}
+
+// prefixLockKey normalizes a cidr so that differently formatted but equivalent
+// prefixes map to the same lock.
+func prefixLockKey(cidr string) string {
+	parsed, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return cidr
+	}
+	return parsed.Masked().String()
+}
+
+// waitDurable blocks until a storage which buffers writes has persisted all
+// mutations accepted so far. This is what makes "successfully returned means
+// durable" hold for the local file backend.
+func (i *ipamer) waitDurable(ctx context.Context) error {
+	durable, ok := i.storage.(Durable)
+	if !ok {
+		return nil
+	}
+	return durable.WaitDurable(ctx)
 }
 
 func namespaceFromContext(ctx context.Context) string {

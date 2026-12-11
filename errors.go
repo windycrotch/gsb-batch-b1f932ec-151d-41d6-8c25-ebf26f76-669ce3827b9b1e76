@@ -15,4 +15,7 @@ var (
 	ErrNamespaceDoesNotExist = errors.New("NamespaceDoesNotExist")
 	// ErrNameTooLong is returned when a name exceeds the databases max identifier length
 	ErrNameTooLong = errors.New("NameTooLong")
+	// ErrStorageClosed is returned when an operation is attempted on a storage
+	// which was already closed during shutdown.
+	ErrStorageClosed = errors.New("StorageClosed")
 )
