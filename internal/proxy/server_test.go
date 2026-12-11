@@ -981,6 +981,10 @@ func TestReadyz_ClassifiesNXDOMAIN(t *testing.T) {
 		t.Errorf("/readyz body = %q, want it to mention (dns-nxdomain)", body)
 	}
 
+	if !strings.Contains(string(body), "ouroboros-nxdomain-test.invalid") {
+		t.Errorf("/readyz body = %q, want it to name the probed backend host", body)
+	}
+
 	out := buf.String()
 	if got := warnCount(out); got != 1 {
 		t.Errorf("WARN count = %d, want 1; log:\n%s", got, out)
@@ -1176,7 +1180,8 @@ func TestReadyz_FirstObservationHealthy_NoLog(t *testing.T) {
 
 // TestReadyz_ConcurrentProbes_NoRace fans out many simultaneous probes against
 // a down backend. Under -race it guards the readiness-state mutex, and the
-// transition logic must still collapse the burst to exactly one WARN.
+// transition logic must still collapse the burst to exactly one WARN — the
+// budget is one alert per outage, no matter the probe concurrency.
 func TestReadyz_ConcurrentProbes_NoRace(t *testing.T) {
 	t.Parallel()
 
@@ -1199,7 +1204,7 @@ func TestReadyz_ConcurrentProbes_NoRace(t *testing.T) {
 
 	runProxy(t, ctx, server)
 
-	const concurrentProbes = 20
+	const concurrentProbes = 200
 
 	target := "http://" + server.HealthAddr() + "/readyz"
 
@@ -1454,5 +1459,468 @@ func TestProxy_ExtraListenersForwardToTheirOwnBackendPorts(t *testing.T) {
 	case header := <-httpHeaders:
 		t.Errorf("HTTP backend received a connection meant for an extra listener: %q", header)
 	default:
+	}
+}
+
+// errSyntheticDNS and errSyntheticRefused stand in for probe failures when the
+// readiness-transition logic is driven directly with synthetic observations.
+var (
+	errSyntheticDNS     = errors.New("lookup svc.invalid: no such host")
+	errSyntheticRefused = errors.New("dial tcp 10.0.0.1:80: connect: connection refused")
+)
+
+// TestRecordReady_CauseAndAddressChange_Relogged drives the transition logic
+// with synthetic observations — a real DNS flip cannot be staged on a
+// loopback-only host. It locks the contract that one outage produces one WARN
+// per DISTINCT failure: repeating the same failure stays silent, but a cause
+// change (dns-nxdomain → connection-refused) or a backend-address change
+// mid-outage is logged again, so the log never keeps reporting a stale
+// conclusion while /readyz has already moved on.
+func TestRecordReady_CauseAndAddressChange_Relogged(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	buf := &lockedBuffer{}
+
+	server := newProxyWithLog(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     loopback,
+		BackendHTTPPort: httpPort,
+		DialTimeout:     dialTimeout,
+		ReadyTimeout:    readyTimeout,
+		ShutdownGrace:   shutdownGrace,
+	}, buf)
+
+	runProxy(t, ctx, server)
+
+	const backend = "svc.ns.svc:80"
+
+	// One outage, one WARN — repetitions of the SAME failure stay silent.
+	server.RecordReadyForTest(false, backend, "", wantNXDOMAIN, errSyntheticDNS)
+	server.RecordReadyForTest(false, backend, "", wantNXDOMAIN, errSyntheticDNS)
+	server.RecordReadyForTest(false, backend, "", wantNXDOMAIN, errSyntheticDNS)
+
+	if got := warnCount(buf.String()); got != 1 {
+		t.Fatalf("repeated identical failure: WARN count = %d, want 1; log:\n%s", got, buf.String())
+	}
+
+	// The name now resolves but the pod is gone: the cause changed, and the
+	// log must say so instead of keeping the stale dns-nxdomain conclusion.
+	server.RecordReadyForTest(false, backend, "10.0.0.1:80", "connection-refused", errSyntheticRefused)
+
+	if got := warnCount(buf.String()); got != 2 {
+		t.Fatalf("cause change not logged: WARN count = %d, want 2; log:\n%s", got, buf.String())
+	}
+
+	if !strings.Contains(buf.String(), "cause=connection-refused") {
+		t.Errorf("second WARN missing cause=connection-refused; log:\n%s", buf.String())
+	}
+
+	// Same cause again: silent.
+	server.RecordReadyForTest(false, backend, "10.0.0.1:80", "connection-refused", errSyntheticRefused)
+
+	if got := warnCount(buf.String()); got != 2 {
+		t.Fatalf("identical failure re-logged: WARN count = %d, want 2; log:\n%s", got, buf.String())
+	}
+
+	// The backend moved to a new address mid-outage (DNS flip): the operator
+	// must see who is being probed now.
+	server.RecordReadyForTest(false, backend, "10.0.0.2:80", "connection-refused", errSyntheticRefused)
+
+	if got := warnCount(buf.String()); got != 3 {
+		t.Fatalf("address change not logged: WARN count = %d, want 3; log:\n%s", got, buf.String())
+	}
+
+	if !strings.Contains(buf.String(), "resolved=10.0.0.2:80") {
+		t.Errorf("third WARN missing the new resolved address; log:\n%s", buf.String())
+	}
+
+	// Recovery: exactly one INFO, then steady health stays silent.
+	server.RecordReadyForTest(true, backend, "10.0.0.2:80", "", nil)
+	server.RecordReadyForTest(true, backend, "10.0.0.2:80", "", nil)
+
+	if got := infoCount(buf.String()); got != 1 {
+		t.Errorf("recovery INFO count = %d, want 1; log:\n%s", got, buf.String())
+	}
+
+	if got := warnCount(buf.String()); got != 3 {
+		t.Errorf("recovery added a WARN: WARN count = %d, want 3; log:\n%s", got, buf.String())
+	}
+
+	// A fresh outage after recovery is a new transition and logs again.
+	server.RecordReadyForTest(false, backend, "10.0.0.2:80", "connection-refused", errSyntheticRefused)
+
+	if got := warnCount(buf.String()); got != 4 {
+		t.Errorf("new outage after recovery not logged: WARN count = %d, want 4; log:\n%s", got, buf.String())
+	}
+}
+
+// TestReadyz_BodyNamesProbedBackend locks the contract that the 503 body
+// names the exact address the probe dialed, so an operator curling /readyz
+// during an outage can tell which backend is being probed — the same address
+// the WARN log carries.
+func TestReadyz_BodyNamesProbedBackend(t *testing.T) {
+	t.Parallel()
+
+	host, port := mustSplitHostPort(t, reservedAddr(t))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	server := newProxy(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     host,
+		BackendHTTPPort: port,
+		HealthListen:    loopback + ":0",
+		DialTimeout:     dialTimeout,
+		ReadyTimeout:    readyTimeout,
+		ShutdownGrace:   shutdownGrace,
+	})
+
+	runProxy(t, ctx, server)
+
+	resp := readyGet(t, ctx, server)
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz status = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+
+	body, _ := io.ReadAll(resp.Body)
+	wantAddr := net.JoinHostPort(host, strconv.Itoa(port))
+
+	if !strings.Contains(string(body), wantAddr) {
+		t.Errorf("/readyz body = %q, want it to name the probed backend %s", body, wantAddr)
+	}
+
+	if !strings.Contains(string(body), "(connection-refused)") {
+		t.Errorf("/readyz body = %q, want it to mention (connection-refused)", body)
+	}
+}
+
+// TestReadyz_ReturnsWithinTimeoutBudget points the backend at TEST-NET-1
+// (RFC 5737), which nothing routes, so the probe can only end via the
+// ReadyTimeout deadline. The handler must answer within 1.5x that budget —
+// a wedged /readyz would make the kubelet's probe time out and mask the
+// real cause.
+func TestReadyz_ReturnsWithinTimeoutBudget(t *testing.T) {
+	t.Parallel()
+
+	const probeTimeout = 300 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	server := newProxy(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     "192.0.2.1",
+		BackendHTTPPort: httpPort,
+		HealthListen:    loopback + ":0",
+		DialTimeout:     dialTimeout,
+		ReadyTimeout:    probeTimeout,
+		ShutdownGrace:   shutdownGrace,
+	})
+
+	runProxy(t, ctx, server)
+
+	start := time.Now()
+
+	resp := readyGet(t, ctx, server)
+	defer func() { _ = resp.Body.Close() }()
+
+	elapsed := time.Since(start)
+	budget := probeTimeout * 3 / 2
+
+	if elapsed > budget {
+		t.Errorf("/readyz took %v, must return within 1.5x ReadyTimeout (%v)", elapsed, budget)
+	}
+
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("/readyz status = %d, want %d for an unroutable backend", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+}
+
+// drippingBackend consumes the PROXY header and the request (until the client
+// half-closes), then streams total bytes back in chunk-sized pieces with a
+// delay between writes, and only then closes. It models a backend that is
+// still writing a large response while the proxy starts shutting down.
+func drippingBackend(t *testing.T, total, chunk int, delay time.Duration) net.Listener {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", loopback+":0") //nolint:noctx // tests use the simple form
+	if err != nil {
+		t.Fatalf("listen dripping backend: %v", err)
+	}
+
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+
+			go func(client net.Conn) {
+				defer func() { _ = client.Close() }()
+
+				reader := bufio.NewReader(client)
+				if _, readErr := reader.ReadString('\n'); readErr != nil {
+					return
+				}
+
+				_, _ = io.Copy(io.Discard, reader)
+
+				for remaining := total; remaining > 0; {
+					n := min(chunk, remaining)
+					if _, writeErr := client.Write(make([]byte, n)); writeErr != nil {
+						return
+					}
+
+					remaining -= n
+
+					time.Sleep(delay)
+				}
+			}(conn)
+		}
+	}()
+
+	t.Cleanup(func() { _ = listener.Close() })
+
+	return listener
+}
+
+// stallingBackend consumes the PROXY header and then holds the connection
+// open without ever responding, until the test ends. It models a backend
+// whose response never arrives, so the relay stays in flight through the
+// whole drain window.
+func stallingBackend(t *testing.T) net.Listener {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", loopback+":0") //nolint:noctx // tests use the simple form
+	if err != nil {
+		t.Fatalf("listen stalling backend: %v", err)
+	}
+
+	release := make(chan struct{})
+
+	t.Cleanup(func() {
+		close(release)
+		_ = listener.Close()
+	})
+
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+
+			go func(client net.Conn) {
+				defer func() { _ = client.Close() }()
+
+				if _, readErr := bufio.NewReader(client).ReadString('\n'); readErr != nil {
+					return
+				}
+
+				<-release
+			}(conn)
+		}
+	}()
+
+	return listener
+}
+
+// TestProxy_Shutdown_DrainsInFlightResponse is the rolling-upgrade contract:
+// a client that finished sending must receive the backend's complete in-flight
+// response before the proxy lets the connection go. Shutdown begins in the
+// middle of the drip; the client must still observe every byte.
+func TestProxy_Shutdown_DrainsInFlightResponse(t *testing.T) {
+	t.Parallel()
+
+	const total = 256 * 1024
+
+	backend := drippingBackend(t, total, 16*1024, 20*time.Millisecond)
+	host, port := mustSplitHostPort(t, backend.Addr().String())
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	server := newProxy(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     host,
+		BackendHTTPPort: port,
+		DialTimeout:     dialTimeout,
+		ReadyTimeout:    readyTimeout,
+		ShutdownGrace:   shutdownGrace,
+	})
+	done := runProxy(t, ctx, server)
+
+	conn := dialContext(t, ctx, server.HTTPAddr())
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.Write([]byte("big request")); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("expected *net.TCPConn, got %T", conn)
+	}
+
+	if err := tcp.CloseWrite(); err != nil {
+		t.Fatalf("half-close: %v", err)
+	}
+
+	// Let the backend get well into the drip, then start the shutdown: the
+	// remaining response must still arrive in full.
+	time.Sleep(2 * settleDelay)
+	cancel()
+
+	got, readErr := io.ReadAll(conn)
+	if readErr != nil {
+		t.Fatalf("read drained response: %v", readErr)
+	}
+
+	if len(got) != total {
+		t.Errorf("in-flight response truncated by shutdown: got %d bytes, want %d", len(got), total)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(dialTimeout):
+		t.Fatal("Run did not return after the in-flight response drained")
+	}
+}
+
+// TestProxy_Shutdown_ForceCloseAfterGrace_LogsWarn covers the other half of
+// the drain contract: a connection that outlives ShutdownGrace is
+// force-closed — the client observes the teardown — the process exits within
+// the shutdown budget, and the forced teardown leaves a WARN naming the
+// number of truncated connections.
+func TestProxy_Shutdown_ForceCloseAfterGrace_LogsWarn(t *testing.T) {
+	t.Parallel()
+
+	backend := stallingBackend(t)
+	host, port := mustSplitHostPort(t, backend.Addr().String())
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	buf := &lockedBuffer{}
+
+	server := newProxyWithLog(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     host,
+		BackendHTTPPort: port,
+		DialTimeout:     dialTimeout,
+		ReadyTimeout:    readyTimeout,
+		ShutdownGrace:   shutdownGrace,
+	}, buf)
+	done := runProxy(t, ctx, server)
+
+	conn := dialContext(t, ctx, server.HTTPAddr())
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.Write([]byte("stuck")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	time.Sleep(settleDelay) // let the relay establish before the shutdown
+
+	start := time.Now()
+
+	cancel()
+
+	// The proxy must force-close the stuck connection once the grace window
+	// expires; the read deadline is only a backstop against a hang.
+	if err := conn.SetReadDeadline(time.Now().Add(shutdownGrace + 2*dialTimeout)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+
+	if _, readErr := conn.Read(make([]byte, 1)); readErr == nil {
+		t.Error("stuck connection was not force-closed after the drain window")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("process did not exit within 2s of shutdown with a stuck connection")
+	}
+
+	elapsed := time.Since(start)
+	if elapsed < shutdownGrace-50*time.Millisecond {
+		t.Errorf("drain window cut short: shutdown took %v, want at least %v", elapsed, shutdownGrace)
+	}
+
+	if elapsed > 2*time.Second {
+		t.Errorf("shutdown took %v with a stuck connection, budget is 2s", elapsed)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "shutdown grace expired") {
+		t.Errorf("force close left no observable WARN; log:\n%s", out)
+	}
+
+	if !strings.Contains(out, "remaining=1") {
+		t.Errorf("force-close WARN does not name the truncated connection count; log:\n%s", out)
+	}
+}
+
+// TestProxy_Shutdown_HealthPortServesUntilDrainEnds locks the health-port
+// lifecycle: while in-flight connections are still draining, /healthz keeps
+// answering (the orchestrator must be able to observe the draining pod);
+// only after the drain window ends does the health port stop responding.
+func TestProxy_Shutdown_HealthPortServesUntilDrainEnds(t *testing.T) {
+	t.Parallel()
+
+	backend := stallingBackend(t)
+	host, port := mustSplitHostPort(t, backend.Addr().String())
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	server := newProxy(t, ctx, proxy.Config{
+		HTTPListen:      loopback + ":0",
+		BackendHost:     host,
+		BackendHTTPPort: port,
+		HealthListen:    loopback + ":0",
+		DialTimeout:     dialTimeout,
+		ReadyTimeout:    readyTimeout,
+		ShutdownGrace:   shutdownGrace,
+	})
+	done := runProxy(t, ctx, server)
+
+	healthAddr := server.HealthAddr()
+
+	conn := dialContext(t, ctx, server.HTTPAddr())
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.Write([]byte("stuck")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	time.Sleep(settleDelay) // let the relay establish before the shutdown
+
+	cancel()
+
+	// Half a grace window into the drain the health port must still answer.
+	time.Sleep(shutdownGrace / 2)
+
+	resp := httpGet(t, t.Context(), "http://"+healthAddr+"/healthz")
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("/healthz mid-drain status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after the drain window expired")
+	}
+
+	// The drain is over: the health port must be gone too.
+	afterConn, dialErr := (&net.Dialer{Timeout: settleDelay}).DialContext(t.Context(), "tcp", healthAddr)
+	if dialErr == nil {
+		_ = afterConn.Close()
+		t.Error("health listener still accepting after the drain window ended")
 	}
 }
