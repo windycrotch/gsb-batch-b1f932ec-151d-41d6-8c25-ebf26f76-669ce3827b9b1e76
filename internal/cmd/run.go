@@ -24,6 +24,7 @@ type runOutput struct {
 type multiRunOutput struct {
 	InstanceID string `json:"instance_id"`
 	Name       string `json:"name"`
+	Outcome    string `json:"outcome"`
 	runOutput
 	Error string `json:"error,omitempty"`
 }
@@ -209,28 +210,57 @@ func runOnMatchingInstances(cmd *cobra.Command, a *app.App, opts *runOptions, co
 		}
 	}
 
-	failed := 0
+	failed, timeouts, cancelled := 0, 0, 0
 	for _, r := range results {
-		if r.Err != nil || r.Result.ExitCode != 0 {
-			failed++
+		if r.Outcome.IsSuccess() {
+			continue
+		}
+		failed++
+		switch r.Outcome {
+		case ssmlib.OutcomeTimeout:
+			timeouts++
+		case ssmlib.OutcomeCancelled:
+			cancelled++
 		}
 	}
 	if failed > 0 {
 		return &ExitCodeError{
 			ExitCode: 1,
-			Message:  fmt.Sprintf("command failed on %d of %d instances", failed, len(results)),
+			Message:  batchFailureMessage(failed, timeouts, cancelled, len(results)),
 		}
 	}
 	return nil
 }
 
+// batchFailureMessage explains a non-zero batch exit in terms of the four
+// outcome classes, so an operator can tell a real command failure apart from a
+// timeout or an interrupted run.
+func batchFailureMessage(failed, timeouts, cancelled, total int) string {
+	switch {
+	case timeouts == failed && cancelled == 0:
+		return fmt.Sprintf("command timed out on %d of %d instances", failed, total)
+	case cancelled == failed && timeouts == 0:
+		return fmt.Sprintf("command cancelled on %d of %d instances", failed, total)
+	case timeouts > 0 || cancelled > 0:
+		return fmt.Sprintf("command failed on %d of %d instances (%d timed out, %d cancelled)", failed, total, timeouts, cancelled)
+	default:
+		return fmt.Sprintf("command failed on %d of %d instances", failed, total)
+	}
+}
+
 func toMultiRunOutput(results []ssmlib.TargetResult) []multiRunOutput {
 	out := make([]multiRunOutput, 0, len(results))
 	for _, r := range results {
-		item := multiRunOutput{InstanceID: r.Instance.InstanceID, Name: r.Instance.Name}
+		item := multiRunOutput{
+			InstanceID: r.Instance.InstanceID,
+			Name:       r.Instance.Name,
+			Outcome:    string(r.Outcome),
+		}
 		if r.Err != nil {
 			item.Error = r.Err.Error()
-		} else {
+		}
+		// A timed-out or cancelled instance may still carry partial output.
+		if r.Result != nil {
 			item.runOutput = runOutput{Stdout: r.Result.Stdout, Stderr: r.Result.Stderr, ExitCode: r.Result.ExitCode}
 		}
 		out = append(out, item)
@@ -241,9 +271,12 @@ func toMultiRunOutput(results []ssmlib.TargetResult) []multiRunOutput {
 func printPrefixedResult(stdout, stderr io.Writer, r ssmlib.TargetResult) error {
 	label := r.Instance.Label()
 	if r.Err != nil {
-		if _, err := fmt.Fprintf(stderr, "[%s] error: %v\n", label, r.Err); err != nil {
+		if _, err := fmt.Fprintf(stderr, "[%s] %s: %v\n", label, errorPrefix(r.Outcome), r.Err); err != nil {
 			return fmt.Errorf("write stderr: %w", err)
 		}
+		return nil
+	}
+	if r.Result == nil {
 		return nil
 	}
 	if _, err := io.WriteString(stdout, prefixLines(label, r.Result.Stdout)); err != nil {
@@ -257,6 +290,19 @@ func printPrefixedResult(stdout, stderr io.Writer, r ssmlib.TargetResult) error 
 		return fmt.Errorf("write stderr: %w", err)
 	}
 	return nil
+}
+
+// errorPrefix is the stderr prefix for a non-success outcome in text mode.
+// Failures keep the historical "error:" prefix.
+func errorPrefix(o ssmlib.Outcome) string {
+	switch o {
+	case ssmlib.OutcomeTimeout:
+		return "timeout"
+	case ssmlib.OutcomeCancelled:
+		return "cancelled"
+	default:
+		return "error"
+	}
 }
 
 // prefixLines prefixes every line of s with "[label] ", terminating the last

@@ -22,9 +22,17 @@ type RunAPI interface {
 	GetCommandInvocation(ctx context.Context, in *ssm.GetCommandInvocationInput, opts ...func(*ssm.Options)) (*ssm.GetCommandInvocationOutput, error)
 }
 
-// pollInterval controls how often GetCommandInvocation is called.
+// pollInterval controls how often GetCommandInvocation is called once the
+// initial fast polls have backed off.
 // Overridden in tests to avoid slow ticker waits.
 var pollInterval = 2 * time.Second
+
+// initialPollInterval is the delay before the second poll. A command that
+// completes quickly is then observed within tens of milliseconds instead of a
+// whole pollInterval, which matters when a large fleet is drained through a
+// small concurrency window. The delay doubles after each poll up to
+// pollInterval, so steady-state API usage is unchanged.
+const initialPollInterval = 50 * time.Millisecond
 
 // SetPollInterval overrides the polling interval used by RunCommand.
 // Intended for use in tests to avoid slow ticker waits.
@@ -100,6 +108,20 @@ const minDeliveryTimeoutSeconds = 30
 // cancelGrace bounds the best-effort CancelCommand call after a timeout.
 const cancelGrace = 5 * time.Second
 
+// runHooks lets a batch runner observe and control a single command's
+// lifecycle without changing the plain RunCommand API.
+type runHooks struct {
+	// onSent, if non-nil, is called with the SSM command ID as soon as
+	// SendCommand returns, before the invocation is polled. A batch runner
+	// uses it to be able to cancel a command it has already dispatched.
+	onSent func(commandID string)
+	// cancelOnTimeout makes this run cancel the remote command when the
+	// client-side timeout elapses. Batch runs disable it and cancel from the
+	// batch once the instance's result is final and its concurrency slot has
+	// been released, so a slow cancellation never holds a slot.
+	cancelOnTimeout bool
+}
+
 // isStatusFailure reports whether a terminal invocation status means the
 // script never produced a real exit code.
 func isStatusFailure(status types.CommandInvocationStatus, responseCode int32) bool {
@@ -122,25 +144,29 @@ const (
 // for completion. It polls for the command invocation status until the command
 // finishes or the context is cancelled. Returns the command output and exit code.
 func RunCommand(ctx context.Context, client RunAPI, instanceID string, command []string, timeout time.Duration) (*Result, error) {
-	return runCommandWithDocument(ctx, client, instanceID, runShellDocument, command, timeout)
+	return runCommandWithDocument(ctx, client, instanceID, runShellDocument, command, timeout, runHooks{cancelOnTimeout: true})
 }
 
 // RunPowerShellCommand sends a command to a Windows EC2 instance via Systems
 // Manager using the AWS-RunPowerShellScript document.
 func RunPowerShellCommand(ctx context.Context, client RunAPI, instanceID string, command []string, timeout time.Duration) (*Result, error) {
-	return runCommandWithDocument(ctx, client, instanceID, runPowerShellDocument, command, timeout)
+	return runCommandWithDocument(ctx, client, instanceID, runPowerShellDocument, command, timeout, runHooks{cancelOnTimeout: true})
 }
 
 // RunCommandForTarget chooses the appropriate SSM Run Command document for the
 // resolved target platform.
 func RunCommandForTarget(ctx context.Context, client RunAPI, target TargetInfo, command []string, timeout time.Duration) (*Result, error) {
-	if target.IsWindows() {
-		return RunPowerShellCommand(ctx, client, target.InstanceID, command, timeout)
-	}
-	return RunCommand(ctx, client, target.InstanceID, command, timeout)
+	return runCommandForTarget(ctx, client, target, command, timeout, runHooks{cancelOnTimeout: true})
 }
 
-func runCommandWithDocument(ctx context.Context, client RunAPI, instanceID, documentName string, command []string, timeout time.Duration) (*Result, error) {
+func runCommandForTarget(ctx context.Context, client RunAPI, target TargetInfo, command []string, timeout time.Duration, hooks runHooks) (*Result, error) {
+	if target.IsWindows() {
+		return runCommandWithDocument(ctx, client, target.InstanceID, runPowerShellDocument, command, timeout, hooks)
+	}
+	return runCommandWithDocument(ctx, client, target.InstanceID, runShellDocument, command, timeout, hooks)
+}
+
+func runCommandWithDocument(ctx context.Context, client RunAPI, instanceID, documentName string, command []string, timeout time.Duration, hooks runHooks) (*Result, error) {
 	// executionTimeout is a whole number of seconds (min 1); round up so the
 	// agent never stops the command before the client gives up.
 	executionTimeout := max(int64(1), int64((timeout+time.Second-1)/time.Second))
@@ -159,52 +185,59 @@ func runCommandWithDocument(ctx context.Context, client RunAPI, instanceID, docu
 	}
 
 	commandID := aws.ToString(resp.Command.CommandId)
+	if hooks.onSent != nil {
+		hooks.onSent(commandID)
+	}
 
 	pollCtx, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 
 	// timedOut reports whether the poll deadline (not the caller's context)
-	// ended the wait, and if so cancels the remote command.
+	// ended the wait, and if so cancels the remote command when this run owns
+	// cancellation. A batch run disables that and cancels from the batch after
+	// the instance's concurrency slot has been released, so a slow
+	// CancelCommand cannot hold up other instances.
 	timedOut := func() error {
 		if ctx.Err() != nil || !errors.Is(pollCtx.Err(), context.DeadlineExceeded) {
 			return nil
 		}
-		cancelCommand(ctx, client, commandID, instanceID)
+		if hooks.cancelOnTimeout {
+			cancelCommand(ctx, client, commandID, instanceID)
+		}
 		return &TimeoutError{InstanceID: instanceID, Timeout: timeout}
 	}
 
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
+	// wait is the delay before the next poll. It starts short so a fast
+	// command is noticed quickly and doubles up to pollInterval so a slow one
+	// does not hammer the API.
+	wait := initialPollInterval
+	if wait > pollInterval {
+		wait = pollInterval
+	}
 
 	for {
-		select {
-		case <-pollCtx.Done():
-			if err := timedOut(); err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("context cancelled: %w", ctx.Err())
-		case <-ticker.C:
-			inv, err := client.GetCommandInvocation(pollCtx, &ssm.GetCommandInvocationInput{
-				CommandId:  aws.String(commandID),
-				InstanceId: aws.String(instanceID),
-			})
-			if err != nil {
-				// SSM may not have recorded the invocation yet — retry
-				var notFound *types.InvocationDoesNotExist
-				if errors.As(err, &notFound) {
-					continue
-				}
+		// Poll once immediately instead of waiting for the first tick: with a
+		// fast backend this removes a full poll delay per command, which
+		// matters when running across a large fleet.
+		inv, err := client.GetCommandInvocation(pollCtx, &ssm.GetCommandInvocationInput{
+			CommandId:  aws.String(commandID),
+			InstanceId: aws.String(instanceID),
+		})
+		if err != nil {
+			// SSM may not have recorded the invocation yet — retry
+			var notFound *types.InvocationDoesNotExist
+			if !errors.As(err, &notFound) {
 				if terr := timedOut(); terr != nil {
 					return nil, terr
 				}
 				return nil, fmt.Errorf("failed to get command invocation: %w", err)
 			}
-
+		} else {
 			switch inv.Status {
 			case types.CommandInvocationStatusPending,
 				types.CommandInvocationStatusInProgress,
 				types.CommandInvocationStatusDelayed:
-				continue
+				// keep polling
 			default:
 				res := &Result{
 					Stdout:   aws.ToString(inv.StandardOutputContent),
@@ -223,6 +256,23 @@ func runCommandWithDocument(ctx context.Context, client RunAPI, instanceID, docu
 				return res, nil
 			}
 		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-pollCtx.Done():
+			timer.Stop()
+			if err := timedOut(); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("context cancelled: %w", ctx.Err())
+		case <-timer.C:
+		}
+		if wait < pollInterval {
+			wait *= 2
+			if wait > pollInterval {
+				wait = pollInterval
+			}
+		}
 	}
 }
 
@@ -230,11 +280,18 @@ func runCommandWithDocument(ctx context.Context, client RunAPI, instanceID, docu
 // timeout. It is best-effort: failures are ignored because the timeout error
 // is what the user needs to see, and executionTimeout stops the process anyway.
 func cancelCommand(ctx context.Context, client RunAPI, commandID, instanceID string) {
+	cancelCommandWithGrace(ctx, client, commandID, instanceID, cancelGrace)
+}
+
+// cancelCommandWithGrace is cancelCommand with an explicit bound on how long
+// the attempt may take. Callers that must not delay their own result pass a
+// shorter grace than cancelGrace.
+func cancelCommandWithGrace(ctx context.Context, client RunAPI, commandID, instanceID string, grace time.Duration) {
 	c, ok := client.(CancelAPI)
 	if !ok {
 		return
 	}
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelGrace)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
 	defer cancel()
 	_, _ = c.CancelCommand(cctx, &ssm.CancelCommandInput{
 		CommandId:   aws.String(commandID),

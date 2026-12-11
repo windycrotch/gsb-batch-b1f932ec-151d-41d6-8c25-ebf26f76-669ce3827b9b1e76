@@ -6,6 +6,8 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/signal"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -69,8 +71,22 @@ func Run() error {
 
 	cmd.AddCommand(connectCmd(), runCmd(), cpCmd(), versionCmd(), listCmd(), forwardCmd(), completionCmd(), paramCmd())
 
-	if err := cmd.Execute(); err != nil {
+	// Cancel the command context on the first interrupt. Commands that manage
+	// their own signals (interactive sessions) temporarily ignore SIGINT, so
+	// this only affects batch work such as `run`.
+	ctx, stop := commandContext()
+	defer stop()
+
+	if err := cmd.ExecuteContext(ctx); err != nil {
 		return fmt.Errorf("execute command: %w", err)
 	}
 	return nil
+}
+
+// commandContext returns a context cancelled on the first interrupt. Batch
+// commands use it so an interrupt stops dispatching new work, cancels
+// in-flight work, and still returns one definite outcome per instance. A
+// second signal falls back to the default behaviour and terminates the process.
+func commandContext() (context.Context, func()) {
+	return signal.NotifyContext(context.Background(), os.Interrupt)
 }

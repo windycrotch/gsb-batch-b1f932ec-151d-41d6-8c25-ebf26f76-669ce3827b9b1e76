@@ -152,19 +152,36 @@ Use `--filter`, `--platform` and/or `--tag` instead of `<target>` to run the com
 - Each line of stdout/stderr is prefixed with the instance name, or the instance ID if it has no Name tag.
 - Each instance's output is printed as soon as that instance finishes, so faster instances appear first. A `running on N instance(s)...` notice is printed to stderr when the run starts.
 - With `--output json`, nothing is printed until every instance has finished. The array is then in the same order as `ssmctl list`.
-- If **any** instance fails (non-zero exit code or an SSM error), `ssmctl` exits with code `1`.
-- With `--output json`, an array of per-instance results is printed.
+- If **any** instance fails, times out or is cancelled, `ssmctl` exits with code `1`; if every instance succeeds it exits `0`.
+- With `--output json`, an array of per-instance results is printed, one element per participating instance.
+
+### Per-instance outcomes
+
+Every participating instance produces **exactly one** result, whatever order the instances finish in. Each result carries an `outcome` of exactly one of:
+
+| Outcome | Meaning |
+|---------|---------|
+| `success` | The remote command ran and exited `0` |
+| `failure` | The command was attempted and did not succeed: non-zero exit code, an SSM error (undeliverable, terminated, access denied, …), or a failure to send or poll the command |
+| `timeout` | The `--timeout` elapsed before the command finished, or SSM reported `TimedOut`. Only this instance is affected; the others keep running and each still reports its own outcome |
+| `cancelled` | The batch was interrupted (Ctrl-C) before this instance finished, including instances whose command had not been sent yet |
+
+A single instance timing out never cancels the rest. A timeout issues a best-effort `CancelCommand` for that instance only; the attempt is bounded so it cannot delay other instances from reporting.
+
+Pressing **Ctrl-C** interrupts the batch: instances whose command has not been sent are not started, commands already sent are cancelled best-effort, and `ssmctl` returns within about **2 seconds** with a result for every instance. A second Ctrl-C terminates immediately.
 
 ### Flags
 
 | Flag | Description |
 |------|-------------|
-| `--timeout, -t` | Maximum time to wait for the command (default: `5m`). Applies per instance. On expiry `ssmctl` reports a timeout error, exits `1`, and asks SSM to cancel the command; the agent is also told to stop it via `executionTimeout` |
-| `--output json` | Emit stdout/stderr/exit-code as JSON |
+| `--timeout, -t` | Maximum time to wait for the command (default: `5m`). Applies per instance. On expiry `ssmctl` reports a `timeout` outcome for that instance, exits `1`, and asks SSM to cancel the command; the agent is also told to stop it via `executionTimeout` |
+| `--output json` | Emit instance ID, name, outcome, stdout/stderr and exit code as JSON |
 | `--filter <string>` | Run on all online instances whose Name tag or ID contains this substring (case-insensitive) |
 | `--platform <os>` | Run on all online instances of this platform: `linux` or `windows` |
 | `--tag <key=value>` | Run on all online instances with this EC2 tag. Repeatable, ANDed with each other and with `--filter`/`--platform`. `--tag key` matches any value. Errors if no instance has the tag(s) |
 | `--concurrency <int>` | Maximum instances to run on in parallel with `--filter`/`--platform`/`--tag` (default: `0`, unlimited) |
+
+`--concurrency` is enforced on the remote commands themselves: with `--concurrency 10` at most 10 `SendCommand`/poll cycles are in flight at any moment, so a 200-instance batch proceeds ten at a time.
 
 ### Examples
 
@@ -201,8 +218,10 @@ Example multi-instance JSON output:
 
 ```json
 [
-  {"instance_id": "i-0abc", "name": "api-1", "stdout": "up 3 days\n", "stderr": "", "exitCode": 0},
-  {"instance_id": "i-0def", "name": "api-2", "stdout": "", "stderr": "", "exitCode": 0, "error": "failed to send command: ..."}
+  {"instance_id": "i-0abc", "name": "api-1", "outcome": "success", "stdout": "up 3 days\n", "stderr": "", "exitCode": 0},
+  {"instance_id": "i-0def", "name": "api-2", "outcome": "failure", "stdout": "", "stderr": "", "exitCode": 0, "error": "failed to send command: ..."},
+  {"instance_id": "i-0ghi", "name": "api-3", "outcome": "timeout", "stdout": "", "stderr": "", "exitCode": 0, "error": "command timed out after 5m0s on i-0ghi"},
+  {"instance_id": "i-0jkl", "name": "db-1", "outcome": "cancelled", "stdout": "", "stderr": "", "exitCode": 0, "error": "command was not started: context canceled"}
 ]
 ```
 
