@@ -953,6 +953,20 @@ Append one subsection per completed phase.
 - Runtime settings and deployments touched: none.
 - Rollback boundary: revert this follow-up; A2A remains the supported cross-runtime coordination path.
 
+### Event quota deferral, at-most-once delivery, and shutdown/restart finalization
+
+- Status: validation passed; pending commit.
+- Trigger: event bursts were dropped when the per-minute quota was exhausted, redelivered events could execute downstream effects twice, and in-flight tasks could be left without a terminal state across shutdown and restart.
+- Decision: over-quota event publishes enter a bounded deferral queue (cap 2048, coalesced by `Nats-Msg-Id`, terminal events evict stale progress events) and are flushed when the rate window reopens instead of returning `overloaded` to the caller. Downstream delivery is claimed atomically via the `a2a_event_deliveries` primary key before the event sink runs, so redelivery and concurrent consumers process each task/revision/kind at most once. Events arriving after a terminal state only append to the event log; they never regress state and never re-echo downstream. `Transport.Stop` finalizes open inbound tasks to a queryable terminal state within a 5-second budget and notifies delegators best-effort; `StartTransport` fails inbound tasks left non-terminal by a previous process. Spec contract recorded in `docs/a2a-nats-integration-spec.md` section 7.1.
+- Changed surfaces: `a2a/event_defer.go` (new deferral scheduler), `a2a/transport.go` (deferral publish path, terminal guards, lifecycle), `a2a/task_store.go` (atomic delivery claim, open-inbound finalization, terminal-event append), `a2a/integration_test.go` and `a2a/transport_resilience_test.go` (acceptance coverage).
+- Validation:
+  - `go test ./a2a/ -count=1` passed, including the four acceptance scenarios: duplicate redelivery processed once, quota-exhaustion recovery via deferred flush, late events after terminal state, and shutdown/restart finalization.
+  - `go test ./a2a/ -count=1 -race` passed repeatedly.
+  - `go vet ./a2a/` passed.
+  - Note: `go build ./...` cannot cover `bot/`, `channel/`, `internal/botegress`, `internal/botmcp`, and `mcpproxy` in this snapshot because the tracked tree is missing `internal/secrets`; the failure exists on the clean baseline and is unrelated to this change.
+- Runtime settings and deployments touched: none.
+- Rollback boundary: revert this follow-up; the previous drop-on-quota behavior returns.
+
 ## Master goal prompt
 
 Use this prompt when starting or resuming the full implementation program:

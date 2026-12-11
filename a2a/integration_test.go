@@ -3,7 +3,6 @@ package a2a
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -107,6 +106,11 @@ type integrationPair struct {
 
 func newIntegrationPair(t *testing.T, maxEventRate int) *integrationPair {
 	t.Helper()
+	return newIntegrationPairWithSink(t, maxEventRate, nil)
+}
+
+func newIntegrationPairWithSink(t *testing.T, maxEventRate int, aliceSink EventDeliverySink) *integrationPair {
+	t.Helper()
 	srv := runEmbeddedNATS(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -128,7 +132,7 @@ func newIntegrationPair(t *testing.T, maxEventRate int) *integrationPair {
 	}
 	aliceExec := newIntegrationExecutor(aliceDB, "eve-local")
 	bobExec := newIntegrationExecutor(bobDB, "adam-n200")
-	alice, err := StartTransport(ctx, TransportConfig{Node: aliceNode, Tasks: aliceDB, Executor: aliceExec, Config: Config{NATSURL: srv.ClientURL(), AgentID: "eve-local"}, MaxEventRatePerMin: maxEventRate, Logf: func(string, ...any) {}})
+	alice, err := StartTransport(ctx, TransportConfig{Node: aliceNode, Tasks: aliceDB, Executor: aliceExec, Config: Config{NATSURL: srv.ClientURL(), AgentID: "eve-local"}, MaxEventRatePerMin: maxEventRate, EventSink: aliceSink, Logf: func(string, ...any) {}})
 	if err != nil {
 		t.Fatalf("start alice transport: %v", err)
 	}
@@ -599,39 +603,85 @@ func TestA2AIntegrationReplayAfterReconnect(t *testing.T) {
 }
 
 func TestA2AIntegrationEventRateQuota(t *testing.T) {
-	assertEventRateSecondPublish(t, 1, ErrorOverloaded)
-}
-
-func TestA2AIntegrationEventRateOverloaded(t *testing.T) {
-	assertEventRateSecondPublish(t, 1, ErrorOverloaded)
-}
-
-func TestA2AIntegrationEventRateZeroUnlimited(t *testing.T) {
-	assertEventRateSecondPublish(t, 0, "")
-}
-
-func assertEventRateSecondPublish(t *testing.T, limit int, want ErrorCode) {
-	t.Helper()
+	// Over-quota events are deferred, not dropped: the second publish is
+	// accepted and queued until the window opens.
 	node := connectedTestNode(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := EnsureStreams(ctx, node); err != nil {
 		t.Fatalf("EnsureStreams: %v", err)
 	}
-	pub := NewPublisher(node, nil, "adam-n200", limit)
+	pub := NewPublisher(node, nil, "adam-n200", 1)
+	defer pub.Close()
 	if err := pub.PublishStatus(ctx, "eve-local", "task_rate", 1, TaskStateWorking, "", TaskError{}); err != nil {
 		t.Fatalf("first publish: %v", err)
 	}
-	err := pub.PublishStatus(ctx, "eve-local", "task_rate", 2, TaskStateWorking, "", TaskError{})
-	if want == "" {
-		if err != nil {
-			t.Fatalf("second publish: %v", err)
-		}
-		return
+	if err := pub.PublishStatus(ctx, "eve-local", "task_rate", 2, TaskStateWorking, "", TaskError{}); err != nil {
+		t.Fatalf("second publish must be deferred, not rejected: %v", err)
 	}
-	var terr TransportError
-	if !strings.Contains(fmt.Sprint(err), string(want)) || !errorsAs(err, &terr) {
-		t.Fatalf("second publish error = %v, want %s", err, want)
+	if got := pub.DeferredEvents(); got != 1 {
+		t.Fatalf("deferred events = %d, want 1", got)
+	}
+}
+
+func TestA2AIntegrationEventRateOverloaded(t *testing.T) {
+	// A deferred event is flushed automatically once quota recovers.
+	node := connectedTestNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := EnsureStreams(ctx, node); err != nil {
+		t.Fatalf("EnsureStreams: %v", err)
+	}
+	pub := NewPublisher(node, nil, "adam-n200", 1)
+	defer pub.Close()
+	pub.rate.window = 150 * time.Millisecond
+	if err := pub.PublishStatus(ctx, "eve-local", "task_rate_flush", 1, TaskStateWorking, "first", TaskError{}); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	if err := pub.PublishStatus(ctx, "eve-local", "task_rate_flush", 2, TaskStateWorking, "second", TaskError{}); err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for pub.DeferredEvents() != 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := pub.DeferredEvents(); got != 0 {
+		t.Fatalf("deferred events = %d after quota recovery, want 0", got)
+	}
+	stream, err := node.JetStream().Stream(ctx, StreamEvents)
+	if err != nil {
+		t.Fatalf("StreamEvents: %v", err)
+	}
+	raw, err := stream.GetLastMsgForSubject(ctx, EventSubject("adam-n200", "eve-local", "task_rate_flush", EventKindStatus))
+	if err != nil {
+		t.Fatalf("GetLastMsgForSubject: %v", err)
+	}
+	var env Envelope
+	if err := json.Unmarshal(raw.Data, &env); err != nil {
+		t.Fatalf("envelope: %v", err)
+	}
+	if env.Revision != 2 {
+		t.Fatalf("flushed event revision = %d, want 2 (latest deferred event)", env.Revision)
+	}
+}
+
+func TestA2AIntegrationEventRateZeroUnlimited(t *testing.T) {
+	node := connectedTestNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := EnsureStreams(ctx, node); err != nil {
+		t.Fatalf("EnsureStreams: %v", err)
+	}
+	pub := NewPublisher(node, nil, "adam-n200", 0)
+	defer pub.Close()
+	if err := pub.PublishStatus(ctx, "eve-local", "task_rate", 1, TaskStateWorking, "", TaskError{}); err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	if err := pub.PublishStatus(ctx, "eve-local", "task_rate", 2, TaskStateWorking, "", TaskError{}); err != nil {
+		t.Fatalf("second publish: %v", err)
+	}
+	if got := pub.DeferredEvents(); got != 0 {
+		t.Fatalf("deferred events = %d with unlimited rate, want 0", got)
 	}
 }
 
@@ -699,15 +749,4 @@ func mustTaskEnvelope(t *testing.T, req TaskExecutionRequest) []byte {
 	raw, _ := json.Marshal(payload)
 	envRaw, _ := json.Marshal(newEnvelope(req.From, req.To, EnvelopeTypeTask, req.MessageID, "", 0, raw))
 	return envRaw
-}
-
-func errorsAs(err error, target interface{}) bool {
-	switch t := target.(type) {
-	case *TransportError:
-		if v, ok := err.(TransportError); ok {
-			*t = v
-			return true
-		}
-	}
-	return false
 }

@@ -372,6 +372,124 @@ func (s *SQLiteTaskStore) MarkEventDelivered(ctx context.Context, taskID TaskID,
 	return err
 }
 
+// TryMarkEventDelivered atomically claims the delivery slot for a
+// task/revision/kind. It returns true only for the caller that won the claim,
+// so concurrent consumers and redeliveries cannot both deliver downstream.
+func (s *SQLiteTaskStore) TryMarkEventDelivered(ctx context.Context, taskID TaskID, revision int64, eventType string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, fmt.Errorf("task store is not available")
+	}
+	if err := ValidateTaskID(taskID); err != nil {
+		return false, err
+	}
+	eventType = strings.TrimSpace(eventType)
+	if revision <= 0 || eventType == "" {
+		return false, fmt.Errorf("event delivery identity is required")
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO a2a_event_deliveries(task_id, revision, event_type, delivered_at) VALUES(?,?,?,?) ON CONFLICT(task_id, revision, event_type) DO NOTHING`, taskID, revision, eventType, time.Now().UTC().Format(sqliteTimeFormat))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// UnmarkEventDelivered releases a delivery claim after a transient downstream
+// failure so a redelivery can retry.
+func (s *SQLiteTaskStore) UnmarkEventDelivered(ctx context.Context, taskID TaskID, revision int64, eventType string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("task store is not available")
+	}
+	if err := ValidateTaskID(taskID); err != nil {
+		return err
+	}
+	eventType = strings.TrimSpace(eventType)
+	if revision <= 0 || eventType == "" {
+		return fmt.Errorf("event delivery identity is required")
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM a2a_event_deliveries WHERE task_id=? AND revision=? AND event_type=?`, taskID, revision, eventType)
+	return err
+}
+
+// FailOpenInbound moves every non-terminal inbound task to the given terminal
+// state and returns the finalized rows. Used on shutdown and on restart
+// recovery so in-flight tasks never remain stuck in a working state.
+func (s *SQLiteTaskStore) FailOpenInbound(ctx context.Context, state TaskState, taskErr TaskError) ([]TaskRow, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("task store is not available")
+	}
+	if !IsTerminalState(state) {
+		return nil, fmt.Errorf("state %s is not terminal", state)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT local_id FROM a2a_tasks WHERE direction='inbound' AND terminal=0`)
+	if err != nil {
+		return nil, err
+	}
+	var localIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		localIDs = append(localIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var out []TaskRow
+	var firstErr error
+	for _, localID := range localIDs {
+		row, err := s.failInboundRow(ctx, localID, state, taskErr)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if row.LocalID != "" {
+			out = append(out, row)
+		}
+	}
+	return out, firstErr
+}
+
+func (s *SQLiteTaskStore) failInboundRow(ctx context.Context, localID string, state TaskState, taskErr TaskError) (TaskRow, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TaskRow{}, err
+	}
+	defer tx.Rollback()
+	row, err := getTaskByLocalIDTx(ctx, tx, localID)
+	if err != nil {
+		return TaskRow{}, err
+	}
+	if row.Terminal || row.Direction != "inbound" {
+		return TaskRow{}, tx.Commit()
+	}
+	now := time.Now().UTC().Format(sqliteTimeFormat)
+	if _, err := tx.ExecContext(ctx, `UPDATE a2a_tasks SET state=?, terminal=1, revision=revision+1, updated_at=?, error_code=?, error_message=? WHERE local_id=? AND terminal=0`, state, now, nullString(string(taskErr.Code)), nullString(taskErr.Message), localID); err != nil {
+		return TaskRow{}, err
+	}
+	if row.TaskID != "" {
+		payload := fmt.Sprintf(`{"error_code":%q,"error_message":%q}`, taskErr.Code, taskErr.Message)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO a2a_task_events(task_id, revision, event_type, state, payload_json, created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(task_id, revision, event_type) DO NOTHING`, row.TaskID, row.Revision+1, "status", state, payload, now); err != nil {
+			return TaskRow{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskRow{}, err
+	}
+	return s.GetByLocalID(ctx, localID)
+}
+
 func (s *SQLiteTaskStore) CountOpenOutbound(ctx context.Context, channelID string) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM a2a_tasks WHERE direction='outbound' AND terminal=0 AND (?='' OR channel_id=?)`, strings.TrimSpace(channelID), strings.TrimSpace(channelID)).Scan(&count)
@@ -464,7 +582,12 @@ func (s *SQLiteTaskStore) ApplyTaskEvent(ctx context.Context, direction string, 
 		return row, tx.Commit()
 	}
 	if row.Terminal {
-		return TaskRow{}, fmt.Errorf("terminal task is immutable")
+		// Late event for a terminal task: keep the event log complete but
+		// never mutate the finalized state.
+		if err := appendEventInTx(ctx, tx, event); err != nil {
+			return TaskRow{}, err
+		}
+		return row, tx.Commit()
 	}
 	now := time.Now().UTC().Format(sqliteTimeFormat)
 	terminal := IsTerminalState(state)

@@ -31,6 +31,7 @@ type Publisher struct {
 	tasks *SQLiteTaskStore
 	from  AgentID
 	rate  *eventRateLimiter
+	logf  func(string, ...any)
 }
 type EventDeliverySink func(context.Context, TaskRow, string, TaskEventPayload) error
 
@@ -55,21 +56,40 @@ type Transport struct {
 	consumes []jetstream.ConsumeContext
 	started  map[string]struct{}
 	accepts  map[AgentID]struct{}
-}
+	stopped  bool
 
-type eventRateLimiter struct {
-	mu     sync.Mutex
-	limit  int
-	events []time.Time
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 func NewPublisher(node *Node, tasks *SQLiteTaskStore, from AgentID, maxEventRatePerMin int) *Publisher {
-	return &Publisher{node: node, tasks: tasks, from: from, rate: &eventRateLimiter{limit: maxEventRatePerMin}}
+	return &Publisher{node: node, tasks: tasks, from: from, rate: newEventRateLimiter(maxEventRatePerMin)}
+}
+
+// Close stops the publisher's deferred-event scheduler. It is safe to call
+// more than once and on a publisher that never deferred an event.
+func (p *Publisher) Close() {
+	if p == nil || p.rate == nil {
+		return
+	}
+	p.rate.close()
+}
+
+// DeferredEvents reports how many events are currently waiting for rate
+// quota. Exposed for observability and tests.
+func (p *Publisher) DeferredEvents() int {
+	if p == nil || p.rate == nil {
+		return 0
+	}
+	return p.rate.deferredLen()
 }
 
 func StartTransport(ctx context.Context, cfg TransportConfig) (*Transport, error) {
 	if cfg.Node == nil || !cfg.Node.IsEnabled() {
-		return &Transport{Publisher: Publisher{node: cfg.Node, tasks: cfg.Tasks, from: cfg.Config.AgentID, rate: &eventRateLimiter{limit: cfg.MaxEventRatePerMin}}, executor: cfg.Executor, logf: cfg.Logf, eventSink: cfg.EventSink, started: make(map[string]struct{})}, nil
+		t := &Transport{Publisher: Publisher{node: cfg.Node, tasks: cfg.Tasks, from: cfg.Config.AgentID, rate: newEventRateLimiter(cfg.MaxEventRatePerMin)}, executor: cfg.Executor, logf: cfg.Logf, eventSink: cfg.EventSink, started: make(map[string]struct{})}
+		t.ctx, t.cancel = context.WithCancel(context.Background())
+		return t, nil
 	}
 	agentID := cfg.Config.AgentID
 	if agentID == "" {
@@ -96,7 +116,8 @@ func StartTransport(ctx context.Context, cfg TransportConfig) (*Transport, error
 			return nil, err
 		}
 	}
-	t := &Transport{Publisher: Publisher{node: cfg.Node, tasks: cfg.Tasks, from: agentID, rate: &eventRateLimiter{limit: cfg.MaxEventRatePerMin}}, executor: cfg.Executor, logf: cfg.Logf, eventSink: cfg.EventSink, started: make(map[string]struct{}), accepts: agentIDSet(agentIDs)}
+	t := &Transport{Publisher: Publisher{node: cfg.Node, tasks: cfg.Tasks, from: agentID, rate: newEventRateLimiter(cfg.MaxEventRatePerMin), logf: cfg.Logf}, executor: cfg.Executor, logf: cfg.Logf, eventSink: cfg.EventSink, started: make(map[string]struct{}), accepts: agentIDSet(agentIDs)}
+	t.ctx, t.cancel = context.WithCancel(context.Background())
 	for _, id := range agentIDs {
 		for _, cfg := range consumerConfigs(id) {
 			stream, err := t.node.JetStream().Stream(ctx, cfg.Stream)
@@ -117,6 +138,9 @@ func StartTransport(ctx context.Context, cfg TransportConfig) (*Transport, error
 			t.consumes = append(t.consumes, consume)
 		}
 	}
+	// Tasks left non-terminal by a previous process must not stay in flight:
+	// fail them explicitly and notify delegators so both sides converge.
+	t.recoverInterruptedInbound()
 	return t, nil
 }
 func transportAgentIDs(cfg TransportConfig, base AgentID) ([]AgentID, error) {
@@ -255,19 +279,95 @@ func (t *Transport) removeAcceptedAgent(id AgentID) {
 	delete(t.accepts, id)
 }
 
+// Stop shuts the transport down within a bounded budget (under 5s): consumers
+// stop receiving new events first, in-flight task executions are canceled and
+// given a grace window to finish, then any still-open inbound task is
+// finalized to a queryable terminal state and the delegator is notified
+// best-effort.
 func (t *Transport) Stop() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
+	if t.stopped {
+		t.mu.Unlock()
+		return
+	}
+	t.stopped = true
 	consumes := append([]jetstream.ConsumeContext(nil), t.consumes...)
 	t.consumes = nil
 	t.mu.Unlock()
+
+	deadline := time.Now().Add(4500 * time.Millisecond)
+	remaining := func() time.Duration {
+		if d := time.Until(deadline); d > 0 {
+			return d
+		}
+		return 0
+	}
 	for _, consume := range consumes {
 		consume.Stop()
+	}
+	for _, consume := range consumes {
+		wait := remaining()
+		if wait <= 0 {
+			break
+		}
+		if wait > time.Second {
+			wait = time.Second
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-consume.Closed():
-		case <-time.After(2 * time.Second):
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	if t.cancel != nil {
+		t.cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+	grace := remaining()
+	if grace > 2*time.Second {
+		grace = 2 * time.Second
+	}
+	select {
+	case <-done:
+	case <-time.After(grace):
+		t.log("[a2a] stop: in-flight tasks did not finish within grace period; finalizing")
+	}
+	t.finalizeOpenInbound(TaskStateCanceled, TaskError{Code: ErrorCode("canceled"), Message: "executor shut down before task completed"})
+	t.Publisher.Close()
+}
+
+// recoverInterruptedInbound fails inbound tasks that a previous process left
+// non-terminal, so a restart never leaves tasks stuck in a working state.
+func (t *Transport) recoverInterruptedInbound() {
+	t.finalizeOpenInbound(TaskStateFailed, TaskError{Code: ErrorInternal, Message: "executor restarted before task completed"})
+}
+
+func (t *Transport) finalizeOpenInbound(state TaskState, taskErr TaskError) {
+	if t == nil || t.tasks == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	rows, err := t.tasks.FailOpenInbound(ctx, state, taskErr)
+	if err != nil {
+		t.log("[a2a] finalize open inbound tasks: %v", err)
+	}
+	for _, row := range rows {
+		from := row.ExecutorAgent
+		if from == "" {
+			from = t.from
+		}
+		result := TaskExecutionResult{TaskID: row.TaskID, State: row.State, Revision: row.Revision, Error: row.Error, Content: row.Error.Message}
+		if err := t.publisherFrom(from).publishResultImmediate(ctx, row.FromAgent, result, row.MessageID); err != nil {
+			t.log("[a2a] publish terminal notice task=%s: %v", row.TaskID, err)
 		}
 	}
 }
@@ -414,19 +514,18 @@ func artifactEventMessageID(taskID TaskID, revision int64, artifact TaskExecutio
 }
 
 func (p *Publisher) publishPreAcceptEvent(ctx context.Context, delegator AgentID, messageID MessageID, kind string, payload TaskEventPayload) error {
-	if err := p.checkEventRate(time.Now()); err != nil {
-		return err
-	}
 	raw, _ := json.Marshal(payload)
 	envRaw, _ := json.Marshal(newEnvelope(p.from, delegator, EnvelopeTypeEvent, messageID, "", 1, raw))
-	_, err := p.node.Publish(ctx, EventSubject(p.from, delegator, "msg_"+string(messageID), kind), envRaw, PreAcceptEventNatsMsgID(p.from, delegator, messageID, kind))
-	return err
+	entry := deferredEvent{
+		subject:  EventSubject(p.from, delegator, "msg_"+string(messageID), kind),
+		payload:  envRaw,
+		msgID:    PreAcceptEventNatsMsgID(p.from, delegator, messageID, kind),
+		terminal: IsTerminalState(payload.State),
+	}
+	return p.publishOrDefer(ctx, entry)
 }
 
 func (p *Publisher) publishEvent(ctx context.Context, delegator AgentID, taskID TaskID, kind string, messageID MessageID, revision int64, payload TaskEventPayload) error {
-	if err := p.checkEventRate(time.Now()); err != nil {
-		return err
-	}
 	if messageID == "" {
 		messageID = MessageID(string(taskID) + "_" + kind)
 	}
@@ -449,7 +548,37 @@ func (p *Publisher) publishEvent(ctx context.Context, delegator AgentID, taskID 
 	default:
 		msgID = fmt.Sprintf("event:%s:%s:%s:%s:%d", p.from, delegator, taskID, kind, revision)
 	}
-	_, err := p.node.Publish(ctx, EventSubject(p.from, delegator, string(taskID), kind), envRaw, msgID)
+	entry := deferredEvent{
+		subject:  EventSubject(p.from, delegator, string(taskID), kind),
+		payload:  envRaw,
+		msgID:    msgID,
+		terminal: kind == EventKindResult || IsTerminalState(payload.State),
+	}
+	return p.publishOrDefer(ctx, entry)
+}
+
+// publishOrDefer sends the event immediately when rate quota allows and
+// otherwise queues it for delivery once the window opens. Over-quota events
+// are never silently dropped while the publisher is open.
+func (p *Publisher) publishOrDefer(ctx context.Context, entry deferredEvent) error {
+	if p.rate == nil {
+		_, err := p.node.Publish(ctx, entry.subject, entry.payload, entry.msgID)
+		return err
+	}
+	return p.rate.publishOrDefer(ctx, p.node, p.logf, entry)
+}
+
+// publishResultImmediate bypasses the rate limiter. It is used for terminal
+// notices produced during shutdown/restart finalization, where deferral would
+// outlive the publisher.
+func (p *Publisher) publishResultImmediate(ctx context.Context, delegator AgentID, result TaskExecutionResult, messageID MessageID) error {
+	if messageID == "" {
+		messageID = MessageID(string(result.TaskID) + "_" + EventKindResult)
+	}
+	payload := TaskEventPayload{MessageID: messageID, TaskID: result.TaskID, State: result.State, Content: result.Content, Error: result.Error, Revision: result.Revision, Result: &result}
+	raw, _ := json.Marshal(payload)
+	envRaw, _ := json.Marshal(newEnvelope(p.from, delegator, EnvelopeTypeEvent, messageID, result.TaskID, result.Revision, raw))
+	_, err := p.node.Publish(ctx, EventSubject(p.from, delegator, string(result.TaskID), EventKindResult), envRaw, ResultEventNatsMsgID(p.from, delegator, result.TaskID))
 	return err
 }
 
@@ -482,7 +611,7 @@ func (t *Transport) handleTaskMessage(ctx context.Context, msg jetstream.Msg) er
 			}
 			if t.markStarted(row.LocalID) {
 				admission := A2AAdmission{AdmissionKey: row.LocalID, TaskID: row.TaskID, State: row.State, Revision: row.Revision, Request: req}
-				go t.runAccepted(admission)
+				t.spawnRun(admission)
 			}
 		}
 		return msg.DoubleAck(ctx)
@@ -519,7 +648,7 @@ func (t *Transport) handleTaskMessage(ctx context.Context, msg jetstream.Msg) er
 		return err
 	}
 	if t.markStarted(admission.AdmissionKey) {
-		go t.runAccepted(admission.Admission)
+		t.spawnRun(admission.Admission)
 	}
 	return nil
 }
@@ -547,6 +676,10 @@ func (t *Transport) handleControlMessage(ctx context.Context, msg jetstream.Msg)
 	_ = json.Unmarshal(env.Payload, &payload)
 	switch subject.Control {
 	case ControlKindCancel:
+		if row.Terminal {
+			// Late cancel for a finished task: acknowledge without mutating.
+			break
+		}
 		rev := env.Revision
 		if rev <= row.Revision {
 			rev = row.Revision + 1
@@ -672,7 +805,7 @@ func (t *Transport) startContinuation(row TaskRow, env Envelope, revision int64,
 		Request:      req,
 		Continuation: &A2AContinuation{Kind: kind, Payload: controlPayloadFromEnvelope(env).A2A, Reason: controlPayloadFromEnvelope(env).Reason},
 	}
-	go t.runAccepted(admission)
+	t.spawnRun(admission)
 }
 
 func controlPayloadFromEnvelope(env Envelope) ControlPayload {
@@ -729,6 +862,10 @@ func (t *Transport) handleEventMessage(ctx context.Context, msg jetstream.Msg) e
 			_ = msg.TermWithReason(err.Error())
 			return err
 		}
+		if row.Terminal {
+			// Late accepted event for a finished task: acknowledge without rebinding.
+			return msg.DoubleAck(ctx)
+		}
 		row, err = t.tasks.BindAccepted(ctx, env.MessageID, TaskID(subject.TaskKey), subject.Executor)
 		if err != nil {
 			_ = msg.Nak()
@@ -776,31 +913,40 @@ func (t *Transport) handleEventMessage(ctx context.Context, msg jetstream.Msg) e
 			_ = msg.TermWithReason(err.Error())
 			return err
 		}
+		if row.Terminal {
+			// Late event for a task that already reached a terminal state:
+			// record it idempotently in the event log, but never regress the
+			// stored state and never re-trigger downstream delivery.
+			if _, err := t.tasks.ApplyTaskEvent(ctx, "outbound", TaskID(subject.TaskKey), EventRow{TaskID: TaskID(subject.TaskKey), Revision: revision, EventType: subject.EventKind, State: state, PayloadJSON: string(eventPayload)}, state, taskErr); err != nil {
+				t.log("[a2a] record late event task=%s kind=%s: %v", subject.TaskKey, subject.EventKind, err)
+			}
+			return msg.DoubleAck(ctx)
+		}
 		row, err = t.tasks.ApplyTaskEvent(ctx, "outbound", TaskID(subject.TaskKey), EventRow{TaskID: TaskID(subject.TaskKey), Revision: revision, EventType: subject.EventKind, State: state, PayloadJSON: string(eventPayload)}, state, taskErr)
 		if err != nil {
 			_ = msg.Nak()
 			return err
 		}
 		if t.eventSink != nil {
-			delivered, err := t.tasks.EventDeliveryExists(ctx, TaskID(subject.TaskKey), revision, subject.EventKind)
+			// Claim the delivery slot atomically before invoking the sink so
+			// redelivery or concurrent consumers cannot deliver the same
+			// task/revision/kind to the downstream channel twice.
+			claimed, err := t.tasks.TryMarkEventDelivered(ctx, TaskID(subject.TaskKey), revision, subject.EventKind)
 			if err != nil {
 				_ = msg.Nak()
 				return err
 			}
-			if !delivered {
+			if claimed {
 				if err := t.eventSink(ctx, row, subject.EventKind, payload); err != nil {
 					t.log("[a2a] event delivery failed task=%s kind=%s: %v", subject.TaskKey, subject.EventKind, err)
 					if permanentEventDeliveryError(err) {
-						if markErr := t.tasks.MarkEventDelivered(ctx, TaskID(subject.TaskKey), revision, subject.EventKind); markErr != nil {
-							_ = msg.Nak()
-							return markErr
-						}
 						break
 					}
-					_ = msg.Nak()
-					return err
-				}
-				if err := t.tasks.MarkEventDelivered(ctx, TaskID(subject.TaskKey), revision, subject.EventKind); err != nil {
+					// Transient failure: release the claim so redelivery retries.
+					if unmarkErr := t.tasks.UnmarkEventDelivered(ctx, TaskID(subject.TaskKey), revision, subject.EventKind); unmarkErr != nil {
+						_ = msg.Nak()
+						return unmarkErr
+					}
 					_ = msg.Nak()
 					return err
 				}
@@ -855,15 +1001,34 @@ func (t *Transport) recordAndPublishRejected(ctx context.Context, req TaskExecut
 	return t.publisherFrom(subject.To).PublishRejected(ctx, subject.From, env.MessageID, req.ClientTaskRef, taskErr)
 }
 
-func taskExecutionContext(timeoutSec int) (context.Context, context.CancelFunc) {
-	if timeoutSec <= 0 {
-		return context.WithCancel(context.Background())
+func taskExecutionContext(parent context.Context, timeoutSec int) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
 	}
-	return context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+	if timeoutSec <= 0 {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, time.Duration(timeoutSec)*time.Second)
+}
+
+// spawnRun starts an accepted task goroutine, tracked so Stop can cancel and
+// wait for in-flight executions. It returns false when the transport is
+// already stopping.
+func (t *Transport) spawnRun(admission A2AAdmission) bool {
+	t.mu.Lock()
+	if t.stopped {
+		t.mu.Unlock()
+		return false
+	}
+	t.wg.Add(1)
+	t.mu.Unlock()
+	go t.runAccepted(admission)
+	return true
 }
 
 func (t *Transport) runAccepted(admission A2AAdmission) {
-	ctx, cancel := taskExecutionContext(admission.Request.Delivery.TimeoutSec)
+	defer t.wg.Done()
+	ctx, cancel := taskExecutionContext(t.ctx, admission.Request.Delivery.TimeoutSec)
 	defer cancel()
 	result, err := t.executor.RunA2ATask(ctx, admission)
 	if err != nil {
@@ -1035,27 +1200,6 @@ func (p *Publisher) checkEventRate(now time.Time) error {
 		return nil
 	}
 	return p.rate.allow(now)
-}
-
-func (r *eventRateLimiter) allow(now time.Time) error {
-	if r == nil || r.limit <= 0 {
-		return nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cutoff := now.Add(-time.Minute)
-	kept := r.events[:0]
-	for _, event := range r.events {
-		if event.After(cutoff) {
-			kept = append(kept, event)
-		}
-	}
-	r.events = kept
-	if len(r.events) >= r.limit {
-		return TransportError{Code: ErrorOverloaded, Message: "A2A event rate quota exceeded"}
-	}
-	r.events = append(r.events, now)
-	return nil
 }
 
 func (t *Transport) log(format string, args ...any) {

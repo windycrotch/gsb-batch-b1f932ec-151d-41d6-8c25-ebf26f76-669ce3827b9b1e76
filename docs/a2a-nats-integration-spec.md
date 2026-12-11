@@ -516,6 +516,28 @@ Rules：
 - terminal tasks are immutable。
 - repeated result publish returns previous result, not re-execute。
 
+### 7.1 Event 發布配額、延遲補發與生命週期語義
+
+事件發布端（executor → delegator 的 status/artifact/result/accepted/rejected）在超出 `A2A_MAX_EVENT_RATE_PER_MIN` 配額時不得直接丟棄：
+
+- 超額事件進入有界延遲佇列（預設上限 2048 條），視窗重新開放時由背景 flusher 依序補發；發布呼叫本身立即成功返回，不阻塞執行流程。
+- 延遲佇列以 `Nats-Msg-Id` 為唯一鍵：同一 task/kind/revision 重複入列時原地合併並保留最新 payload；佇列已滿時，終態（result/terminal）事件可擠出最舊的非終態進度事件，其餘情況丟棄新事件並記錄 drop 計數與日誌。
+- 佇列與限流視窗均有界，持續打滿配額的壓力下常駐記憶體增長有固定上限（遠低於 64MB）；正常（未超額）路徑事件即時發布，事件從產生到下游可見的 P95 延遲不得超過 800ms。
+
+下游處理最多一次：
+
+- 消費端先以 `a2a_event_deliveries(task_id, revision, event_type)` 主鍵原子認領，認領成功者才呼叫下游 event sink；重投或並發消費同一事件時只有一個消費者能認領。
+- sink 回傳 transient 錯誤時釋放認領並 NAK 重投；permanent 錯誤保留認領不再重試。
+
+終態保護：
+
+- 任務進入終態後，任何更早或重複修訂的遲到事件只追加事件 log，不得改變已終結的狀態，也不得再觸發一次下游結果回顯；終態後的 accepted/cancel 等控制與事件直接 ack 不再 mutation。
+
+關停與重啟：
+
+- `Transport.Stop` 在 5 秒預算內先停止接收新事件，取消執行中任務並給予有限 grace；仍未終結的 inbound 任務一律落庫為可查詢的終態（canceled），並盡力向委派方發送終態 result 事件（繞過配額、立即發布）。
+- `StartTransport` 啟動時掃描前一進程遺留的非終態 inbound 任務，標記為 failed（`internal`: executor restarted）並通知委派方；重啟後不得有任務停留在進行中狀態。
+
 ## 8. Envelope and canonical payloads
 
 ### 8.1 Envelope
