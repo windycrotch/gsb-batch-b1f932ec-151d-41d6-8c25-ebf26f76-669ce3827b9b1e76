@@ -420,3 +420,10 @@ type testTrafficCounters struct {
 func newTestTrafficCounters() *testTrafficCounters {
 	return &testTrafficCounters{}
 }
+
+// isTimeout reports whether err is a network timeout. It lives in an
+// untagged file because several cross-platform tests use it.
+func isTimeout(err error) bool {
+	netErr, ok := err.(net.Error)
+	return ok && netErr.Timeout()
+}

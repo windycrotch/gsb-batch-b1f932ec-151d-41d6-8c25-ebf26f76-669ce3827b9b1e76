@@ -325,8 +325,14 @@ func (h *ProxyHandler) openClient(c clientEndpoint, ctx *ConnContext) gnet.Actio
 		if _, unixPeer := admissionAddress.(*net.UnixAddr); unixPeer {
 			admissionAddress = internalUnixAdmissionAddress
 		}
-	}
-	if !h.acquireInitialIPLimit(ctx, admissionAddress, conns) {
+		// An internal forwarding candidate terminates on a trusted local hop,
+		// so every client shares the same peer address. Enforcing the per-IP
+		// limit on that address would reject legitimate clients whose real
+		// address arrives only in the authenticated PROXY header. Charge a
+		// provisional slot instead; it migrates to the validated real client
+		// IP (limit enforced) after authentication.
+		h.acquireProvisionalIPLimit(ctx, admissionAddress)
+	} else if !h.acquireInitialIPLimit(ctx, admissionAddress, conns) {
 		return h.failHandshake(ctx, handshakeFailureAdmission)
 	}
 
@@ -652,6 +658,24 @@ func (h *ProxyHandler) acquireInitialIPLimit(ctx *ConnContext, address net.Addr,
 	ctx.ipLimitTracked = true
 	ctx.ipLimitKey = key
 	return true
+}
+
+// acquireProvisionalIPLimit charges the provisional admission slot of an
+// internal forwarding candidate without enforcing the per-IP limit. The
+// candidate's real client IP is unknown until the authenticated preface and
+// PROXY header arrive; the charge migrates there (limit enforced) in
+// transferInitialIPLimit. A candidate that never authenticates keeps this
+// loopback attribution until it closes - it can never rewrite its source.
+func (h *ProxyHandler) acquireProvisionalIPLimit(ctx *ConnContext, address net.Addr) {
+	if h.connLimiter == nil || ctx.ipLimitTracked {
+		return
+	}
+	ip := limiterIP(address)
+	if ip == nil {
+		return
+	}
+	ctx.ipLimitKey = h.connLimiter.AcquireProvisionalIP(ip)
+	ctx.ipLimitTracked = true
 }
 
 func (h *ProxyHandler) transferInitialIPLimit(ctx *ConnContext, address net.Addr, active int64) bool {

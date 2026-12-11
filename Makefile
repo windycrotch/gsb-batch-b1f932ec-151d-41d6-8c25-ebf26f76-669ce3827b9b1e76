@@ -1,4 +1,4 @@
-.PHONY: build install uninstall clean test test-limited test-gnet test-32 bench run
+.PHONY: build install uninstall clean test test-limited test-gnet test-32 bench run test-acceptance
 .DEFAULT_GOAL := build
 
 # Build tags for gnet optimizations:
@@ -102,6 +102,11 @@ test-web-nginx:
 .PHONY: test-synlimit
 test-synlimit:
 	python3 dist/test-synlimit.py
+
+# Reproducible acceptance checks: admission quota attribution with per-IP
+# limits and internal forwarding, concurrency stress latency, shutdown drain.
+test-acceptance:
+	sh acceptance-test.sh
 
 # Run benchmarks
 bench:

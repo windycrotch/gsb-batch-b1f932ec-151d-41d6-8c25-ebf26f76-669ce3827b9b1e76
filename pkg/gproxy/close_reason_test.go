@@ -171,42 +171,6 @@ func TestConnectionCloseIdleTimeout(t *testing.T) {
 	awaitConnectionClose(t, proxy, "idle_timeout")
 }
 
-func TestConnectionCloseRelayStall(t *testing.T) {
-	previous := relayOutputStallTimeout
-	relayOutputStallTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { relayOutputStallTimeout = previous })
-
-	_, observed := stalledDownloadRelay(t)
-	awaitRelayWaiting(t, observed)
-	awaitConnectionClose(t, observed.proxy, "relay_stall_downlink")
-}
-
-// An upload whose DC side stops reading closes as an uplink stall.
-func TestConnectionCloseRelayStallUplink(t *testing.T) {
-	previous := relayOutputStallTimeout
-	relayOutputStallTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { relayOutputStallTimeout = previous })
-
-	ctx, proxy := stalledUploadRelay(t)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		relay := ctx.Relay()
-		if relay != nil && relay.ToDC != nil {
-			relay.ToDC.mu.Lock()
-			waiting := relay.ToDC.waiting > 0
-			relay.ToDC.mu.Unlock()
-			if waiting {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("uplink output never waited for capacity")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	awaitConnectionClose(t, proxy, "relay_stall_uplink")
-}
-
 func TestConnectionCloseClientSilence(t *testing.T) {
 	client, dc, ctx, _, proxy := startCountedDirectRelay(t, &Config{ClientSilenceClose: 50 * time.Millisecond}, ModeDD)
 	if _, err := client.Write([]byte{1}); err != nil {

@@ -69,6 +69,38 @@ func (l *ConnLimiter) TryAcquireIP(ip net.IP) (key string, ok bool) {
 	return l.tryAcquire(keyArr)
 }
 
+// AcquireProvisionalIP charges one slot for the given IP without enforcing
+// the per-key limit. It is used only for the provisional admission of an
+// internal forwarding candidate whose final client IP is not known yet: the
+// authenticated internal hop terminates on loopback or a Unix socket, so
+// enforcing the shared per-IP limit there would reject legitimate clients
+// whose real addresses are still unknown. The charge migrates to the
+// validated real client IP - with the limit enforced - once the internal
+// preface and PROXY header authenticate, and the migration acquires the new
+// slot before releasing this one so the connection is never uncharged.
+func (l *ConnLimiter) AcquireProvisionalIP(ip net.IP) (key string) {
+	if l.maxConns <= 0 {
+		return ""
+	}
+
+	keyArr := l.hashKey(ip, nil)
+	shardIdx := int(keyArr[0]) & limiterShardMask
+	s := &l.shards[shardIdx]
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	counter, exists := s.conns[keyArr]
+	if !exists {
+		var initial int64 = 1
+		s.conns[keyArr] = &initial
+		return string(keyArr[:])
+	}
+
+	atomic.AddInt64(counter, 1)
+	return string(keyArr[:])
+}
+
 func (l *ConnLimiter) hashKey(ip net.IP, secret []byte) [limiterKeySize]byte {
 	// One IPv4 client can arrive as a 16-byte v4-mapped address (dual-stack
 	// listener) or a 4-byte address (WEB stream, PROXY v2). Hash one form.

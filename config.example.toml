@@ -24,6 +24,11 @@ log-level = "info"
 # Maximum connections per IP (0 = unlimited)
 # Applies to ALL connections (including unauthenticated) from a single IP.
 # Protects against connection floods from scanners/probes.
+# With the internal forwarding protocol (web-proxy backend), a connection is
+# admitted on a provisional slot and its quota migrates to the validated real
+# client IP once the authenticated PROXY header arrives, so the local hop
+# address never exhausts the limit; a connection whose real IP is at the
+# limit is rejected.
 # max-connections-per-ip = 100
 
 # Maximum concurrent client connections in every mode.

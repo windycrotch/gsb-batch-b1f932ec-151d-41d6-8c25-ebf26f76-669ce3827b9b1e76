@@ -109,6 +109,10 @@ func TestInternalProxyCandidateSaturationAndClose(t *testing.T) {
 		MaxConnectionsPerIP:   1,
 	}, &testLogger{})
 
+	// Silent candidates share the trusted local peer address, so their
+	// provisional admission must not enforce the per-IP limit: the real
+	// client IP is only known after the authenticated PROXY header. The
+	// limit applies to the validated real IP at migration time.
 	first := newTestMockGnetConn()
 	first.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40000})
 	if _, action := handler.OnOpen(first); action != gnet.None {
@@ -125,11 +129,11 @@ func TestInternalProxyCandidateSaturationAndClose(t *testing.T) {
 
 	second := newTestMockGnetConn()
 	second.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40001})
-	if _, action := handler.OnOpen(second); action != gnet.Close {
-		t.Fatalf("saturated candidate action = %v, want close", action)
+	if _, action := handler.OnOpen(second); action != gnet.None {
+		t.Fatalf("provisional candidate action = %v, want admission", action)
 	}
-	if handler.connLimiter.ActiveConnections() != 1 {
-		t.Fatalf("saturated limiter active = %d", handler.connLimiter.ActiveConnections())
+	if handler.connLimiter.ActiveConnections() != 2 {
+		t.Fatalf("provisional limiter active = %d, want 2", handler.connLimiter.ActiveConnections())
 	}
 
 	handler.OnClose(second, nil)
@@ -221,8 +225,11 @@ func TestInternalProxyUnixCandidateUsesSyntheticLoopbackAdmission(t *testing.T) 
 
 	second := newTestMockGnetConn()
 	second.SetRemoteAddr(&net.UnixAddr{Name: "/run/telego.sock", Net: "unix"})
-	if _, action := handler.OnOpen(second); action != gnet.Close {
-		t.Fatalf("saturated Unix action = %v, want close", action)
+	// Unix candidates share one synthetic loopback admission address, so a
+	// second candidate takes a provisional slot instead of saturating the
+	// per-IP limit before its real client IP is known.
+	if _, action := handler.OnOpen(second); action != gnet.None {
+		t.Fatalf("provisional Unix action = %v, want admission", action)
 	}
 	handler.OnClose(second, nil)
 
