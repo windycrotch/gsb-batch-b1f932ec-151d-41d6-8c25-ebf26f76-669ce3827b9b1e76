@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -30,6 +31,19 @@ import (
 //+kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;delete,namespace=agent
 
+// Clock is the minimal time interface used by the reconciler. Production wires
+// a RealClock; tests and repeatable local scenarios inject a fake clock so that
+// window/grace timing is fully deterministic and fast (no real sleeps).
+type Clock interface {
+	Now() time.Time
+}
+
+// RealClock delegates to time.Now.
+type RealClock struct{}
+
+// Now implements Clock.
+func (RealClock) Now() time.Time { return time.Now() }
+
 // RemediationJobReconciler watches RemediationJob objects and drives the Job lifecycle.
 // It is provider-agnostic — it acts on all RemediationJob objects regardless of source.
 type RemediationJobReconciler struct {
@@ -48,7 +62,44 @@ type RemediationJobReconciler struct {
 	// Correlator holds jobs for the correlation window before dispatching.
 	// nil disables correlation entirely (escape hatch).
 	Correlator *correlator.Correlator
+	// Clock is used for every time-based decision (window holds, recovery
+	// deadlines, staleness, completion timestamps). nil means RealClock.
+	Clock Clock
 }
+
+// now returns the injected time, falling back to the real wall clock.
+func (r *RemediationJobReconciler) now() time.Time {
+	if r.Clock != nil {
+		return r.Clock.Now()
+	}
+	return time.Now()
+}
+
+// Timing constants for the bounded correlation-recovery protocol. They are
+// independent of the configured correlation window so the acceptance budget
+// (peer recovery within 90s of the primary disappearing) always holds, even
+// when the window itself is 30s.
+const (
+	// correlationPollInterval bounds how long a non-primary Pending job or a
+	// Suppressed peer waits between liveness checks of its primary.
+	correlationPollInterval = 10 * time.Second
+	// pendingPrimaryGrace is how long a Pending non-primary waits for its
+	// primary to (re)appear before giving up and dispatching independently.
+	pendingPrimaryGrace = 30 * time.Second
+	// suppressedPrimaryGrace is how long a Suppressed peer waits after
+	// suppression before a missing primary entitles it to recover. Anchored on
+	// the persisted suppression timestamp, so it survives controller restarts.
+	// poll interval + grace = at most ~55s from primary disappearance, well
+	// inside the 90s acceptance budget.
+	suppressedPrimaryGrace = 45 * time.Second
+)
+
+// errRequeueRequested is an internal sentinel returned by dispatch when it has
+// performed side effects (e.g. deleted a phantom Job) and needs the reconcile
+// to run again immediately. It is translated to ctrl.Result{Requeue: true} at
+// the dispatch call sites and never surfaces to the controller-runtime error
+// machinery.
+var errRequeueRequested = errors.New("requeue requested")
 
 // Reconcile implements ctrl.Reconciler.
 func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -137,8 +188,8 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		} else {
 			deadline = rjob.Status.CompletedAt.Time.Add(shortTTL)
 		}
-		if time.Now().Before(deadline) {
-			return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
+		if r.now().Before(deadline) {
+			return ctrl.Result{RequeueAfter: deadline.Sub(r.now())}, nil
 		}
 		if err := r.Delete(ctx, &rjob); err != nil && !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
@@ -174,7 +225,12 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 
 	case v1alpha1.PhaseSuppressed:
-		return ctrl.Result{}, nil
+		// A suppressed peer never dispatches its own Job while its primary is
+		// alive. If the primary has disappeared, recovery is bounded: after the
+		// suppressed grace period the peer is revived to Pending for independent
+		// dispatch. The deadline is anchored on a persisted annotation, so the
+		// wait is finite even across controller restarts.
+		return r.recoverSuppressed(ctx, &rjob)
 
 	case v1alpha1.PhaseDispatched, v1alpha1.PhaseRunning:
 		// Fall through to Step 3 (owned-jobs sync). If the owned batch/v1 Job still
@@ -194,20 +250,67 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	); err != nil {
 		return ctrl.Result{}, err
 	}
-	if len(ownedJobs.Items) > 0 {
-		job := &ownedJobs.Items[0]
+
+	// Split label matches into genuine owned Jobs and stale "phantom" Jobs.
+	// A phantom is a Job created by a previous incarnation of an
+	// identically-named RemediationJob (same fingerprint-derived name,
+	// different RemediationJob UID) whose object was deleted while the Job had
+	// not yet been garbage collected. Adopting it would make this incarnation
+	// inherit a failure it never caused — the source of phantom retry-count
+	// jumps and one-failure permanent failures. Phantoms are deleted, never
+	// adopted and never counted.
+	//
+	// Jobs created by older controller builds carry no controller owner
+	// reference at all; in the absence of conflicting owners they are treated as
+	// owned for backward compatibility.
+	var job *batchv1.Job
+	var phantoms []batchv1.Job
+	for i := range ownedJobs.Items {
+		j := &ownedJobs.Items[i]
+		if r.isOwnedJob(&rjob, j) {
+			if job == nil {
+				job = j
+			}
+			continue
+		}
+		phantoms = append(phantoms, *j)
+	}
+	for i := range phantoms {
+		p := phantoms[i]
+		if r.Log != nil {
+			r.Log.Warn("removing stale batch/v1 Job owned by a previous RemediationJob incarnation",
+				zap.String("remediationJob", rjob.Name),
+				zap.String("job", p.Name),
+				zap.String("jobUID", string(p.UID)),
+			)
+		}
+		if err := r.Delete(ctx, &p); err != nil && !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("deleting stale phantom Job: %w", err)
+		}
+	}
+
+	if job != nil {
 		newPhase := syncPhaseFromJob(job)
 		rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
 		rjob.Status.Phase = newPhase
 		var effectiveMaxRetries int32
 		if newPhase == v1alpha1.PhaseSucceeded || newPhase == v1alpha1.PhaseFailed {
 			if newPhase == v1alpha1.PhaseFailed {
-				// Only increment RetryCount when transitioning *into* Failed for the
-				// first time (not on subsequent reconciles of an already-Failed rjob).
-				// rjobCopy holds the pre-mutation phase; rjob.Status.Phase has already
-				// been set to newPhase above, so compare against the copy.
-				if rjobCopy.Status.Phase != v1alpha1.PhaseFailed {
+				// Exactly-once retry accounting. A failure is counted only when:
+				//   1. this rjob has not already recorded a failure for this Job
+				//      (LastFailedJobUID differs), and
+				//   2. the rjob is not already in a Failed/PermanentlyFailed
+				//      phase from a prior counted failure.
+				// Both guards are persisted in the status subresource, so the
+				// guarantee holds under concurrent reconciles, retried status
+				// patches and controller restarts: one physical Job failure can
+				// increment RetryCount at most once.
+				alreadyCounted := rjob.Status.LastFailedJobUID == string(job.UID) ||
+					rjobCopy.Status.Phase == v1alpha1.PhaseFailed ||
+					rjobCopy.Status.Phase == v1alpha1.PhasePermanentlyFailed
+				if !alreadyCounted {
 					rjob.Status.RetryCount++
+					rjob.Status.LastFailedJobUID = string(job.UID)
 				}
 				maxRetries := rjob.Spec.MaxRetries
 				if maxRetries <= 0 {
@@ -221,14 +324,14 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 						Status:             metav1.ConditionTrue,
 						Reason:             "RetryCapReached",
 						Message:            fmt.Sprintf("RetryCount %d reached MaxRetries %d", rjob.Status.RetryCount, maxRetries),
-						LastTransitionTime: metav1.Now(),
+						LastTransitionTime: metav1.NewTime(r.now()),
 					})
-				} else {
+				} else if !alreadyCounted {
 					apimeta.SetStatusCondition(&rjob.Status.Conditions, metav1.Condition{
 						Type:               v1alpha1.ConditionJobFailed,
 						Status:             metav1.ConditionTrue,
 						Reason:             string(newPhase),
-						LastTransitionTime: metav1.Now(),
+						LastTransitionTime: metav1.NewTime(r.now()),
 					})
 				}
 			} else {
@@ -236,12 +339,12 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 					Type:               v1alpha1.ConditionJobComplete,
 					Status:             metav1.ConditionTrue,
 					Reason:             string(newPhase),
-					LastTransitionTime: metav1.Now(),
+					LastTransitionTime: metav1.NewTime(r.now()),
 				})
 			}
 
 			if rjob.Status.CompletedAt == nil {
-				now := metav1.Now()
+				now := metav1.NewTime(r.now())
 				rjob.Status.CompletedAt = &now
 			}
 			// Emit job duration metric on terminal transitions (first time only,
@@ -266,6 +369,9 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 		if rjob.Status.JobRef == "" {
 			rjob.Status.JobRef = job.Name
+		}
+		if rjob.Status.LastAttemptJobUID == "" {
+			rjob.Status.LastAttemptJobUID = string(job.UID)
 		}
 		if newPhase == v1alpha1.PhaseSucceeded &&
 			job.Annotations["mechanic.io/dry-run"] == "true" &&
@@ -346,7 +452,7 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if r.Correlator != nil {
 		window := time.Duration(r.Cfg.CorrelationWindowSeconds) * time.Second
 		if window > 0 {
-			age := time.Since(rjob.CreationTimestamp.Time)
+			age := r.now().Sub(rjob.CreationTimestamp.Time)
 			if age < window {
 				return ctrl.Result{RequeueAfter: window - age}, nil
 			}
@@ -361,35 +467,22 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 		if found {
 			if group.PrimaryUID != rjob.UID {
-				var primaryJob v1alpha1.RemediationJob
-				primaryGone := true
-				var allInNS v1alpha1.RemediationJobList
-				if listErr := r.List(ctx, &allInNS,
-					client.InNamespace(r.Cfg.AgentNamespace),
-					client.MatchingLabels{"app.kubernetes.io/managed-by": "mechanic-watcher"},
-				); listErr != nil {
-					return ctrl.Result{}, fmt.Errorf("listing all jobs to check primary liveness: %w", listErr)
-				} else {
-					for i := range allInNS.Items {
-						if allInNS.Items[i].UID == group.PrimaryUID {
-							primaryJob = allInNS.Items[i]
-							primaryGone = false
-							break
-						}
-					}
-				}
-				_ = primaryJob
-				gracePeriod := 3 * time.Duration(r.Cfg.CorrelationWindowSeconds) * time.Second
-				waitedLongEnough := time.Since(rjob.CreationTimestamp.Time) > gracePeriod+window
+				// Non-primary candidate. It must never suppress or dispatch itself
+				// while the group can still form: it simply waits. The wait is
+				// bounded by pendingPrimaryGrace measured from creation, so a
+				// primary that disappears before suppression cannot strand this
+				// job in Pending forever.
+				primaryGone := r.primaryGone(ctx, group.PrimaryUID)
+				waitedLongEnough := r.now().Sub(rjob.CreationTimestamp.Time) > pendingPrimaryGrace
 				if primaryGone && waitedLongEnough {
 					if r.Log != nil {
-						r.Log.Warn("correlation: primary disappeared after grace period; falling back to solo dispatch",
+						r.Log.Warn("correlation: primary absent past grace period; falling back to solo dispatch",
 							zap.String("remediationJob", rjob.Name),
 							zap.String("expectedPrimaryUID", string(group.PrimaryUID)),
 						)
 					}
 				} else {
-					return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+					return ctrl.Result{RequeueAfter: correlationPollInterval}, nil
 				}
 			}
 
@@ -399,6 +492,10 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				} else if existing := rjob.Labels[domain.CorrelationGroupIDLabel]; existing != "" {
 					group.GroupID = existing
 				}
+				// Suppress all correlated peers BEFORE dispatching this primary.
+				// Suppression is conflict-retried on a fresh object, and every
+				// transition is conditional on the peer still being Pending, so a
+				// peer that raced ahead to dispatch is never overwritten.
 				if err := r.suppressCorrelatedPeers(ctx, peers, group); err != nil {
 					return ctrl.Result{}, err
 				}
@@ -424,7 +521,18 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 						zap.Int("correlatedPeers", len(group.CorrelatedUIDs)),
 					)
 				}
-				return ctrl.Result{}, r.dispatch(ctx, &rjob, group.AllFindings)
+				// Re-read immediately before dispatch and refuse to dispatch
+				// unless still Pending. This closes the suppress/dispatch race:
+				// if another reconciler suppressed this object in the meantime,
+				// the two states (suppressed AND dispatched) can never coexist.
+				latest, err := r.ensureDispatchable(ctx, &rjob)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				if latest == nil {
+					return ctrl.Result{Requeue: true}, nil
+				}
+				return r.dispatchResult(ctx, latest, group.AllFindings)
 			}
 		}
 
@@ -469,7 +577,14 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			} else if limited {
 				return result, nil
 			}
-			return ctrl.Result{}, r.dispatch(ctx, &rjob, recoveredFindings)
+			latest, err := r.ensureDispatchable(ctx, &rjob)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if latest == nil {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return r.dispatchResult(ctx, latest, recoveredFindings)
 		}
 	}
 
@@ -480,8 +595,20 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return result, nil
 	}
 
+	// Final pre-dispatch fence: re-read and dispatch only while still Pending.
+	// Together with the injection check and concurrency gate above, this keeps
+	// the invariant that a RemediationJob is never both suppressed and
+	// dispatched.
+	latest, err := r.ensureDispatchable(ctx, &rjob)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if latest == nil {
+		return ctrl.Result{Requeue: true}, nil
+	}
+
 	// Step 5+6+7: build, create, and dispatch the Job with no correlated findings.
-	return ctrl.Result{}, r.dispatch(ctx, &rjob, nil)
+	return r.dispatchResult(ctx, latest, nil)
 }
 
 // DryRunCMName returns the name of the ConfigMap written by the agent at the
@@ -562,6 +689,197 @@ func syncPhaseFromJob(job *batchv1.Job) v1alpha1.RemediationJobPhase {
 	return v1alpha1.PhaseDispatched
 }
 
+// isOwnedJob reports whether the batch/v1 Job legitimately belongs to this
+// RemediationJob incarnation. A Job is owned when its controller owner
+// reference points at rjob's UID. Jobs that predate owner references (older
+// builds) have no controller owner; they are treated as owned only when no
+// controller reference to a different UID exists, which keeps label-based
+// backward compatibility while rejecting Jobs whose controller is another,
+// deleted RemediationJob (the phantom-incarnation case).
+func (r *RemediationJobReconciler) isOwnedJob(rjob *v1alpha1.RemediationJob, job *batchv1.Job) bool {
+	controllerRef := metav1.GetControllerOf(job)
+	if controllerRef == nil {
+		// Legacy Job without a controller owner: accept unless this rjob already
+		// tracks a different attempt, in which case an unowned Job cannot belong
+		// to the current incarnation.
+		return rjob.Status.LastAttemptJobUID == "" || rjob.Status.LastAttemptJobUID == string(job.UID)
+	}
+	if controllerRef.Kind != "RemediationJob" {
+		return false
+	}
+	return controllerRef.UID == rjob.UID
+}
+
+// primaryGone reports whether a RemediationJob with primaryUID still exists in
+// the agent namespace, across ALL phases. A primary that merely left the
+// Pending peer set (e.g. it dispatched) is NOT gone. A list error is treated as
+// "not gone" so a transient API failure can never trigger premature solo
+// dispatch; the bounded requeue will re-check on the next reconcile.
+func (r *RemediationJobReconciler) primaryGone(ctx context.Context, primaryUID types.UID) bool {
+	var allInNS v1alpha1.RemediationJobList
+	if err := r.List(ctx, &allInNS,
+		client.InNamespace(r.Cfg.AgentNamespace),
+		client.MatchingLabels{"app.kubernetes.io/managed-by": "mechanic-watcher"},
+	); err != nil {
+		return false
+	}
+	for i := range allInNS.Items {
+		if allInNS.Items[i].UID == primaryUID {
+			return false
+		}
+	}
+	return true
+}
+
+// ensureDispatchable re-reads the RemediationJob immediately before a dispatch
+// and returns the fresh object only while it is still in a dispatchable state
+// (Pending, no owned Job reference). It is the final serialization fence that
+// prevents the "suppressed AND dispatched" state:
+//
+//   - If the object was suppressed, cancelled or otherwise moved out of
+//     Pending between the correlation decision and dispatch, it returns
+//     (nil, nil) and the caller requeues instead of creating a Job.
+//   - A NotFound means the object was deleted; (nil, nil) likewise stops the
+//     dispatch.
+//   - A conflict/transient error is returned for the standard reconcile retry.
+func (r *RemediationJobReconciler) ensureDispatchable(ctx context.Context, rjob *v1alpha1.RemediationJob) (*v1alpha1.RemediationJob, error) {
+	var fresh v1alpha1.RemediationJob
+	if err := r.Get(ctx, client.ObjectKeyFromObject(rjob), &fresh); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if fresh.Status.Phase != v1alpha1.PhasePending {
+		if r.Log != nil {
+			r.Log.Info("dispatch aborted: RemediationJob no longer Pending",
+				zap.String("remediationJob", rjob.Name),
+				zap.String("phase", string(fresh.Status.Phase)),
+			)
+		}
+		return nil, nil
+	}
+	return &fresh, nil
+}
+
+// reviveToPending moves a Suppressed RemediationJob back to Pending and strips
+// its correlation role so it can be independently dispatched on a subsequent
+// reconcile. It is conflict-retried against a fresh server object: if the peer
+// already left Suppressed (e.g. the primary reappeared and re-evaluated it),
+// the transition is skipped.
+func (r *RemediationJobReconciler) reviveToPending(ctx context.Context, rjob *v1alpha1.RemediationJob) error {
+	return r.retryOnConflict(func() error {
+		var fresh v1alpha1.RemediationJob
+		if err := r.Get(ctx, client.ObjectKeyFromObject(rjob), &fresh); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if fresh.Status.Phase != v1alpha1.PhaseSuppressed {
+			return nil
+		}
+		base := fresh.DeepCopyObject().(*v1alpha1.RemediationJob)
+		fresh.Status.Phase = v1alpha1.PhasePending
+		apimeta.SetStatusCondition(&fresh.Status.Conditions, metav1.Condition{
+			Type:               v1alpha1.ConditionCorrelationSuppressed,
+			Status:             metav1.ConditionFalse,
+			Reason:             "PrimaryLost",
+			Message:            "correlation primary disappeared past grace period; reviving for independent dispatch",
+			LastTransitionTime: metav1.NewTime(r.now()),
+		})
+		if err := r.Status().Patch(ctx, &fresh, client.MergeFrom(base)); err != nil {
+			return err
+		}
+		if fresh.Labels != nil {
+			if _, ok := fresh.Labels[domain.CorrelationGroupRoleLabel]; !ok {
+				return nil
+			}
+			labelBase := fresh.DeepCopyObject().(*v1alpha1.RemediationJob)
+			delete(fresh.Labels, domain.CorrelationGroupRoleLabel)
+			if err := r.Patch(ctx, &fresh, client.MergeFrom(labelBase)); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// recoverSuppressed implements bounded recovery for a Suppressed peer. While
+// the named primary still exists the peer stays Suppressed and re-polls at
+// correlationPollInterval, so it can never dispatch its own Job concurrently
+// with the primary. Once the primary is gone:
+//
+//   - before suppressedPrimaryGrace elapses (anchored on the persisted
+//     suppression timestamp), keep polling;
+//   - afterwards, revive the peer to Pending for independent dispatch.
+//
+// If the primary UID annotation is missing (older object written before this
+// annotation existed), the peer falls back to the window-based deadline so it
+// still recovers in finite time. The maximum time from primary disappearance
+// to revival is suppressedPrimaryGrace + correlationPollInterval (~55s),
+// inside the required 90s budget.
+func (r *RemediationJobReconciler) recoverSuppressed(ctx context.Context, rjob *v1alpha1.RemediationJob) (ctrl.Result, error) {
+	primaryUID := types.UID(rjob.Annotations[domain.CorrelationPrimaryUIDAnnotation])
+	if primaryUID != "" && !r.primaryGone(ctx, primaryUID) {
+		// Primary alive: stay suppressed, re-check on the poll interval.
+		return ctrl.Result{RequeueAfter: correlationPollInterval}, nil
+	}
+
+	suppressedAt := r.suppressedSince(rjob)
+	deadline := suppressedAt.Add(suppressedPrimaryGrace)
+	if r.now().Before(deadline) {
+		// Primary is gone but the grace window is still open; keep waiting so a
+		// briefly-restarting primary does not cause duplicate investigations.
+		return ctrl.Result{RequeueAfter: correlationPollInterval}, nil
+	}
+
+	if r.Log != nil {
+		r.Log.Warn("correlation: suppressed peer recovering after primary loss",
+			zap.String("remediationJob", rjob.Name),
+			zap.String("groupID", rjob.Status.CorrelationGroupID),
+			zap.String("expectedPrimaryUID", string(primaryUID)),
+		)
+	}
+	// Primary gone past the grace period: this peer becomes an independent
+	// investigation. Revival returns it to Pending; the next reconcile runs the
+	// normal window/dispatch path.
+	if err := r.reviveToPending(ctx, rjob); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{Requeue: true}, nil
+}
+
+// suppressedSince returns the timestamp at which the rjob was suppressed,
+// falling back to the object creation time when the annotation is absent or
+// unparseable (objects produced by older controller builds).
+func (r *RemediationJobReconciler) suppressedSince(rjob *v1alpha1.RemediationJob) time.Time {
+	if raw := rjob.Annotations[domain.CorrelationSuppressedAtAnnotation]; raw != "" {
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			return t
+		}
+	}
+	return rjob.CreationTimestamp.Time
+}
+
+// retryOnConflict runs fn, retrying from scratch on API conflict errors a
+// bounded number of times. Every read-modify-write transition that must
+// converge under concurrent reconcilers goes through this helper.
+func (r *RemediationJobReconciler) retryOnConflict(fn func() error) error {
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		lastErr = fn()
+		if lastErr == nil {
+			return nil
+		}
+		if !apierrors.IsConflict(lastErr) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
 // pendingPeers lists all Pending RemediationJob objects in AgentNamespace,
 // excluding the candidate itself. Returns an error if the API server is unavailable
 // so the caller can requeue rather than silently treating the cluster as having zero peers.
@@ -617,14 +935,49 @@ func (r *RemediationJobReconciler) suppressCorrelatedPeers(
 	return nil
 }
 
+// dispatchResult runs dispatch and maps the internal errRequeueRequested
+// sentinel to an immediate requeue Result. All other errors propagate normally.
+func (r *RemediationJobReconciler) dispatchResult(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+	correlatedFindings []v1alpha1.FindingSpec,
+) (ctrl.Result, error) {
+	if err := r.dispatch(ctx, rjob, correlatedFindings); err != nil {
+		if errors.Is(err, errRequeueRequested) {
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
 // dispatch builds and creates the batch/v1 Job, then patches the RemediationJob
 // status to Dispatched. correlatedFindings is non-nil when this is a correlated
 // primary job; nil means single-finding dispatch.
+//
+// The injection check and concurrency gate run in the caller before this point
+// and are preserved unchanged. This function additionally refuses to create a
+// Job for anything that is no longer Pending, and records the created Job's UID
+// in LastAttemptJobUID so a later incarnation of an identically-named
+// RemediationJob can detect and purge the stale Job instead of adopting it.
 func (r *RemediationJobReconciler) dispatch(
 	ctx context.Context,
 	rjob *v1alpha1.RemediationJob,
 	correlatedFindings []v1alpha1.FindingSpec,
 ) error {
+	// Invariant fence: never build or create a Job unless the object is still
+	// Pending at the moment of dispatch. Callers re-read via
+	// ensureDispatchable; this guard is the last line of defence against a
+	// concurrent suppression landing in between.
+	if rjob.Status.Phase != v1alpha1.PhasePending {
+		if r.Log != nil {
+			r.Log.Info("dispatch skipped: RemediationJob is not Pending",
+				zap.String("remediationJob", rjob.Name),
+				zap.String("phase", string(rjob.Status.Phase)),
+			)
+		}
+		return nil
+	}
 	if domain.DetectInjection(rjob.Spec.Finding.Errors) || domain.DetectInjection(rjob.Spec.Finding.Details) {
 		if r.Log != nil {
 			r.Log.Warn("injection detected in RemediationJob spec — suppressing dispatch",
@@ -643,7 +996,7 @@ func (r *RemediationJobReconciler) dispatch(
 				Status:             metav1.ConditionTrue,
 				Reason:             "InjectionDetected",
 				Message:            "injection pattern detected in finding; dispatch suppressed",
-				LastTransitionTime: metav1.Now(),
+				LastTransitionTime: metav1.NewTime(r.now()),
 			})
 			return r.Status().Patch(ctx, rjob, client.MergeFrom(rjobCopy))
 		}
@@ -660,10 +1013,25 @@ func (r *RemediationJobReconciler) dispatch(
 			if getErr := r.Get(ctx, client.ObjectKeyFromObject(job), &existing); getErr != nil {
 				return getErr
 			}
+			// A same-named Job that belongs to a previous RemediationJob
+			// incarnation is a phantom: delete it and requeue so a fresh Job is
+			// created on the next reconcile rather than adopting a stranger's
+			// state (which would corrupt retry accounting).
+			if !r.isOwnedJob(rjob, &existing) {
+				if delErr := r.Delete(ctx, &existing); delErr != nil && !apierrors.IsNotFound(delErr) {
+					return fmt.Errorf("deleting pre-existing phantom Job: %w", delErr)
+				}
+				// Phantom removed; request an immediate requeue so the next
+				// reconcile creates the genuine owned Job.
+				return errRequeueRequested
+			}
 			rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
 			rjob.Status.Phase = syncPhaseFromJob(&existing)
 			if rjob.Status.JobRef == "" {
 				rjob.Status.JobRef = existing.Name
+			}
+			if rjob.Status.LastAttemptJobUID == "" {
+				rjob.Status.LastAttemptJobUID = string(existing.UID)
 			}
 			if patchErr := r.Status().Patch(ctx, rjob, client.MergeFrom(rjobCopy)); patchErr != nil {
 				return patchErr
@@ -678,9 +1046,10 @@ func (r *RemediationJobReconciler) dispatch(
 	}
 
 	rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
-	now := metav1.Now()
+	now := metav1.NewTime(r.now())
 	rjob.Status.Phase = v1alpha1.PhaseDispatched
 	rjob.Status.JobRef = job.Name
+	rjob.Status.LastAttemptJobUID = string(job.UID)
 	rjob.Status.DispatchedAt = &now
 	apimeta.SetStatusCondition(&rjob.Status.Conditions, metav1.Condition{
 		Type:               v1alpha1.ConditionJobDispatched,
@@ -710,50 +1079,70 @@ func (r *RemediationJobReconciler) dispatch(
 
 // transitionSuppressed patches the RemediationJob to PhaseSuppressed, sets
 // CorrelationGroupID, appends the ConditionCorrelationSuppressed condition,
-// and labels the object with its correlation group role.
-// It is idempotent: if the job is already Suppressed it returns nil without
-// re-patching (avoids spurious LastTransitionTime churn on re-reconcile).
-// It also guards against stale-read races: if the job transitioned out of Pending
-// between pendingPeers() and this call (e.g. it was dispatched by another goroutine),
-// it is skipped — only Pending jobs should be suppressed.
+// labels the object with its correlation group role, and records the primary
+// UID plus suppression timestamp used by the bounded-recovery path.
+//
+// It is safe under concurrency: every attempt operates on a freshly re-read
+// object and only Pending jobs are transitioned, so a job that raced ahead and
+// dispatched itself is never overwritten (no "suppressed AND dispatched"
+// state). Conflicts are retried on the fresh object. Repeated calls for an
+// already-Suppressed job are no-ops, avoiding condition churn.
 func (r *RemediationJobReconciler) transitionSuppressed(
 	ctx context.Context,
 	rjob *v1alpha1.RemediationJob,
 	groupID string,
 	primaryUID types.UID,
 ) error {
-	// Idempotency guard: skip if already suppressed — avoids spurious condition churn.
-	if rjob.Status.Phase == v1alpha1.PhaseSuppressed {
-		return nil
-	}
-	// Phase guard: only suppress Pending jobs. If the job transitioned out of Pending
-	// between pendingPeers() listing it and this suppression call (stale-read race),
-	// do not touch it — patching a non-Pending job would corrupt its terminal state.
-	if rjob.Status.Phase != v1alpha1.PhasePending {
-		return nil
-	}
-	rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
-	rjob.Status.Phase = v1alpha1.PhaseSuppressed
-	rjob.Status.CorrelationGroupID = groupID
-	apimeta.SetStatusCondition(&rjob.Status.Conditions, metav1.Condition{
-		Type:               v1alpha1.ConditionCorrelationSuppressed,
-		Status:             metav1.ConditionTrue,
-		Reason:             "CorrelatedGroupFound",
-		Message:            fmt.Sprintf("suppressed: primary job UID %s handles investigation", string(primaryUID)),
-		LastTransitionTime: metav1.Now(),
-	})
-	metrics.RecordSuppressed(metrics.ReasonCorrelationSuppressed)
-	if err := r.Status().Patch(ctx, rjob, client.MergeFrom(rjobCopy)); err != nil {
-		return err
-	}
+	return r.retryOnConflict(func() error {
+		var fresh v1alpha1.RemediationJob
+		if err := r.Get(ctx, client.ObjectKeyFromObject(rjob), &fresh); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		// Idempotency guard: skip if already suppressed.
+		if fresh.Status.Phase == v1alpha1.PhaseSuppressed {
+			return nil
+		}
+		// Phase guard: only suppress Pending jobs. If the job transitioned out of
+		// Pending between pendingPeers() and this call (e.g. it dispatched on
+		// another worker), do not touch it.
+		if fresh.Status.Phase != v1alpha1.PhasePending {
+			return nil
+		}
 
-	rjobCopy2 := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
-	if rjob.Labels == nil {
-		rjob.Labels = make(map[string]string)
-	}
-	rjob.Labels[domain.CorrelationGroupIDLabel] = groupID
-	rjob.Labels[domain.CorrelationGroupRoleLabel] = domain.CorrelationRoleCorrelated
-	return r.Patch(ctx, rjob, client.MergeFrom(rjobCopy2))
+		statusBase := fresh.DeepCopyObject().(*v1alpha1.RemediationJob)
+		fresh.Status.Phase = v1alpha1.PhaseSuppressed
+		fresh.Status.CorrelationGroupID = groupID
+		apimeta.SetStatusCondition(&fresh.Status.Conditions, metav1.Condition{
+			Type:               v1alpha1.ConditionCorrelationSuppressed,
+			Status:             metav1.ConditionTrue,
+			Reason:             "CorrelatedGroupFound",
+			Message:            fmt.Sprintf("suppressed: primary job UID %s handles investigation", string(primaryUID)),
+			LastTransitionTime: metav1.NewTime(r.now()),
+		})
+		if err := r.Status().Patch(ctx, &fresh, client.MergeFrom(statusBase)); err != nil {
+			return err
+		}
+
+		labelBase := fresh.DeepCopyObject().(*v1alpha1.RemediationJob)
+		if fresh.Labels == nil {
+			fresh.Labels = make(map[string]string)
+		}
+		fresh.Labels[domain.CorrelationGroupIDLabel] = groupID
+		fresh.Labels[domain.CorrelationGroupRoleLabel] = domain.CorrelationRoleCorrelated
+		if fresh.Annotations == nil {
+			fresh.Annotations = make(map[string]string)
+		}
+		fresh.Annotations[domain.CorrelationPrimaryUIDAnnotation] = string(primaryUID)
+		fresh.Annotations[domain.CorrelationSuppressedAtAnnotation] = r.now().UTC().Format(time.RFC3339)
+		if err := r.Patch(ctx, &fresh, client.MergeFrom(labelBase)); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		metrics.RecordSuppressed(metrics.ReasonCorrelationSuppressed)
+		return nil
+	})
 }
 
 // jobStalenessTimeout is the maximum age a batch/v1 Job may have with no active
@@ -773,7 +1162,7 @@ const jobStalenessTimeout = 30 * time.Minute
 //     CompletionTime alone produces false negatives.
 //   - It is older than jobStalenessTimeout with no active, succeeded, or failed
 //     pods — it is stuck in an unknown intermediate state and should not hold a slot.
-func isJobActive(j *batchv1.Job) bool {
+func (r *RemediationJobReconciler) isJobActive(j *batchv1.Job) bool {
 	if j.Status.Succeeded > 0 {
 		return false
 	}
@@ -785,7 +1174,7 @@ func isJobActive(j *batchv1.Job) bool {
 		return false
 	}
 	if j.Status.Active == 0 && j.Status.Failed == 0 &&
-		time.Since(j.CreationTimestamp.Time) > jobStalenessTimeout {
+		r.now().Sub(j.CreationTimestamp.Time) > jobStalenessTimeout {
 		return false
 	}
 	return true
@@ -808,7 +1197,7 @@ func (r *RemediationJobReconciler) concurrencyGate(ctx context.Context) (bool, c
 	}
 	activeCount := 0
 	for i := range jobs.Items {
-		if isJobActive(&jobs.Items[i]) {
+		if r.isJobActive(&jobs.Items[i]) {
 			activeCount++
 		}
 	}

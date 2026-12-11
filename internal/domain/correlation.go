@@ -2,8 +2,6 @@ package domain
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -26,6 +24,17 @@ const (
 	// Kubernetes node name of the failing pod. MultiPodSameNodeRule reads this annotation
 	// to group pods that fail on the same node.
 	NodeNameAnnotation = "mechanic.io/node-name"
+	// CorrelationPrimaryUIDAnnotation is written on a Suppressed RemediationJob
+	// when its group's primary suppresses it. It records the primary object's UID
+	// so the bounded-recovery path can later decide whether the primary still
+	// exists without parsing condition messages.
+	CorrelationPrimaryUIDAnnotation = "mechanic.io/correlation-primary-uid"
+	// CorrelationSuppressedAtAnnotation is written on a Suppressed
+	// RemediationJob with the RFC3339 timestamp at which suppression happened.
+	// It anchors the bounded-recovery timer: if the primary is gone and this
+	// timestamp is older than the recovery grace period, the suppressed peer is
+	// either revived to independent dispatch or explicitly terminated.
+	CorrelationSuppressedAtAnnotation = "mechanic.io/correlation-suppressed-at"
 )
 
 // CorrelationResult is returned by a CorrelationRule evaluation.
@@ -50,14 +59,4 @@ type CorrelationRule interface {
 	// Evaluate returns a CorrelationResult. If Matched is false, the rule did
 	// not find a correlation; the correlator tries the next rule.
 	Evaluate(ctx context.Context, candidate *v1alpha1.RemediationJob, peers []*v1alpha1.RemediationJob, c client.Client) (CorrelationResult, error)
-}
-
-// NewCorrelationGroupID returns a 12-character lowercase hex string suitable
-// for use as a correlation group identifier.
-func NewCorrelationGroupID() string {
-	b := make([]byte, 6)
-	if _, err := rand.Read(b); err != nil {
-		panic("correlation: failed to read random bytes: " + err.Error())
-	}
-	return hex.EncodeToString(b)
 }

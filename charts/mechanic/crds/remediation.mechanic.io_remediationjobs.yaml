@@ -321,12 +321,28 @@ spec:
                 type: string
               retryCount:
                 description: |-
-                  RetryCount is the number of times the owned batch/v1 Job has entered the
-                  Failed state. Incremented by RemediationJobReconciler each time the job
-                  transitions to PhaseFailed. Read by SourceProviderReconciler to decide
+                  RetryCount is the number of distinct owned batch/v1 Job attempts whose
+                  terminal state was Failed. It is incremented exactly once per failed Job
+                  (keyed by LastFailedJobUID) — never per reconcile — so concurrent
+                  reconciles, retried status patches and controller restarts cannot make one
+                  physical failure count twice. Read by SourceProviderReconciler to decide
                   whether to re-dispatch or tombstone.
                 format: int32
                 type: integer
+              lastFailedJobUID:
+                description: |-
+                  LastFailedJobUID records the UID of the batch/v1 Job whose terminal failure
+                  most recently incremented RetryCount. Together with RetryCount it forms the
+                  persisted exactly-once guard: a failure is counted only when the failing
+                  Job's UID differs from this value. Empty before the first failure.
+                type: string
+              lastAttemptJobUID:
+                description: |-
+                  LastAttemptJobUID records the UID of the batch/v1 Job most recently
+                  dispatched for this RemediationJob. It rejects "phantom" Jobs left over from
+                  a previous incarnation of an identically-named RemediationJob that has not
+                  yet been garbage collected.
+                type: string
               sinkRef:
                 description: |-
                   SinkRef identifies the GitHub PR or issue opened by the agent.

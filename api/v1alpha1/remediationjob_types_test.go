@@ -158,6 +158,29 @@ func TestRemediationJob_DeepCopyInto_NilConditions(t *testing.T) {
 	}
 }
 
+func TestRemediationJob_DeepCopyInto_RetryGuardFields(t *testing.T) {
+	original := &v1alpha1.RemediationJob{
+		Status: v1alpha1.RemediationJobStatus{
+			RetryCount:        2,
+			LastFailedJobUID:  "job-uid-2",
+			LastAttemptJobUID: "attempt-uid-9",
+		},
+	}
+	var dst v1alpha1.RemediationJob
+	original.DeepCopyInto(&dst)
+	if dst.Status.RetryCount != 2 ||
+		dst.Status.LastFailedJobUID != "job-uid-2" ||
+		dst.Status.LastAttemptJobUID != "attempt-uid-9" {
+		t.Fatalf("retry guard fields not copied: %+v", dst.Status)
+	}
+	// Value types: mutating the copy must not reach the original.
+	dst.Status.RetryCount = 99
+	dst.Status.LastFailedJobUID = "changed"
+	if original.Status.RetryCount != 2 || original.Status.LastFailedJobUID != "job-uid-2" {
+		t.Fatal("mutating copied retry guard fields affected the original")
+	}
+}
+
 func TestRemediationJob_DeepCopyInto_DispatchedAtIndependent(t *testing.T) {
 	now := metav1.NewTime(time.Now())
 	original := &v1alpha1.RemediationJob{

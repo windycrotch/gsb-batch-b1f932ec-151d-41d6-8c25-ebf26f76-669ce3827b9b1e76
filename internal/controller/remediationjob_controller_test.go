@@ -1138,9 +1138,19 @@ func TestRemediationJobReconciler_InjectionInErrors_Suppress(t *testing.T) {
 func TestRemediationJobReconciler_Suppressed_ReturnsNil(t *testing.T) {
 	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
 	rjob := newRJob("test-rjob", fp)
+	// Recent creation + a live primary annotation: the peer must stay
+	// Suppressed and merely schedule a bounded re-poll, never dispatch.
+	rjob.CreationTimestamp = metav1.NewTime(time.Now())
 	rjob.Status.Phase = v1alpha1.PhaseSuppressed
+	rjob.Annotations = map[string]string{
+		domain.CorrelationPrimaryUIDAnnotation:   "uid-live-primary",
+		domain.CorrelationSuppressedAtAnnotation: time.Now().UTC().Format(time.RFC3339),
+	}
+	primary := newRJob("live-primary", "0000000000000000000000000000000000000000000000000000000000000000")
+	primary.UID = "uid-live-primary"
+	primary.Status.Phase = v1alpha1.PhaseDispatched
 
-	c := newFakeClient(t, rjob)
+	c := newFakeClient(t, rjob, primary)
 	jb := &fakeJobBuilder{}
 	r := newReconciler(t, c, jb, defaultCfg())
 
@@ -1148,11 +1158,20 @@ func TestRemediationJobReconciler_Suppressed_ReturnsNil(t *testing.T) {
 	if err != nil {
 		t.Errorf("expected nil error for Suppressed phase, got %v", err)
 	}
-	if result.RequeueAfter != 0 || result.Requeue {
-		t.Errorf("expected zero Result for Suppressed phase, got %+v", result)
+	if result.RequeueAfter != 10*time.Second || result.Requeue {
+		t.Errorf("expected bounded RequeueAfter=10s for Suppressed peer with live primary, got %+v", result)
 	}
 	if len(jb.calls) != 0 {
 		t.Error("expected no Build() calls for Suppressed phase")
+	}
+
+	var updated v1alpha1.RemediationJob
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "test-rjob", Namespace: testNamespace}, &updated); err != nil {
+		t.Fatalf("get rjob: %v", err)
+	}
+	if updated.Status.Phase != v1alpha1.PhaseSuppressed {
+		t.Errorf("phase = %q, want %q (peer with live primary must stay Suppressed)",
+			updated.Status.Phase, v1alpha1.PhaseSuppressed)
 	}
 }
 
@@ -1351,7 +1370,7 @@ func (r fakeCorrelatorRule) Evaluate(
 
 // TestCorrelationWindow_NonPrimary_RequeuesAndStaysPending verifies that when the
 // correlator matches and this job is NOT the primary, it does NOT self-suppress.
-// Instead it returns RequeueAfter:5s and remains Pending, giving the primary time
+// Instead it returns RequeueAfter:10s and remains Pending, giving the primary time
 // to run its own reconcile and suppress all correlated peers.
 // Self-suppression here would make this job invisible to pendingPeers and cause the
 // primary to dispatch as a solo job, permanently losing the correlated finding context.
@@ -1392,9 +1411,9 @@ func TestCorrelationWindow_NonPrimary_RequeuesAndStaysPending(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// Non-primary must return RequeueAfter:5s — NOT zero, NOT immediate suppress.
-	if result.RequeueAfter != 5*time.Second {
-		t.Errorf("expected RequeueAfter=5s for non-primary candidate, got %v", result.RequeueAfter)
+	// Non-primary must return RequeueAfter:10s — NOT zero, NOT immediate suppress.
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("expected RequeueAfter=10s for non-primary candidate, got %v", result.RequeueAfter)
 	}
 
 	var updated v1alpha1.RemediationJob
@@ -1437,7 +1456,7 @@ func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testi
 
 	// Primary: DISPATCHED (not Pending — absent from pendingPeers). The non-primary
 	// must NOT treat this as "primary gone". Under the fixed code, the primary is found
-	// in the all-phases list → primaryGone=false → still requeues 5s.
+	// in the all-phases list → primaryGone=false → still requeues 10s.
 	dispatchedPrimary := newRJobCreatedAt("np-dispatched-primary", fp2, time.Now().Add(-60*time.Second))
 	dispatchedPrimary.UID = "uid-np-dispatched-primary"
 	dispatchedPrimary.Status.Phase = v1alpha1.PhaseDispatched // NOT Pending
@@ -1464,9 +1483,9 @@ func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testi
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// Primary is Dispatched but still present in the cluster → primaryGone=false.
-	// Non-primary must still requeue 5s (not fall through to solo dispatch).
-	if result.RequeueAfter != 5*time.Second {
-		t.Errorf("expected RequeueAfter=5s when primary is Dispatched (not truly gone), got %v", result.RequeueAfter)
+	// Non-primary must still requeue 10s (not fall through to solo dispatch).
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("expected RequeueAfter=10s when primary is Dispatched (not truly gone), got %v", result.RequeueAfter)
 	}
 	if len(jb.calls) != 0 {
 		t.Errorf("expected no Build() calls when primary is Dispatched, got %d", len(jb.calls))
@@ -1474,8 +1493,8 @@ func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testi
 
 	// Now test the TRUE primaryGone case: primary is absent entirely from the cluster.
 	// Non-primary must fall through to solo dispatch when waitedLongEnough=true.
-	// With window=30s and gracePeriod=3×30=90s, threshold is gracePeriod+window=120s.
-	// Create the job 200s ago so time.Since(CT) > 120s → waitedLongEnough=true.
+	// pendingPrimaryGrace is 30s; create the job 200s ago so age > 30s →
+	// waitedLongEnough=true regardless of the configured window.
 	secondary2 := newRJobCreatedAt("np-gone-secondary", fp, time.Now().Add(-200*time.Second))
 	secondary2.UID = "uid-np-gone-secondary"
 	secondary2.Status.Phase = v1alpha1.PhasePending
@@ -1498,8 +1517,8 @@ func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testi
 	if err != nil {
 		t.Fatalf("unexpected error on truly-gone primary test: %v", err)
 	}
-	// Primary is truly gone and waitedLongEnough=true (window=0, gracePeriod=0, job is 60s old).
-	// Non-primary must fall through to solo dispatch.
+	// Primary is truly gone and the 200s age exceeds pendingPrimaryGrace(30s):
+	// waitedLongEnough=true. Non-primary must fall through to solo dispatch.
 	if result2.RequeueAfter != 0 {
 		t.Errorf("expected RequeueAfter=0 (solo dispatch) when primary is truly gone, got %v", result2.RequeueAfter)
 	}

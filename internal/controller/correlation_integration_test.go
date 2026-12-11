@@ -385,7 +385,7 @@ func TestCorrelationIntegration_TC02_SameNamespaceParent(t *testing.T) {
 // Both jobs are initialised to Phase==Pending before the window elapses.
 // Reconcile order: pod job first (window elapsed, PVC job still Phase==Pending → visible as peer).
 // The PVCPodRule fires: PVC is the primary, Pod is a non-primary candidate.
-// Non-primary candidate returns RequeueAfter:5s and stays Pending.
+// Non-primary candidate returns RequeueAfter:10s and stays Pending.
 // Then PVC job reconciles as primary: Pod is still Pending → visible in peers.
 // PVC calls suppressCorrelatedPeers (suppresses Pod), then dispatches with both findings.
 func TestCorrelationIntegration_TC03_PVCPod(t *testing.T) {
@@ -494,13 +494,13 @@ func TestCorrelationIntegration_TC03_PVCPod(t *testing.T) {
 
 	// Reconcile Pod job FIRST (window elapsed, PVC job still Phase==Pending → visible as peer).
 	// PVCPodRule: Pod candidate → PVC is primary → Pod is non-primary.
-	// Non-primary must NOT self-suppress: returns RequeueAfter:5s and stays Pending.
+	// Non-primary must NOT self-suppress: returns RequeueAfter:10s and stays Pending.
 	podResult, err := rec.Reconcile(ctx, ctrlReqNS(rjobPod.Name, ns))
 	if err != nil {
 		t.Fatalf("non-primary Reconcile on Pod job: %v", err)
 	}
-	if podResult.RequeueAfter != 5*time.Second {
-		t.Errorf("TC03: Pod (non-primary) expected RequeueAfter=5s, got %v", podResult.RequeueAfter)
+	if podResult.RequeueAfter != 10*time.Second {
+		t.Errorf("TC03: Pod (non-primary) expected RequeueAfter=10s, got %v", podResult.RequeueAfter)
 	}
 
 	var updatedPodAfterFirst v1alpha1.RemediationJob
@@ -933,7 +933,7 @@ func (f *correlationFakeProvider) ExtractFinding(obj client.Object) (*domain.Fin
 
 var _ domain.SourceProvider = (*correlationFakeProvider)(nil)
 
-// TC-02b: SameNamespaceParent suppression path — non-primary returns RequeueAfter:5s,
+// TC-02b: SameNamespaceParent suppression path — non-primary returns RequeueAfter:10s,
 // then primary suppresses the peer and dispatches.
 //
 // rjob1 (Deployment) and rjob2 (Pod) share the same namespace and parent prefix.
@@ -942,7 +942,7 @@ var _ domain.SourceProvider = (*correlationFakeProvider)(nil)
 //
 // Reconcile rjob2 (Pod) first while rjob1 is still Pending:
 //   - SameNamespaceParentRule matches; rjob1 (Deployment, higher rank) is primary.
-//   - rjob2 (Pod) is NOT the primary → returns RequeueAfter:5s, stays Pending.
+//   - rjob2 (Pod) is NOT the primary → returns RequeueAfter:10s, stays Pending.
 //
 // Then reconcile rjob1 (Deployment): rjob2 is still Pending → visible as peer.
 // rjob1 is primary → calls suppressCorrelatedPeers (suppresses rjob2), then dispatches.
@@ -1016,13 +1016,13 @@ func TestCorrelationIntegration_TC02b_SecondaryIsSuppressed(t *testing.T) {
 
 	// Reconcile rjob2 (Pod) first: rjob1 (Deployment) is still Pending → visible as peer.
 	// SameNamespaceParentRule matches; Deployment (rjob1) outranks Pod (rjob2) → rjob1 is primary.
-	// rjob2 (the candidate) is NOT primary → must return RequeueAfter:5s, stay Pending.
+	// rjob2 (the candidate) is NOT primary → must return RequeueAfter:10s, stay Pending.
 	result2, err := rec.Reconcile(ctx, ctrlReqNS(rjob2.Name, ns))
 	if err != nil {
 		t.Fatalf("reconcile rjob2: %v", err)
 	}
-	if result2.RequeueAfter != 5*time.Second {
-		t.Errorf("expected RequeueAfter=5s for non-primary rjob2, got %+v", result2)
+	if result2.RequeueAfter != 10*time.Second {
+		t.Errorf("expected RequeueAfter=10s for non-primary rjob2, got %+v", result2)
 	}
 
 	var updated2AfterFirst v1alpha1.RemediationJob
@@ -1181,7 +1181,7 @@ func TestCorrelationIntegration_TC07_MultiPodSameNode(t *testing.T) {
 		}
 	}
 
-	// Reconcile a non-primary first: rule fires, candidate is not primary → RequeueAfter:5s.
+	// Reconcile a non-primary first: rule fires, candidate is not primary → RequeueAfter:10s.
 	var nonPrimary *v1alpha1.RemediationJob
 	for _, rjob := range []*v1alpha1.RemediationJob{rjob1, rjob2, rjob3} {
 		if rjob.Name != primary.Name {
@@ -1193,8 +1193,8 @@ func TestCorrelationIntegration_TC07_MultiPodSameNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcile non-primary %s: %v", nonPrimary.Name, err)
 	}
-	if npResult.RequeueAfter != 5*time.Second {
-		t.Errorf("TC07: non-primary %s expected RequeueAfter=5s, got %v", nonPrimary.Name, npResult.RequeueAfter)
+	if npResult.RequeueAfter != 10*time.Second {
+		t.Errorf("TC07: non-primary %s expected RequeueAfter=10s, got %v", nonPrimary.Name, npResult.RequeueAfter)
 	}
 
 	// Non-primary must still be Pending (not self-suppressed).

@@ -238,11 +238,30 @@ type RemediationJobStatus struct {
 	// e.g. an error message if Phase is Failed.
 	Message string `json:"message,omitempty"`
 
-	// RetryCount is the number of times the owned batch/v1 Job has entered the
-	// Failed state. Incremented by RemediationJobReconciler each time the job
-	// transitions to PhaseFailed. Read by SourceProviderReconciler to decide
-	// whether to re-dispatch or tombstone.
+	// RetryCount is the number of distinct owned batch/v1 Job attempts whose
+	// terminal state was Failed. It is incremented exactly once per failed Job
+	// (keyed by LastFailedJobUID) — never per reconcile — so concurrent
+	// reconciles, retried status patches, and controller restarts cannot make
+	// one physical failure count twice. Read by SourceProviderReconciler to
+	// decide whether to re-dispatch or tombstone.
 	RetryCount int32 `json:"retryCount,omitempty"`
+
+	// LastFailedJobUID records the UID of the batch/v1 Job whose terminal
+	// failure most recently incremented RetryCount. Together with RetryCount it
+	// forms the persisted exactly-once guard: a failure is counted only when the
+	// failing Job's UID differs from this value. Empty before the first failure.
+	// Survives controller restarts because it lives in the status subresource.
+	// +optional
+	LastFailedJobUID string `json:"lastFailedJobUID,omitempty"`
+
+	// LastAttemptJobUID records the UID of the batch/v1 Job most recently
+	// dispatched for this RemediationJob. It is used to reject "phantom" Jobs
+	// left over from a previous incarnation of an identically-named
+	// RemediationJob (same fingerprint/name, different object UID) that has not
+	// yet been garbage collected. Such a Job is never adopted, never counted as
+	// a retry, and is deleted by the reconciler.
+	// +optional
+	LastAttemptJobUID string `json:"lastAttemptJobUID,omitempty"`
 
 	// Conditions follows the standard Kubernetes condition pattern.
 	// +listType=map
@@ -314,6 +333,8 @@ func (in *RemediationJob) DeepCopyInto(out *RemediationJob) {
 	out.Status.PRRef = in.Status.PRRef
 	out.Status.Message = in.Status.Message
 	out.Status.RetryCount = in.Status.RetryCount
+	out.Status.LastFailedJobUID = in.Status.LastFailedJobUID
+	out.Status.LastAttemptJobUID = in.Status.LastAttemptJobUID
 	if in.Status.DispatchedAt != nil {
 		t := *in.Status.DispatchedAt
 		out.Status.DispatchedAt = &t
