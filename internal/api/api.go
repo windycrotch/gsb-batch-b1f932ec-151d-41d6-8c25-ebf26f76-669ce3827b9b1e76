@@ -12,25 +12,29 @@ import (
 	"Post_Analyzer_Webserver/config"
 	"Post_Analyzer_Webserver/internal/errors"
 	"Post_Analyzer_Webserver/internal/export"
-	"Post_Analyzer_Webserver/internal/gen/eventpb"
 	"Post_Analyzer_Webserver/internal/logger"
+	"Post_Analyzer_Webserver/internal/localapi"
 	"Post_Analyzer_Webserver/internal/messaging/rabbitmq"
 	"Post_Analyzer_Webserver/internal/middleware"
 	"Post_Analyzer_Webserver/internal/ml/triton"
 	"Post_Analyzer_Webserver/internal/models"
 	"Post_Analyzer_Webserver/internal/objectstore"
 	"Post_Analyzer_Webserver/internal/rpcclient"
-
-	"github.com/google/uuid"
 )
 
 // API handles REST API endpoints. It talks to the post-analysis and auth
 // RPC services (postsvc, authsvc) via the rpcclient package rather than
 // embedding business logic in-process.
+//
+// Two capabilities — idempotent bulk imports and the reanalysis job
+// lifecycle — have no Kitex IDL method, so they go through internal
+// (postsvc's loopback HTTP API) instead. It may be nil in tests that only
+// exercise the other routes.
 type API struct {
 	postService rpcclient.PostClient
 	authService rpcclient.AuthClient
-	rabbitmq    *rabbitmq.Client   // optional: nil disables ReanalyzePosts
+	internal    *localapi.Client // optional: nil disables bulk-import/reanalysis job routes
+	rabbitmq    *rabbitmq.Client // legacy: retained for the old queue path
 	objects     *objectstore.Store // optional: nil disables export persistence/listing
 	triton      *triton.Client     // optional: nil disables ClassifySentiment
 	cfg         *config.Config     // for GET /api/v1/admin/status feature-flag reporting
@@ -40,10 +44,11 @@ type API struct {
 // NewAPI creates a new API handler. rmq/objects/tritonClient may be nil
 // when the corresponding broker/store/model isn't enabled; the affected
 // endpoints then return 503 instead of failing gateway startup.
-func NewAPI(postService rpcclient.PostClient, authService rpcclient.AuthClient, rmq *rabbitmq.Client, objects *objectstore.Store, tritonClient *triton.Client, cfg *config.Config) *API {
+func NewAPI(postService rpcclient.PostClient, authService rpcclient.AuthClient, internalClient *localapi.Client, rmq *rabbitmq.Client, objects *objectstore.Store, tritonClient *triton.Client, cfg *config.Config) *API {
 	return &API{
 		postService: postService,
 		authService: authService,
+		internal:    internalClient,
 		rabbitmq:    rmq,
 		triton:      tritonClient,
 		objects:     objects,
@@ -248,7 +253,13 @@ func (a *API) DeletePost(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// BulkCreatePosts handles POST /api/v1/posts/bulk
+// BulkCreatePosts handles POST /api/v1/posts/bulk.
+//
+// The batch is idempotent: the Idempotency-Key header (or body
+// "requestId") identifies the submission. Repeating the same key returns
+// the original outcome without creating duplicate posts, including under
+// concurrent calls. Every submitted entry is accounted for exactly once
+// in data.items, and created+failed equals the submitted count.
 func (a *API) BulkCreatePosts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -269,22 +280,34 @@ func (a *API) BulkCreatePosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create posts
-	response, err := a.postService.BulkCreate(ctx, &req)
+	// Idempotency-Key header takes precedence over the body field.
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	if idempotencyKey == "" {
+		idempotencyKey = req.RequestID
+	}
+
+	if a.internal == nil {
+		// Defensive: without postsvc's internal API the idempotent,
+		// per-item-accounting path is unavailable. The RPC fallback
+		// cannot guarantee dedup, so fail loudly rather than silently
+		// violate the contract.
+		a.respondError(w, r, errors.ErrServiceUnavailable)
+		return
+	}
+
+	response, statusCode, err := a.internal.BulkImport(ctx, idempotencyKey, req.Posts)
 	if err != nil {
 		a.respondError(w, r, err)
 		return
 	}
 
 	logger.InfoContext(ctx, "bulk create completed via API",
+		"request_id", response.RequestID,
+		"submitted", response.Submitted,
 		"created", response.Created,
 		"failed", response.Failed,
+		"replayed", response.Replayed,
 	)
-
-	statusCode := http.StatusCreated
-	if response.Failed > 0 {
-		statusCode = http.StatusMultiStatus
-	}
 
 	a.respondJSON(w, statusCode, map[string]interface{}{
 		"data": response,
@@ -362,15 +385,37 @@ func (a *API) ExportPosts(w http.ResponseWriter, r *http.Request) {
 	logger.InfoContext(ctx, "posts exported", "format", format)
 }
 
-// ReanalyzePosts handles POST /api/v1/posts/reanalyze: instead of running
-// the analysis inline, it enqueues a ReanalysisJob on RabbitMQ and returns
-// immediately — cmd/reanalysis-worker does the actual work asynchronously.
+// ReanalyzePosts handles POST /api/v1/posts/reanalyze.
+//
+// It submits a durable, queryable reanalysis job to postsvc instead of
+// firing an unobservable queue message. The Idempotency-Key header (or
+// body "requestId") makes the submission exactly-once: repeated and
+// concurrent submissions with the same key resolve to one job, with the
+// second call returning 200 + replayed=true rather than stacking a
+// duplicate. The returned jobId is then pollable at
+// GET /api/v1/posts/reanalyze/jobs/{jobId}.
 func (a *API) ReanalyzePosts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	if a.rabbitmq == nil {
+	if a.internal == nil {
 		a.respondError(w, r, errors.ErrServiceUnavailable)
 		return
+	}
+
+	// Body is optional — an empty body is a valid submission; the key may
+	// arrive entirely via the Idempotency-Key header.
+	var req struct {
+		RequestID string `json:"requestId"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			a.respondError(w, r, errors.NewValidationError("invalid request body"))
+			return
+		}
+	}
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	if idempotencyKey == "" {
+		idempotencyKey = req.RequestID
 	}
 
 	requestedBy := "anonymous"
@@ -378,26 +423,80 @@ func (a *API) ReanalyzePosts(w http.ResponseWriter, r *http.Request) {
 		requestedBy = subj.Username
 	}
 
-	job := &eventpb.ReanalysisJob{
-		JobId:           uuid.NewString(),
-		RequestedBy:     requestedBy,
-		RequestedAtUnix: time.Now().Unix(),
-		FullCorpus:      true,
-	}
-
-	if err := a.rabbitmq.Publish(ctx, rabbitmq.ReanalysisQueue, job); err != nil {
-		logger.ErrorContext(ctx, "failed to enqueue reanalysis job", "error", err)
-		a.respondError(w, r, errors.NewInternalError(err))
+	job, replayed, err := a.internal.SubmitReanalysis(ctx, idempotencyKey, requestedBy)
+	if err != nil {
+		logger.ErrorContext(ctx, "failed to submit reanalysis job", "error", err)
+		a.respondError(w, r, err)
 		return
 	}
 
-	logger.InfoContext(ctx, "reanalysis job enqueued", "job_id", job.JobId, "requested_by", requestedBy)
+	status := http.StatusAccepted
+	if replayed {
+		status = http.StatusOK
+	}
+	logger.InfoContext(ctx, "reanalysis job submitted",
+		"job_id", job.JobID, "request_id", job.RequestID,
+		"status", job.Status, "replayed", replayed)
 
-	a.respondJSON(w, http.StatusAccepted, map[string]interface{}{
-		"data": map[string]interface{}{
-			"jobId":  job.JobId,
-			"status": "queued",
+	a.respondJSON(w, status, map[string]interface{}{
+		"data":     job,
+		"replayed": replayed,
+		"meta": &models.ResponseMeta{
+			RequestID: getRequestID(ctx),
+			Timestamp: time.Now(),
 		},
+	})
+}
+
+// GetReanalysisJob handles GET /api/v1/posts/reanalyze/jobs/{jobId}:
+// returns the job's current state and, once succeeded, its result. The
+// status field only ever moves queued -> running -> succeeded/failed.
+func (a *API) GetReanalysisJob(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if a.internal == nil {
+		a.respondError(w, r, errors.ErrServiceUnavailable)
+		return
+	}
+
+	jobID := r.PathValue("jobId")
+	if jobID == "" {
+		a.respondError(w, r, errors.NewValidationError("job id is required"))
+		return
+	}
+
+	job, err := a.internal.GetReanalysis(ctx, jobID)
+	if err != nil {
+		a.respondError(w, r, err)
+		return
+	}
+
+	a.respondJSON(w, http.StatusOK, map[string]interface{}{
+		"data": job,
+		"meta": &models.ResponseMeta{
+			RequestID: getRequestID(ctx),
+			Timestamp: time.Now(),
+		},
+	})
+}
+
+// ListReanalysisJobs handles GET /api/v1/posts/reanalyze/jobs: a small
+// operations view of recent jobs, newest first.
+func (a *API) ListReanalysisJobs(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if a.internal == nil {
+		a.respondError(w, r, errors.ErrServiceUnavailable)
+		return
+	}
+
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	list, err := a.internal.ListReanalysis(ctx, limit)
+	if err != nil {
+		a.respondError(w, r, err)
+		return
+	}
+
+	a.respondJSON(w, http.StatusOK, map[string]interface{}{
+		"data": list,
 		"meta": &models.ResponseMeta{
 			RequestID: getRequestID(ctx),
 			Timestamp: time.Now(),

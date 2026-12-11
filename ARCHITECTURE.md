@@ -160,7 +160,7 @@ sequenceDiagram
     end
 ```
 
-RabbitMQ isn't in this diagram because it belongs to a different flow: `POST /api/v1/posts/reanalyze` enqueues a job onto `reanalysis.jobs`, and `reanalysis-worker` — a competing consumer, not a fan-out subscriber — dequeues and processes it by calling back into `postsvc` over RPC. Three brokers, three different delivery semantics, each matched to what it's actually for (see the README's [Messaging](./README.md#messaging-why-three-brokers) section).
+Reanalysis is now backed by a **durable job store owned by postsvc** rather than a broker work queue: `POST /api/v1/posts/reanalyze` inserts a job row (file store or Postgres) keyed by an idempotency request id, and an in-process runner — or the standalone `reanalysis-worker` — claims it with one-way `queued → running → succeeded/failed` transitions. The store, not a queue, provides exactly-once submission (unique request id), cross-worker exclusion (`SELECT … FOR UPDATE SKIP LOCKED` on Postgres, an advisory file lock on file storage), and crash recovery: a stale `running` job is requeued on the next claim and retried under the same job id. RabbitMQ remains available as an optional general-purpose broker but is no longer in the reanalysis critical path, so the flow is fully observable without external middleware. See the README's [Idempotent bulk import and observable reanalysis](./README.md#idempotent-bulk-import-and-observable-reanalysis) section.
 
 ## ABAC: policy evaluation
 

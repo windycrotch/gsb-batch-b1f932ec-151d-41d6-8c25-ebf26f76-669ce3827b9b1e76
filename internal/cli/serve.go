@@ -11,6 +11,7 @@ import (
 	"Post_Analyzer_Webserver/internal/api"
 	"Post_Analyzer_Webserver/internal/handlers"
 	"Post_Analyzer_Webserver/internal/logger"
+	"Post_Analyzer_Webserver/internal/localapi"
 	"Post_Analyzer_Webserver/internal/messaging/rabbitmq"
 	"Post_Analyzer_Webserver/internal/metrics"
 	"Post_Analyzer_Webserver/internal/middleware"
@@ -114,11 +115,24 @@ func runServe() {
 		logger.Info("triton sentiment classification enabled", "url", cfg.ML.TritonURL, "model", triton.ModelName)
 	}
 
+	// postsvc's loopback internal API backs the two capabilities that
+	// have no Kitex IDL method: idempotent bulk imports and the
+	// reanalysis job lifecycle. The gateway owns no DB/job state itself.
+	// Retry the readiness ping: in a process supervisor the gateway may
+	// start before postsvc has bound its loopback listener, and failing
+	// fast there would make local startup order fragile.
+	internalClient := localapi.NewClient("http://" + cfg.Internal.Addr)
+	if pingErr := waitForInternalAPI(internalClient, 30*time.Second); pingErr != nil {
+		logger.Error("failed to reach postsvc internal api", "addr", cfg.Internal.Addr, "error", pingErr)
+		os.Exit(1)
+	}
+	logger.Info("connected to postsvc internal api", "addr", cfg.Internal.Addr)
+
 	// Initialize API handlers. The posts routes require a valid JWT +
 	// ABAC allow decision from authsvc; /api/v1/auth/login (registered
 	// separately below) is the one unauthenticated endpoint that issues
 	// that JWT in the first place.
-	apiHandler := api.NewAPI(postClient, authClient, rmqClient, objectStore, tritonClient, cfg)
+	apiHandler := api.NewAPI(postClient, authClient, internalClient, rmqClient, objectStore, tritonClient, cfg)
 	apiRouter := api.NewRouter(apiHandler)
 	protectedAPI := middleware.ABAC(authClient, "post", middleware.ActionByMethod)(apiRouter)
 	// /api/v1/admin/* sits behind a separate ABAC resource ("admin"),
@@ -236,4 +250,22 @@ func runServe() {
 	h.Spin()
 
 	logger.Info("server stopped gracefully")
+}
+
+// waitForInternalAPI pings postsvc's loopback health endpoint until it
+// answers or the deadline elapses. A single short per-attempt timeout
+// keeps each probe from hanging when the port is refused vs. filtered.
+func waitForInternalAPI(client *localapi.Client, within time.Duration) error {
+	deadline := time.Now().Add(within)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		lastErr = client.Ping(ctx)
+		cancel()
+		if lastErr == nil {
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return lastErr
 }

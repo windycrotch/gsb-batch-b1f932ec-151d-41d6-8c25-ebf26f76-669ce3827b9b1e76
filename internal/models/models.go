@@ -92,15 +92,42 @@ type AnalyticsStats struct {
 	TimeDistribution  map[string]int `json:"timeDistribution"`
 }
 
-// BulkCreateRequest represents a bulk create request
+// BulkCreateRequest represents a bulk create request.
+//
+// RequestID is the client-supplied idempotency key for the whole batch:
+// re-submitting the same RequestID (header Idempotency-Key on the HTTP
+// surface, see internal/api) never creates duplicate posts and returns
+// the exact same result as the first submission. When empty, the service
+// mints one and echoes it back in the response.
 type BulkCreateRequest struct {
-	Posts []CreatePostRequest `json:"posts" validate:"required,min=1,max=1000"`
+	RequestID string              `json:"requestId,omitempty"`
+	Posts     []CreatePostRequest `json:"posts" validate:"required,min=1,max=1000"`
 }
 
-// BulkCreateResponse represents a bulk create response
+// BulkItemResult reports the outcome of a single submitted post. Every
+// submitted index appears exactly once across a BulkCreateResponse —
+// either as a success (PostID set) or a failure (Reason carries a
+// human-readable message), so len(Items) always equals the submitted
+// count and Created+Failed == Submitted.
+type BulkItemResult struct {
+	Index   int    `json:"index"`
+	Success bool   `json:"success"`
+	PostID  int    `json:"postId,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// BulkCreateResponse represents a bulk create response. Replayed is true
+// when this response was reconstructed from a previous submission with
+// the same request id rather than executing new writes.
 type BulkCreateResponse struct {
-	Created int      `json:"created"`
-	Failed  int      `json:"failed"`
+	RequestID string           `json:"requestId"`
+	Submitted int              `json:"submitted"`
+	Created   int              `json:"created"`
+	Failed    int              `json:"failed"`
+	Replayed  bool             `json:"replayed"`
+	Items     []BulkItemResult `json:"items"`
+	// Errors/PostIDs are kept for backwards compatibility with callers
+	// written against the pre-idempotency response shape.
 	Errors  []string `json:"errors,omitempty"`
 	PostIDs []int    `json:"postIds,omitempty"`
 }
@@ -120,6 +147,52 @@ type HealthResponse struct {
 	Version   string          `json:"version,omitempty"`
 	Uptime    time.Duration   `json:"uptime,omitempty"`
 	Checks    map[string]bool `json:"checks,omitempty"`
+}
+
+// Reanalysis job lifecycle states. Transitions are strictly one-way:
+// queued -> running -> succeeded | failed. Terminal states (succeeded,
+// failed) can never move again — neither through the API nor through a
+// worker restart.
+const (
+	JobStatusQueued    = "queued"
+	JobStatusRunning   = "running"
+	JobStatusSucceeded = "succeeded"
+	JobStatusFailed    = "failed"
+)
+
+// ReanalysisJob is the durable, queryable record of one asynchronous
+// reanalysis submission. It is the source of truth for job status —
+// message-queue delivery is only a wake-up mechanism and must never be
+// the place a client learns a job's state from.
+type ReanalysisJob struct {
+	// JobID is the public, stable identifier clients poll by. For
+	// idempotent submissions it is derived deterministically from
+	// RequestID, so repeated submissions resolve to the same job.
+	JobID string `json:"jobId"`
+	// RequestID is the client-supplied idempotency key (Idempotency-Key
+	// header). Unique across all submissions.
+	RequestID string `json:"requestId"`
+	// RequestedBy records the authenticated subject that submitted it.
+	RequestedBy string `json:"requestedBy"`
+	Status      string `json:"status"`
+	// Attempt counts how many worker runs have picked the job up. A
+	// recovered (crashed) job shows Attempt >= 2, which makes restarts
+	// observable.
+	Attempt int `json:"attempt"`
+	// Result holds the analysis output once the job succeeds.
+	Result *AnalyticsResult `json:"result,omitempty"`
+	// Error holds a human-readable failure reason once the job fails.
+	Error string `json:"error,omitempty"`
+	// EnqueuedAt/RunningAt/FinishedAt record every state transition.
+	EnqueuedAt time.Time `json:"enqueuedAt"`
+	RunningAt  time.Time `json:"runningAt,omitempty"`
+	FinishedAt time.Time `json:"finishedAt,omitempty"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+// IsTerminal reports whether the job can no longer change state.
+func (j *ReanalysisJob) IsTerminal() bool {
+	return j.Status == JobStatusSucceeded || j.Status == JobStatusFailed
 }
 
 // User represents a user in the system (for future auth)

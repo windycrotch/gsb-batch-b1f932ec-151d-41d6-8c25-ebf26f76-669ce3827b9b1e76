@@ -1,29 +1,48 @@
-// Command reanalysis-worker is the competing-consumer side of the
-// RabbitMQ reanalysis queue: the gateway's POST /api/v1/posts/reanalyze
-// enqueues a ReanalysisJob and returns immediately; this worker pulls
-// jobs off reanalysis.jobs and runs the actual analysis against postsvc.
-// RabbitMQ's ack/requeue-on-failure semantics are what make it a better
-// fit than Kafka here — a failed job should be retried by *some* worker,
-// not replayed to every consumer of a log.
+// Command reanalysis-worker runs queued reanalysis jobs against the
+// durable job store owned by postsvc (internal/jobs).
+//
+// It replaces the previous RabbitMQ-competing-consumer design: the job
+// store itself now provides durability, exactly-once submission (unique
+// request id), and cross-worker mutual exclusion (SELECT ... FOR UPDATE
+// SKIP LOCKED on Postgres; an advisory file lock on file storage). Any
+// number of worker processes can therefore run concurrently without
+// double-executing a job.
+//
+// A worker that is killed mid-job writes no terminal state; the job
+// remains "running" with a stale heartbeat and is requeued by the next
+// ClaimNext recovery sweep (StaleRunningThreshold), then picked up by
+// this or another process after restart.
 package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"Post_Analyzer_Webserver/config"
-	"Post_Analyzer_Webserver/internal/gen/eventpb"
+	"Post_Analyzer_Webserver/internal/jobs"
 	"Post_Analyzer_Webserver/internal/logger"
-	"Post_Analyzer_Webserver/internal/messaging/rabbitmq"
 	"Post_Analyzer_Webserver/internal/metrics"
+	"Post_Analyzer_Webserver/internal/models"
 	"Post_Analyzer_Webserver/internal/rpcclient"
 
-	"google.golang.org/protobuf/proto"
+	_ "github.com/lib/pq"
 )
+
+// rpcAnalysisRunner adapts the postsvc RPC client to the
+// jobs.AnalysisRunner interface. The worker talks to postsvc over RPC
+// exactly like the old design, rather than opening the database to read
+// posts itself.
+type rpcAnalysisRunner struct {
+	client rpcclient.PostClient
+}
+
+func (r *rpcAnalysisRunner) RunAnalysis(ctx context.Context) (*models.AnalyticsResult, error) {
+	return r.client.AnalyzeCharacterFrequency(ctx)
+}
 
 func main() {
 	cfg, err := config.Load()
@@ -33,10 +52,6 @@ func main() {
 	}
 	if err := logger.Init(&cfg.Logging); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to initialize logger: %v\n", err)
-		os.Exit(1)
-	}
-	if !cfg.Messaging.RabbitMQEnabled {
-		logger.Error("RABBITMQ_ENABLED=false — reanalysis-worker has nothing to consume, exiting")
 		os.Exit(1)
 	}
 
@@ -52,49 +67,70 @@ func main() {
 		os.Exit(1)
 	}
 
-	mq, err := rabbitmq.Connect(cfg.Messaging.RabbitMQURL)
+	jobStore, db, err := openJobStore(cfg)
 	if err != nil {
-		logger.Error("failed to connect to rabbitmq", "error", err)
+		logger.Error("failed to open job store", "error", err)
 		os.Exit(1)
 	}
-	defer func() { _ = mq.Close() }()
-	if err := mq.DeclareQueue(rabbitmq.ReanalysisQueue); err != nil {
-		logger.Error("failed to declare rabbitmq queue", "error", err)
-		os.Exit(1)
+	defer func() { _ = jobStore.Close() }()
+	if db != nil {
+		defer func() { _ = db.Close() }()
 	}
+
+	runner := jobs.NewRunner(jobStore, &rpcAnalysisRunner{client: postClient})
+	runner.PollInterval = cfg.Internal.JobPollInterval
+	runner.HeartbeatInterval = cfg.Internal.JobHeartbeatInterval
+	runner.ArtificialDelay = cfg.Internal.JobArtificialDelay
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("reanalysis-worker starting", "queue", rabbitmq.ReanalysisQueue)
+	logger.Info("reanalysis-worker starting",
+		"storage", cfg.Database.Type,
+		"poll_interval", cfg.Internal.JobPollInterval,
+		"stale_threshold", jobs.StaleRunningThreshold,
+	)
+	runner.Run(ctx)
+	logger.Info("reanalysis-worker stopped gracefully")
+}
 
-	err = mq.Consume(ctx, rabbitmq.ReanalysisQueue, "reanalysis-worker", func(ctx context.Context, body []byte) error {
-		var job eventpb.ReanalysisJob
-		if err := proto.Unmarshal(body, &job); err != nil {
-			logger.Error("failed to unmarshal reanalysis job", "error", err)
-			metrics.RecordReanalysisJobProcessed("bad_message")
-			return nil // don't requeue a message we can never parse
-		}
-
-		start := time.Now()
-		result, err := postClient.AnalyzeCharacterFrequency(ctx)
-		if err != nil {
-			metrics.RecordReanalysisJobProcessed("error")
-			logger.Error("reanalysis job failed", "job_id", job.JobId, "error", err)
-			return err // nack + requeue, postsvc might just be restarting
-		}
-
-		metrics.RecordReanalysisJobProcessed("success")
-		logger.Info("reanalysis job completed",
-			"job_id", job.JobId, "requested_by", job.RequestedBy,
-			"total_posts", result.TotalPosts, "duration_ms", time.Since(start).Milliseconds(),
+// openJobStore builds a store matching the configured backend. On file
+// storage the worker shares the same data directory as postsvc; the
+// cross-process file lock keeps both safe. The returned *sql.DB is nil
+// for the file backend and non-nil for Postgres so main can close it.
+func openJobStore(cfg *config.Config) (jobs.Store, *sql.DB, error) {
+	if cfg.Database.Type == "postgres" {
+		dsn := fmt.Sprintf(
+			"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
+			cfg.Database.Host, cfg.Database.Port, cfg.Database.User,
+			cfg.Database.Password, cfg.Database.DBName, cfg.Database.SSLMode,
 		)
-		return nil
-	})
-	if err != nil {
-		logger.Error("reanalysis-worker stopped with error", "error", err)
-		os.Exit(1)
+		db, err := sql.Open("postgres", dsn)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open postgres: %w", err)
+		}
+		db.SetMaxOpenConns(cfg.Database.MaxConns)
+		if err := db.Ping(); err != nil {
+			_ = db.Close()
+			return nil, nil, fmt.Errorf("ping postgres: %w", err)
+		}
+		store, err := jobs.NewPostgresStore(db)
+		if err != nil {
+			_ = db.Close()
+			return nil, nil, err
+		}
+		if cfg.Internal.JobStaleThreshold > 0 {
+			store.SetStaleThreshold(cfg.Internal.JobStaleThreshold)
+		}
+		return store, db, nil
 	}
 
-	logger.Info("reanalysis-worker stopped gracefully")
+	store, err := jobs.NewFileStore(cfg.Internal.DataDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.Internal.JobStaleThreshold > 0 {
+		store.SetStaleThreshold(cfg.Internal.JobStaleThreshold)
+	}
+	return store, nil, nil
 }

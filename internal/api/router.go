@@ -110,14 +110,35 @@ func (router *Router) handleV1(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// /api/v1/posts/reanalyze — enqueues an async reanalysis job
-		// (RabbitMQ) instead of computing it inline.
+		// /api/v1/posts/reanalyze — durable, idempotent async reanalysis
+		// jobs. POST submits (exactly-once per Idempotency-Key), GET on
+		// the sub-paths exposes queryable job state.
 		if remaining == "/reanalyze" {
 			if r.Method != http.MethodPost {
 				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
 			router.api.ReanalyzePosts(w, r)
+			return
+		}
+		if remaining == "/reanalyze/jobs" {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			router.api.ListReanalysisJobs(w, r)
+			return
+		}
+		if strings.HasPrefix(remaining, "/reanalyze/jobs/") {
+			if r.Method != http.MethodGet {
+				http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			// Expose the job id through PathValue, matching the Go 1.22
+			// ServeMux convention the internal handlers already use.
+			jobID := strings.TrimPrefix(remaining, "/reanalyze/jobs/")
+			r.SetPathValue("jobId", jobID)
+			router.api.GetReanalysisJob(w, r)
 			return
 		}
 

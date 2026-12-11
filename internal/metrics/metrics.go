@@ -113,9 +113,39 @@ var (
 	reanalysisJobsProcessed = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "reanalysis_jobs_processed_total",
-			Help: "Total number of reanalysis jobs processed from RabbitMQ",
+			Help: "Total number of reanalysis job terminal transitions recorded by the durable job runner",
 		},
 		[]string{"status"},
+	)
+
+	// reanalysisJobTransitions counts every queued/running/terminal
+	// transition, including recovery requeues, so job progress is
+	// observable on /metrics without polling the API.
+	reanalysisJobTransitions = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "reanalysis_job_transitions_total",
+			Help: "Reanalysis job state-machine transitions by from->to state",
+		},
+		[]string{"from", "to"},
+	)
+
+	// bulkImportsTotal counts bulk-import submissions by outcome
+	// (executed vs replayed) and whether any entry failed.
+	bulkImportsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "bulk_imports_total",
+			Help: "Bulk import submissions handled, by execution mode and outcome",
+		},
+		[]string{"mode", "outcome"},
+	)
+
+	// bulkImportItems counts individual posts created vs rejected.
+	bulkImportItems = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "bulk_import_items_total",
+			Help: "Bulk import per-item outcomes (created or failed)",
+		},
+		[]string{"outcome"},
 	)
 
 	notificationsDelivered = promauto.NewCounterVec(
@@ -207,10 +237,28 @@ func RecordPostEventConsumed(eventType string) {
 	postEventsConsumed.WithLabelValues(eventType).Inc()
 }
 
-// RecordReanalysisJobProcessed records one RabbitMQ reanalysis job handled
-// by cmd/reanalysis-worker.
+// RecordReanalysisJobProcessed records one durable reanalysis job reaching
+// a terminal state (success/error).
 func RecordReanalysisJobProcessed(status string) {
 	reanalysisJobsProcessed.WithLabelValues(status).Inc()
+}
+
+// RecordJobTransition records one state-machine transition (e.g.
+// queued->running, running->succeeded, running->queued on recovery).
+func RecordJobTransition(from, to string) {
+	reanalysisJobTransitions.WithLabelValues(from, to).Inc()
+}
+
+// RecordBulkImport records one bulk-import submission. mode is
+// "executed" or "replayed"; outcome is "all_created" or "partial_failure".
+func RecordBulkImport(mode, outcome string, created, failed int) {
+	bulkImportsTotal.WithLabelValues(mode, outcome).Inc()
+	if created > 0 {
+		bulkImportItems.WithLabelValues("created").Add(float64(created))
+	}
+	if failed > 0 {
+		bulkImportItems.WithLabelValues("failed").Add(float64(failed))
+	}
 }
 
 // RecordNotificationDelivered records one RocketMQ notification delivered

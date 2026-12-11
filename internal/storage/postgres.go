@@ -308,6 +308,11 @@ func (ps *PostgresStorage) Count(ctx context.Context) (int, error) {
 	return count, nil
 }
 
+// DB exposes the underlying connection pool so features that share the
+// postsvc database (idempotent import records, reanalysis jobs) can run
+// their own schema on the same pool rather than opening a second one.
+func (ps *PostgresStorage) DB() *sql.DB { return ps.db }
+
 // Close closes the database connection
 func (ps *PostgresStorage) Close() error {
 	return ps.db.Close()

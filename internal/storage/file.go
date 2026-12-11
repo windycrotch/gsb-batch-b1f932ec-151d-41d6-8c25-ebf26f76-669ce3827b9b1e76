@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
+	"Post_Analyzer_Webserver/internal/flock"
 	"Post_Analyzer_Webserver/internal/logger"
 	"Post_Analyzer_Webserver/internal/metrics"
 )
@@ -32,6 +34,27 @@ func NewFileStorage(filePath string) (*FileStorage, error) {
 	}
 
 	return fs, nil
+}
+
+// lockPath is the same lock file importstore.FileStore uses, so single
+// creates/updates/deletes and idempotent bulk imports are mutually
+// exclusive even across separate processes.
+func (fs *FileStorage) lockPath() string { return fs.filePath + ".lock" }
+
+// withWriteLock runs fn under both the in-process RWMutex (exclusive)
+// and the cross-process advisory lock. Every mutating operation uses it
+// so the on-disk JSON can never be rewritten concurrently by another
+// process (e.g. a bulk import) mid-update.
+func (fs *FileStorage) withWriteLock(fn func() error) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	release, err := flock.Acquire(fs.lockPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = release.Release() }()
+	return fn()
 }
 
 // GetAll retrieves all posts
@@ -91,36 +114,35 @@ func (fs *FileStorage) Create(ctx context.Context, post *Post) error {
 		return err
 	}
 
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	posts, err := fs.readFromFile()
-	if err != nil {
-		metrics.RecordDBOperation("create", "error", time.Since(start))
-		return err
-	}
-
-	// Generate new ID
-	maxID := 0
-	for _, p := range posts {
-		if p.Id > maxID {
-			maxID = p.Id
+	return fs.withWriteLock(func() error {
+		posts, err := fs.readFromFile()
+		if err != nil {
+			metrics.RecordDBOperation("create", "error", time.Since(start))
+			return err
 		}
-	}
-	post.Id = maxID + 1
-	post.CreatedAt = time.Now()
-	post.UpdatedAt = time.Now()
 
-	posts = append(posts, *post)
+		// Generate new ID
+		maxID := 0
+		for _, p := range posts {
+			if p.Id > maxID {
+				maxID = p.Id
+			}
+		}
+		post.Id = maxID + 1
+		post.CreatedAt = time.Now()
+		post.UpdatedAt = time.Now()
 
-	if err := fs.writeToFile(posts); err != nil {
-		metrics.RecordDBOperation("create", "error", time.Since(start))
-		return err
-	}
+		posts = append(posts, *post)
 
-	metrics.RecordPostAdded()
-	logger.InfoContext(ctx, "post created", "id", post.Id)
-	return nil
+		if err := fs.writeToFile(posts); err != nil {
+			metrics.RecordDBOperation("create", "error", time.Since(start))
+			return err
+		}
+
+		metrics.RecordPostAdded()
+		logger.InfoContext(ctx, "post created", "id", post.Id)
+		return nil
+	})
 }
 
 // Update updates an existing post
@@ -134,36 +156,35 @@ func (fs *FileStorage) Update(ctx context.Context, post *Post) error {
 		return err
 	}
 
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	posts, err := fs.readFromFile()
-	if err != nil {
-		metrics.RecordDBOperation("update", "error", time.Since(start))
-		return err
-	}
-
-	found := false
-	for i, p := range posts {
-		if p.Id == post.Id {
-			post.UpdatedAt = time.Now()
-			posts[i] = *post
-			found = true
-			break
+	return fs.withWriteLock(func() error {
+		posts, err := fs.readFromFile()
+		if err != nil {
+			metrics.RecordDBOperation("update", "error", time.Since(start))
+			return err
 		}
-	}
 
-	if !found {
-		return ErrNotFound
-	}
+		found := false
+		for i, p := range posts {
+			if p.Id == post.Id {
+				post.UpdatedAt = time.Now()
+				posts[i] = *post
+				found = true
+				break
+			}
+		}
 
-	if err := fs.writeToFile(posts); err != nil {
-		metrics.RecordDBOperation("update", "error", time.Since(start))
-		return err
-	}
+		if !found {
+			return ErrNotFound
+		}
 
-	logger.InfoContext(ctx, "post updated", "id", post.Id)
-	return nil
+		if err := fs.writeToFile(posts); err != nil {
+			metrics.RecordDBOperation("update", "error", time.Since(start))
+			return err
+		}
+
+		logger.InfoContext(ctx, "post updated", "id", post.Id)
+		return nil
+	})
 }
 
 // Delete deletes a post by ID
@@ -173,36 +194,35 @@ func (fs *FileStorage) Delete(ctx context.Context, id int) error {
 		metrics.RecordDBOperation("delete", "success", time.Since(start))
 	}()
 
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	posts, err := fs.readFromFile()
-	if err != nil {
-		metrics.RecordDBOperation("delete", "error", time.Since(start))
-		return err
-	}
-
-	found := false
-	newPosts := make([]Post, 0, len(posts))
-	for _, p := range posts {
-		if p.Id != id {
-			newPosts = append(newPosts, p)
-		} else {
-			found = true
+	return fs.withWriteLock(func() error {
+		posts, err := fs.readFromFile()
+		if err != nil {
+			metrics.RecordDBOperation("delete", "error", time.Since(start))
+			return err
 		}
-	}
 
-	if !found {
-		return ErrNotFound
-	}
+		found := false
+		newPosts := make([]Post, 0, len(posts))
+		for _, p := range posts {
+			if p.Id != id {
+				newPosts = append(newPosts, p)
+			} else {
+				found = true
+			}
+		}
 
-	if err := fs.writeToFile(newPosts); err != nil {
-		metrics.RecordDBOperation("delete", "error", time.Since(start))
-		return err
-	}
+		if !found {
+			return ErrNotFound
+		}
 
-	logger.InfoContext(ctx, "post deleted", "id", id)
-	return nil
+		if err := fs.writeToFile(newPosts); err != nil {
+			metrics.RecordDBOperation("delete", "error", time.Since(start))
+			return err
+		}
+
+		logger.InfoContext(ctx, "post deleted", "id", id)
+		return nil
+	})
 }
 
 // BatchCreate creates multiple posts in a batch
@@ -212,48 +232,47 @@ func (fs *FileStorage) BatchCreate(ctx context.Context, newPosts []Post) error {
 		metrics.RecordDBOperation("batch_create", "success", time.Since(start))
 	}()
 
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	existingPosts, err := fs.readFromFile()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		metrics.RecordDBOperation("batch_create", "error", time.Since(start))
-		return err
-	}
-
-	// Mirrors Create's ID-assignment: append to (not overwrite) existing
-	// posts, and assign each new post the next sequential ID. Earlier
-	// version wrote newPosts alone (silently dropping existingPosts) and
-	// never assigned IDs, so freshly-constructed batch posts all kept
-	// Id=0.
-	maxID := 0
-	for _, p := range existingPosts {
-		if p.Id > maxID {
-			maxID = p.Id
+	return fs.withWriteLock(func() error {
+		existingPosts, err := fs.readFromFile()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			metrics.RecordDBOperation("batch_create", "error", time.Since(start))
+			return err
 		}
-	}
 
-	now := time.Now()
-	for i := range newPosts {
-		maxID++
-		newPosts[i].Id = maxID
-		if newPosts[i].CreatedAt.IsZero() {
-			newPosts[i].CreatedAt = now
+		// Mirrors Create's ID-assignment: append to (not overwrite) existing
+		// posts, and assign each new post the next sequential ID. Earlier
+		// version wrote newPosts alone (silently dropping existingPosts) and
+		// never assigned IDs, so freshly-constructed batch posts all kept
+		// Id=0.
+		maxID := 0
+		for _, p := range existingPosts {
+			if p.Id > maxID {
+				maxID = p.Id
+			}
 		}
-		if newPosts[i].UpdatedAt.IsZero() {
-			newPosts[i].UpdatedAt = now
+
+		now := time.Now()
+		for i := range newPosts {
+			maxID++
+			newPosts[i].Id = maxID
+			if newPosts[i].CreatedAt.IsZero() {
+				newPosts[i].CreatedAt = now
+			}
+			if newPosts[i].UpdatedAt.IsZero() {
+				newPosts[i].UpdatedAt = now
+			}
 		}
-	}
 
-	allPosts := append(existingPosts, newPosts...)
-	if err := fs.writeToFile(allPosts); err != nil {
-		metrics.RecordDBOperation("batch_create", "error", time.Since(start))
-		return err
-	}
+		allPosts := append(existingPosts, newPosts...)
+		if err := fs.writeToFile(allPosts); err != nil {
+			metrics.RecordDBOperation("batch_create", "error", time.Since(start))
+			return err
+		}
 
-	metrics.RecordPostsFetched(len(newPosts))
-	logger.InfoContext(ctx, "batch posts created", "count", len(newPosts), "previous_count", len(existingPosts))
-	return nil
+		metrics.RecordPostsFetched(len(newPosts))
+		logger.InfoContext(ctx, "batch posts created", "count", len(newPosts), "previous_count", len(existingPosts))
+		return nil
+	})
 }
 
 // Count returns the total number of posts
@@ -296,12 +315,40 @@ func (fs *FileStorage) readFromFile() ([]Post, error) {
 	return posts, nil
 }
 
-// writeToFile writes posts to the JSON file
+// writeToFile writes posts to the JSON file atomically (temp file +
+// rename), so a crash mid-write can never leave a truncated/parsable-as-
+// empty posts file — a property the idempotent bulk-import recovery
+// relies on. Compact JSON keeps whole-document rewrites (the file
+// backend's cost model) as cheap as possible. Callers hold withWriteLock.
 func (fs *FileStorage) writeToFile(posts []Post) error {
-	data, err := json.MarshalIndent(posts, "", "  ")
+	data, err := json.Marshal(posts)
 	if err != nil {
 		return err
 	}
 
-	return os.WriteFile(fs.filePath, data, 0644)
+	dir := filepath.Dir(fs.filePath)
+	tmp, err := os.CreateTemp(dir, ".posts-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, fs.filePath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }

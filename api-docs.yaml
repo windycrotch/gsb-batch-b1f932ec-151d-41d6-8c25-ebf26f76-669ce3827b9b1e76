@@ -104,19 +104,76 @@ components:
       type: object
       required: [posts]
       properties:
+        requestId:
+          type: string
+          description: Idempotency key for the whole batch (or use the Idempotency-Key header).
         posts:
           type: array
           minItems: 1
           maxItems: 1000
           items: { $ref: "#/components/schemas/CreatePostRequest" }
 
-    BulkCreateResponse:
+    BulkItemResult:
       type: object
       properties:
+        index:
+          type: integer
+          description: Zero-based position of the entry in the submitted batch.
+        success: { type: boolean }
+        postId:
+          type: integer
+          description: New post id, present only when success is true.
+        reason:
+          type: string
+          description: Human-readable failure reason, present only when success is false.
+
+    BulkCreateResponse:
+      type: object
+      description: |
+        created + failed always equals submitted and len(items). Replayed
+        is true when the response was reconstructed from an earlier
+        submission with the same request id (no new posts created).
+      properties:
+        requestId: { type: string }
+        submitted: { type: integer }
         created: { type: integer }
         failed: { type: integer }
-        errors: { type: array, items: { type: string } }
-        postIds: { type: array, items: { type: integer } }
+        replayed: { type: boolean }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/BulkItemResult" }
+        errors:
+          type: array
+          description: Legacy flat list of failure strings.
+          items: { type: string }
+        postIds:
+          type: array
+          description: Legacy flat list of created post ids.
+          items: { type: integer }
+
+    ReanalysisJob:
+      type: object
+      properties:
+        jobId: { type: string }
+        requestId: { type: string }
+        requestedBy: { type: string }
+        status:
+          type: string
+          enum: [queued, running, succeeded, failed]
+        attempt:
+          type: integer
+          description: Number of worker runs; >= 2 means the job was recovered after a worker stop.
+        result:
+          allOf:
+            - { $ref: "#/components/schemas/AnalyticsResult" }
+          description: Present once status is succeeded.
+        error:
+          type: string
+          description: Failure reason, present once status is failed.
+        enqueuedAt: { type: string, format: date-time }
+        runningAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
 
     PaginationMeta:
       type: object
@@ -347,16 +404,48 @@ paths:
   /api/v1/posts/bulk:
     post:
       tags: [Posts]
-      summary: Bulk-create posts
-      description: "ABAC action: write"
+      summary: Bulk-create posts (idempotent)
+      description: |
+        Creates up to 1000 posts in one submission. The request is
+        idempotent: send the same Idempotency-Key header (or body
+        "requestId") on retries and no duplicate posts are created — the
+        response of the first submission is returned unchanged.
+
+        Every submitted post is accounted for exactly once in
+        data.items: either success=true with its new postId, or
+        success=false with a human-readable reason. The invariant
+        created + failed == submitted == len(items) always holds, and
+        every successful post is immediately visible in the post list.
+        ABAC action: write.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
+          description: Client-generated key making the whole batch exactly-once.
       requestBody:
         required: true
         content:
           application/json: { schema: { $ref: "#/components/schemas/BulkCreateRequest" } }
       responses:
-        "201": { description: All created }
+        "201":
+          description: All submitted posts created (first execution)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/BulkCreateResponse" }
+        "200":
+          description: Idempotent replay — no new writes, original result returned
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/BulkCreateResponse" }
         "207":
-          description: Partial success
+          description: Partial success — every item still appears in data.items
           content:
             application/json:
               schema:
@@ -402,25 +491,82 @@ paths:
   /api/v1/posts/reanalyze:
     post:
       tags: [Analysis]
-      summary: Enqueue an async reanalysis job (RabbitMQ)
+      summary: Submit a durable, idempotent async reanalysis job
       description: |
-        Returns immediately with a job ID; cmd/reanalysis-worker performs
-        the actual analysis asynchronously. Requires RABBITMQ_ENABLED=true
-        on the gateway. ABAC action: write.
+        Creates (or, on an idempotent replay, returns) a reanalysis job
+        tracked in postsvc's durable job store. The Idempotency-Key
+        header (or body "requestId") makes submission exactly-once:
+        repeated and concurrent calls with the same key resolve to one
+        job — the first returns 202, replays return 200 with
+        replayed=true and the same jobId. Poll the job's state at
+        GET /api/v1/posts/reanalyze/jobs/{jobId}. ABAC action: write.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
       responses:
         "202":
-          description: Job queued
+          description: New job queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/ReanalysisJob" }
+                  replayed: { type: boolean, example: false }
+        "200":
+          description: Idempotent replay of an existing job
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/ReanalysisJob" }
+                  replayed: { type: boolean, example: true }
+        "503": { description: postsvc internal API unavailable }
+
+  /api/v1/posts/reanalyze/jobs:
+    get:
+      tags: [Analysis]
+      summary: List recent reanalysis jobs (newest first)
+      description: "ABAC action: read."
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 50, maximum: 200 } }
+      responses:
+        "200":
+          description: Recent jobs
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   data:
-                    type: object
-                    properties:
-                      jobId: { type: string }
-                      status: { type: string, example: queued }
-        "503": { description: RabbitMQ not enabled }
+                    type: array
+                    items: { $ref: "#/components/schemas/ReanalysisJob" }
+
+  /api/v1/posts/reanalyze/jobs/{jobId}:
+    get:
+      tags: [Analysis]
+      summary: Get one reanalysis job's current state and result
+      description: |
+        Status moves one way only: queued -> running -> succeeded|failed.
+        Terminal states never regress, including across process restarts;
+        a job whose worker died while running is requeued by the recovery
+        sweep and retried (its "attempt" increments). A succeeded job
+        carries its analysis result. ABAC action: read.
+      parameters:
+        - { name: jobId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Job state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/ReanalysisJob" }
+        "404": { description: Unknown job id }
 
   /api/v1/exports:
     get:

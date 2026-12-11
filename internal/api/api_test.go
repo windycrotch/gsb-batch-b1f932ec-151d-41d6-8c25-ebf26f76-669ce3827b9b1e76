@@ -12,6 +12,7 @@ import (
 	"Post_Analyzer_Webserver/config"
 	"Post_Analyzer_Webserver/internal/abac"
 	apperrors "Post_Analyzer_Webserver/internal/errors"
+	"Post_Analyzer_Webserver/internal/localapi"
 	"Post_Analyzer_Webserver/internal/middleware"
 	"Post_Analyzer_Webserver/internal/models"
 )
@@ -160,7 +161,19 @@ func newTestAPI(post *fakePostClient, auth *fakeAuthClient) *API {
 		Server: config.ServerConfig{Environment: "development"},
 		RPC:    config.RPCConfig{PostServiceAddr: "postsvc:9001", AuthServiceAddr: "authsvc:9002"},
 	}
-	return NewAPI(post, auth, nil, nil, nil, cfg)
+	return NewAPI(post, auth, nil, nil, nil, nil, cfg)
+}
+
+// newTestAPIWithInternal builds an API whose internal client points at an
+// httptest server that emulates postsvc's loopback internal API. The
+// returned closer shuts that emulation server down.
+func newTestAPIWithInternal(post *fakePostClient, auth *fakeAuthClient, handler http.Handler) (*API, func()) {
+	cfg := &config.Config{
+		Server: config.ServerConfig{Environment: "development"},
+		RPC:    config.RPCConfig{PostServiceAddr: "postsvc:9001", AuthServiceAddr: "authsvc:9002"},
+	}
+	srv := httptest.NewServer(handler)
+	return NewAPI(post, auth, localapi.NewClient(srv.URL), nil, nil, nil, cfg), srv.Close
 }
 
 func doJSONRequest(t *testing.T, handler http.HandlerFunc, method, path string, body any) *httptest.ResponseRecorder {
@@ -404,8 +417,31 @@ func TestBulkCreatePosts_TooManyRejected(t *testing.T) {
 	}
 }
 
+// emulatedInternalAPI stands in for postsvc's loopback internal API in
+// handler tests. It records the last seen Idempotency-Key and answers the
+// bulk-import route with a scripted response/status.
+func emulatedInternalAPI(t *testing.T, status int, resp *models.BulkCreateResponse, seenKey *string) http.Handler {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/internal/v1/bulk-imports", func(w http.ResponseWriter, r *http.Request) {
+		*seenKey = r.Header.Get("Idempotency-Key")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": resp})
+	})
+	mux.HandleFunc("/internal/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	return mux
+}
+
 func TestBulkCreatePosts_Success(t *testing.T) {
-	a := newTestAPI(newFakePostClient(), &fakeAuthClient{})
+	var seenKey string
+	srvResp := &models.BulkCreateResponse{RequestID: "key-1", Submitted: 2, Created: 2, Failed: 0}
+	a, closeSrv := newTestAPIWithInternal(newFakePostClient(), &fakeAuthClient{},
+		emulatedInternalAPI(t, http.StatusCreated, srvResp, &seenKey))
+	defer closeSrv()
+
 	rr := doJSONRequest(t, a.BulkCreatePosts, http.MethodPost, "/api/v1/posts/bulk", models.BulkCreateRequest{
 		Posts: []models.CreatePostRequest{{UserID: 1, Title: "A", Body: "B"}, {UserID: 1, Title: "C", Body: "D"}},
 	})
@@ -415,15 +451,63 @@ func TestBulkCreatePosts_Success(t *testing.T) {
 }
 
 func TestBulkCreatePosts_PartialFailureReturns207(t *testing.T) {
-	post := newFakePostClient()
-	post.bulkResponse = &models.BulkCreateResponse{Created: 1, Failed: 1, Errors: []string{"boom"}}
-	a := newTestAPI(post, &fakeAuthClient{})
+	var seenKey string
+	srvResp := &models.BulkCreateResponse{
+		RequestID: "key-2", Submitted: 2, Created: 1, Failed: 1,
+		Items: []models.BulkItemResult{
+			{Index: 0, Success: true, PostID: 7},
+			{Index: 1, Success: false, Reason: "body is required"},
+		},
+	}
+	a, closeSrv := newTestAPIWithInternal(newFakePostClient(), &fakeAuthClient{},
+		emulatedInternalAPI(t, http.StatusMultiStatus, srvResp, &seenKey))
+	defer closeSrv()
+
 	rr := doJSONRequest(t, a.BulkCreatePosts, http.MethodPost, "/api/v1/posts/bulk", models.BulkCreateRequest{
-		Posts: []models.CreatePostRequest{{UserID: 1, Title: "A", Body: "B"}},
+		Posts: []models.CreatePostRequest{{UserID: 1, Title: "A", Body: "B"}, {UserID: 1, Title: "C", Body: ""}},
 	})
 	if rr.Code != http.StatusMultiStatus {
 		t.Errorf("expected 207 when some posts fail, got %d", rr.Code)
 	}
+	var envelope struct {
+		Data models.BulkCreateResponse `json:"data"`
+	}
+	decodeBody(t, rr, &envelope)
+	if envelope.Data.Created+envelope.Data.Failed != envelope.Data.Submitted {
+		t.Errorf("accounting invariant violated: %+v", envelope.Data)
+	}
+}
+
+func TestBulkCreatePosts_ForwardsIdempotencyKey(t *testing.T) {
+	var seenKey string
+	srvResp := &models.BulkCreateResponse{RequestID: "idem-xyz", Submitted: 1, Created: 1}
+	a, closeSrv := newTestAPIWithInternal(newFakePostClient(), &fakeAuthClient{},
+		emulatedInternalAPI(t, http.StatusOK, srvResp, &seenKey))
+	defer closeSrv()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/posts/bulk",
+		bytes.NewReader(mustJSON(t, models.BulkCreateRequest{
+			RequestID: "body-key",
+			Posts:     []models.CreatePostRequest{{UserID: 1, Title: "A", Body: "B"}},
+		})))
+	req.Header.Set("Idempotency-Key", "idem-xyz")
+	rr := httptest.NewRecorder()
+	a.BulkCreatePosts(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected replayed 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if seenKey != "idem-xyz" {
+		t.Errorf("Idempotency-Key header not forwarded to postsvc, got %q", seenKey)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return b
 }
 
 func TestExportPosts_JSON(t *testing.T) {
@@ -552,7 +636,7 @@ func TestAdminStatus_ReportsConfiguredIntegrationsAndSubject(t *testing.T) {
 		ML:          config.MLConfig{Enabled: false},
 		RPC:         config.RPCConfig{PostServiceAddr: "postsvc:9001", AuthServiceAddr: "authsvc:9002", MuxTransport: true},
 	}
-	a := NewAPI(newFakePostClient(), &fakeAuthClient{}, nil, nil, nil, cfg)
+	a := NewAPI(newFakePostClient(), &fakeAuthClient{}, nil, nil, nil, nil, cfg)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/status", nil)
 	ctx := context.WithValue(req.Context(), middleware.SubjectContextKey, abac.Subject{Username: "admin", Role: "admin"})

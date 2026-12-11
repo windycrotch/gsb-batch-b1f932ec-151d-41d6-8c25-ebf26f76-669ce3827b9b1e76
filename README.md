@@ -114,6 +114,80 @@ Each broker was picked for a distinct pattern it's actually good at — not "one
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md#post-creation-fan-out-across-three-brokers) for the full fan-out sequence diagram.
 
+## Idempotent bulk import and observable reanalysis
+
+Two post-management flows are built as durable, self-converging business
+capabilities rather than fire-and-forget calls. Both work with the
+zero-dependency file backend (local development) and with Postgres.
+
+### Bulk import: exactly-once, per-item accounting
+
+`POST /api/v1/posts/bulk` accepts up to 1000 posts and is keyed by an
+`Idempotency-Key` header (or a body `requestId`).
+
+- **Every entry is accounted for exactly once.** The response
+  `data.items[]` has one element per submitted post: `success:true` with
+  its new `postId`, or `success:false` with a readable `reason`. The
+  invariant `created + failed == submitted == len(items)` always holds;
+  a single invalid entry never invalidates or silently drops the other
+  999. Successful posts are immediately visible in `GET /api/v1/posts`.
+- **Repeating the same key creates no duplicates.** The first execution
+  freezes its full outcome (per-item results and post ids) atomically
+  with the post writes; replays return that frozen result unchanged with
+  `replayed:true`. Concurrent same-key submissions are serialized by a
+  cross-process file lock (`internal/flock`) on file storage or
+  `pg_advisory_xact_lock` + a unique constraint on Postgres — exactly one
+  executes, the rest replay.
+- Partial failures return `207 Multi-Status`; full success returns `201`
+  (first execution) or `200` (replay).
+
+### Reanalysis: durable jobs with a one-way state machine
+
+`POST /api/v1/posts/reanalyze` now writes a durable job instead of an
+unobservable queue message, and the result is pollable:
+
+- `GET /api/v1/posts/reanalyze/jobs/{jobId}` returns the job's state;
+  `GET /api/v1/posts/reanalyze/jobs` lists recent jobs.
+- Status moves one way only: `queued → running → succeeded | failed`.
+  Terminal states can never regress — enforced in Go (`internal/jobs/fsm.go`)
+  and again in SQL (`UPDATE ... WHERE status = 'running'`).
+- Submission is exactly-once per `Idempotency-Key`: the job id is derived
+  deterministically from the key, a unique constraint rejects duplicate
+  inserts, and concurrent submissions collapse to one job (one `202`,
+  the rest `200` with `replayed:true`).
+- **Stop/restart recovery.** A worker killed mid-job writes no terminal
+  state; the job stays `running` with a stale heartbeat. On restart the
+  claim step's recovery sweep requeues jobs older than
+  `JOB_STALE_THRESHOLD` and a fresh runner completes them — the job's
+  `attempt` increments so the restart is observable, and the same `jobId`
+  reaches `succeeded`. Already-terminal jobs keep their status and result
+  unchanged across restarts.
+- Progress is also exposed as Prometheus counters
+  (`reanalysis_job_transitions_total`, `bulk_imports_total`,
+  `bulk_import_items_total`) on `/metrics`.
+
+### Acceptance harness with real HTTP and real processes
+
+`test/acceptance/` builds the actual binaries and exercises both flows
+over genuine network/process boundaries — no in-process fakes:
+
+```bash
+# duplicate submission, concurrent submission, 207 accounting,
+# list visibility, job lifecycle, one-way transitions, latency SLOs
+bash test/acceptance/acceptance.sh
+
+# stop postsvc mid-job -> restart -> the same job id resumes and succeeds;
+# an already-terminal job stays unchanged across the restart
+bash test/acceptance/acceptance_recovery.sh
+```
+
+The latency scenarios measure the documented SLOs (bulk import of 1000
+posts with ~10 KB bodies: P95 ≤ 800 ms / P99 ≤ 1500 ms; job status query:
+P95 ≤ 120 ms) and print the observed percentiles. The Postgres backend
+meets the bulk-import SLO via a single multi-row insert under one
+transaction; the JSON-file backend serializes multi-megabyte writes
+through one lock and is documented as the slower path.
+
 ## Quickstart
 
 Requires Docker + Docker Compose. Nothing else needs to be pre-installed to run the full stack.

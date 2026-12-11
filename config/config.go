@@ -20,6 +20,27 @@ type Config struct {
 	Messaging   MessagingConfig
 	ObjectStore ObjectStoreConfig
 	ML          MLConfig
+	Internal    InternalConfig
+}
+
+// InternalConfig configures postsvc's loopback-only internal HTTP API
+// (idempotent bulk imports + reanalysis jobs) and the in-process job
+// runner. The gateway dials InternalAddr; nothing else should.
+type InternalConfig struct {
+	// Addr is the address postsvc's internal HTTP server binds.
+	// Loopback-only by default.
+	Addr string
+	// DataDir holds file-backed job/import state when DB_TYPE=file.
+	DataDir string
+	// JobPollInterval is how often an idle runner polls for queued jobs.
+	JobPollInterval time.Duration
+	// JobHeartbeatInterval refreshes a running job's liveness.
+	JobHeartbeatInterval time.Duration
+	// JobStaleThreshold requeues running jobs untouched for this long.
+	JobStaleThreshold time.Duration
+	// JobArtificialDelay sleeps inside each job (test/demo knob for
+	// exercising stop/restart recovery). 0 in production.
+	JobArtificialDelay time.Duration
 }
 
 // MLConfig contains connection info for the Nvidia Triton Inference
@@ -129,7 +150,10 @@ func Load() (*Config, error) {
 			Port:            getEnv("PORT", "8080"),
 			Host:            getEnv("HOST", "0.0.0.0"),
 			ReadTimeout:     getDurationEnv("READ_TIMEOUT", 15*time.Second),
-			WriteTimeout:    getDurationEnv("WRITE_TIMEOUT", 15*time.Second),
+			// 60s rather than 15s: a full bulk import of 1000 posts is a
+			// legitimately large synchronous request and must not be cut
+			// off by the edge while postsvc is still committing it.
+			WriteTimeout:    getDurationEnv("WRITE_TIMEOUT", 60*time.Second),
 			IdleTimeout:     getDurationEnv("IDLE_TIMEOUT", 60*time.Second),
 			ShutdownTimeout: getDurationEnv("SHUTDOWN_TIMEOUT", 30*time.Second),
 			Environment:     getEnv("ENVIRONMENT", "development"),
@@ -149,7 +173,11 @@ func Load() (*Config, error) {
 		Security: SecurityConfig{
 			RateLimitRequests: getIntEnv("RATE_LIMIT_REQUESTS", 100),
 			RateLimitWindow:   getDurationEnv("RATE_LIMIT_WINDOW", 1*time.Minute),
-			MaxBodySize:       getInt64Env("MAX_BODY_SIZE", 1*1024*1024), // 1MB
+			// 16 MiB: a full bulk import of 1000 posts at the 10 KB
+			// per-body limit is ~10 MB, so the old 1 MB default rejected
+			// the documented maximum payload. Overridable via
+			// MAX_BODY_SIZE for deployments that want a tighter edge.
+			MaxBodySize:       getInt64Env("MAX_BODY_SIZE", 16*1024*1024),
 			AllowedOrigins:    getSliceEnv("ALLOWED_ORIGINS", []string{"*"}),
 			TrustedProxies:    getSliceEnv("TRUSTED_PROXIES", []string{}),
 		},
@@ -198,6 +226,14 @@ func Load() (*Config, error) {
 		ML: MLConfig{
 			TritonURL: getEnv("TRITON_URL", "http://127.0.0.1:8000"),
 			Enabled:   getEnv("TRITON_ENABLED", "false") == "true",
+		},
+		Internal: InternalConfig{
+			Addr:                 getEnv("INTERNAL_API_ADDR", "127.0.0.1:9010"),
+			DataDir:              getEnv("DATA_DIR", "data"),
+			JobPollInterval:      getDurationEnv("JOB_POLL_INTERVAL", 500*time.Millisecond),
+			JobHeartbeatInterval: getDurationEnv("JOB_HEARTBEAT_INTERVAL", 10*time.Second),
+			JobStaleThreshold:    getDurationEnv("JOB_STALE_THRESHOLD", 45*time.Second),
+			JobArtificialDelay:   getDurationEnv("JOB_ARTIFICIAL_DELAY", 0),
 		},
 	}
 

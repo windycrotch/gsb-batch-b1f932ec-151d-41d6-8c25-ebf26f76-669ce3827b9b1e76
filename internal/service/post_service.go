@@ -11,10 +11,13 @@ import (
 	"Post_Analyzer_Webserver/internal/cache"
 	"Post_Analyzer_Webserver/internal/errors"
 	"Post_Analyzer_Webserver/internal/export"
+	"Post_Analyzer_Webserver/internal/importstore"
 	"Post_Analyzer_Webserver/internal/logger"
 	"Post_Analyzer_Webserver/internal/metrics"
 	"Post_Analyzer_Webserver/internal/models"
 	"Post_Analyzer_Webserver/internal/storage"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -28,9 +31,14 @@ func cacheKeyPost(id int) string { return fmt.Sprintf("post:%d", id) }
 // PostService handles business logic for posts. cache is optional (nil is
 // safe) — passing nil disables caching entirely, which is convenient for
 // tests.
+//
+// imports is the idempotent bulk-import store. When nil, BulkCreate falls
+// back to one-at-a-time creates (still correct, but without request-id
+// deduplication) so existing in-process tests keep working.
 type PostService struct {
 	storage storage.Storage
 	cache   cache.Cache
+	imports importstore.Store
 }
 
 // NewPostService creates a new post service
@@ -39,6 +47,13 @@ func NewPostService(storage storage.Storage, c cache.Cache) *PostService {
 		storage: storage,
 		cache:   c,
 	}
+}
+
+// WithImportStore attaches the idempotent bulk-import store. It returns
+// the receiver so it can be chained at construction.
+func (s *PostService) WithImportStore(store importstore.Store) *PostService {
+	s.imports = store
+	return s
 }
 
 // invalidate drops cached entries after a write so readers never observe
@@ -269,31 +284,164 @@ func (s *PostService) Delete(ctx context.Context, id int) error {
 	return nil
 }
 
-// BulkCreate creates multiple posts
+// BulkCreate creates multiple posts as one idempotent batch.
+//
+// Guarantees:
+//
+//   - Every submitted post appears exactly once in the response, as a
+//     success (created and visible in the list) or a failure carrying a
+//     readable reason. Created+Failed == len(Posts) == Submitted.
+//   - A repeated submission carrying the same RequestID performs no new
+//     writes and returns the same per-item outcome (including the same
+//     post ids) as the first submission.
+//   - Concurrent submissions with the same RequestID are serialized by
+//     the import store; only one takes effect.
+//
+// Validation is intentionally per item, never whole-batch: one bad entry
+// cannot make the service swallow or drop the other 999.
 func (s *PostService) BulkCreate(ctx context.Context, req *models.BulkCreateRequest) (*models.BulkCreateResponse, error) {
 	start := time.Now()
 	defer func() {
 		metrics.RecordDBOperation("bulk_create_posts", "success", time.Since(start))
 	}()
 
-	response := &models.BulkCreateResponse{
-		PostIDs: make([]int, 0),
-		Errors:  make([]string, 0),
+	if len(req.Posts) == 0 {
+		return nil, errors.NewValidationError("posts array cannot be empty")
+	}
+	if len(req.Posts) > 1000 {
+		return nil, errors.NewValidationError("maximum 1000 posts per bulk request")
 	}
 
+	requestID := strings.TrimSpace(req.RequestID)
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+
+	// Fallback path (no idempotent store configured): preserve the old
+	// sequential behaviour but keep the per-item accounting contract.
+	if s.imports == nil {
+		return s.bulkCreateFallback(ctx, requestID, req.Posts)
+	}
+
+	valid := make([]importstore.ValidatedPost, 0, len(req.Posts))
+	failed := make([]models.BulkItemResult, 0)
 	for i, postReq := range req.Posts {
-		post, err := s.Create(ctx, &postReq)
-		if err != nil {
-			response.Failed++
-			response.Errors = append(response.Errors, fmt.Sprintf("post %d: %v", i+1, err))
+		if reason := validateBulkItem(postReq); reason != "" {
+			failed = append(failed, models.BulkItemResult{Index: i, Success: false, Reason: reason})
 			continue
 		}
-		response.Created++
-		response.PostIDs = append(response.PostIDs, post.ID)
+		valid = append(valid, importstore.ValidatedPost{
+			ItemIndex: i,
+			UserID:    postReq.UserID,
+			Title:     strings.TrimSpace(postReq.Title),
+			Body:      strings.TrimSpace(postReq.Body),
+		})
 	}
 
-	logger.InfoContext(ctx, "bulk create completed", "created", response.Created, "failed", response.Failed)
-	return response, nil
+	result, err := s.imports.IdempotentBatchCreate(ctx, requestID, valid, failed)
+	if err != nil {
+		metrics.RecordDBOperation("bulk_create_posts", "error", time.Since(start))
+		return nil, errors.Wrap(err, "failed to process bulk import")
+	}
+
+	s.invalidate(ctx, 0)
+	resp := snapshotToResponse(requestID, result)
+
+	mode := "executed"
+	if resp.Replayed {
+		mode = "replayed"
+	}
+	outcome := "all_created"
+	if resp.Failed > 0 {
+		outcome = "partial_failure"
+	}
+	metrics.RecordBulkImport(mode, outcome, resp.Created, resp.Failed)
+
+	logger.InfoContext(ctx, "bulk create completed",
+		"request_id", requestID, "submitted", resp.Submitted,
+		"created", resp.Created, "failed", resp.Failed, "replayed", resp.Replayed)
+	return resp, nil
+}
+
+// validateBulkItem returns a human-readable failure reason, or "" when
+// the entry is valid. Mirrors validateCreateRequest's rules without
+// building a whole AppError per item (the batch response needs strings).
+func validateBulkItem(req models.CreatePostRequest) string {
+	title := strings.TrimSpace(req.Title)
+	body := strings.TrimSpace(req.Body)
+	switch {
+	case title == "":
+		return "title is required"
+	case len([]rune(title)) > 500:
+		return "title too long (max 500 characters)"
+	case body == "":
+		return "body is required"
+	case len([]rune(body)) > 10000:
+		return "body too long (max 10000 characters)"
+	default:
+		return ""
+	}
+}
+
+func snapshotToResponse(requestID string, result *importstore.Result) *models.BulkCreateResponse {
+	snap := result.Snapshot
+	resp := &models.BulkCreateResponse{
+		RequestID: requestID,
+		Submitted: snap.Submitted,
+		Created:   snap.Created,
+		Failed:    snap.Failed,
+		Replayed:  result.Replayed,
+		Items:     snap.Items,
+		PostIDs:   make([]int, 0, snap.Created),
+		Errors:    make([]string, 0, snap.Failed),
+	}
+	// Defensive accounting: the store contract already guarantees the
+	// invariant, but recompute from the items so a malformed snapshot can
+	// never report counts that don't match the per-item list.
+	resp.Created, resp.Failed = 0, 0
+	for _, item := range resp.Items {
+		if item.Success {
+			resp.Created++
+			resp.PostIDs = append(resp.PostIDs, item.PostID)
+		} else {
+			resp.Failed++
+			resp.Errors = append(resp.Errors, fmt.Sprintf("post %d: %s", item.Index+1, item.Reason))
+		}
+	}
+	resp.Submitted = len(resp.Items)
+	return resp
+}
+
+// bulkCreateFallback keeps the pre-idempotency behaviour available for
+// deployments/tests that wire no import store.
+func (s *PostService) bulkCreateFallback(ctx context.Context, requestID string, posts []models.CreatePostRequest) (*models.BulkCreateResponse, error) {
+	resp := &models.BulkCreateResponse{
+		RequestID: requestID,
+		Items:     make([]models.BulkItemResult, 0, len(posts)),
+		PostIDs:   make([]int, 0),
+		Errors:    make([]string, 0),
+	}
+	for i, postReq := range posts {
+		if reason := validateBulkItem(postReq); reason != "" {
+			resp.Failed++
+			resp.Items = append(resp.Items, models.BulkItemResult{Index: i, Success: false, Reason: reason})
+			resp.Errors = append(resp.Errors, fmt.Sprintf("post %d: %s", i+1, reason))
+			continue
+		}
+		post, err := s.Create(ctx, &postReq)
+		if err != nil {
+			resp.Failed++
+			reason := err.Error()
+			resp.Items = append(resp.Items, models.BulkItemResult{Index: i, Success: false, Reason: reason})
+			resp.Errors = append(resp.Errors, fmt.Sprintf("post %d: %s", i+1, reason))
+			continue
+		}
+		resp.Created++
+		resp.Items = append(resp.Items, models.BulkItemResult{Index: i, Success: true, PostID: post.ID})
+		resp.PostIDs = append(resp.PostIDs, post.ID)
+	}
+	resp.Submitted = len(posts)
+	return resp, nil
 }
 
 // ExportPosts exports posts in the specified format
