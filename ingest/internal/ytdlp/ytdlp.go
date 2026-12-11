@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/torrin-app/torrin/ingest/internal/jobrun"
@@ -149,7 +148,7 @@ func (r *Runner) download(ctx context.Context, job *jobs.Job, dir string, total 
 	}
 	opts = append(opts, job.Magnet)
 	cmd := exec.CommandContext(ctx, r.bin, r.args(opts...)...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(cmd)
 	cmd.Stdout = os.Stderr
 	var errBuf bytes.Buffer
 	cmd.Stderr = io.MultiWriter(os.Stderr, &errBuf)
@@ -161,9 +160,7 @@ func (r *Runner) download(ctx context.Context, job *jobs.Job, dir string, total 
 	defer cancel()
 	go func() {
 		<-dlCtx.Done()
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
+		killProcessGroup(cmd)
 	}()
 
 	waitCh := make(chan error, 1)

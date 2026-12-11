@@ -85,28 +85,17 @@ func tombstoneBlocks(explicit, tombstoned bool) bool {
 	return !explicit && tombstoned
 }
 
-func recentlyFailed(sibs []*jobs.Job, userID string, within time.Duration) *jobs.Job {
-	cutoff := time.Now().Add(-within)
-	for _, j := range sibs {
-		if j.UserID == userID && j.Status == jobs.StatusFailed && j.UpdatedAt.After(cutoff) {
-			return j
-		}
-	}
-	return nil
-}
-
-func usenetConfigured(hasLegacyCreds bool, enabledProviders int) bool {
-	return hasLegacyCreds || enabledProviders > 0
-}
-
 func (s *Server) hasUsenetProvider(ctx context.Context, userID string) bool {
+	if s.Users == nil {
+		return false
+	}
 	_, err := s.Users.GetUsenetCreds(ctx, userID)
 	ps, _ := s.Users.EnabledUsenetProviders(ctx, userID)
 	return usenetConfigured(err == nil, len(ps))
 }
 
 func (s *Server) ingestNZB(w http.ResponseWriter, r *http.Request, user *auth.User, plan plans.Plan, body []byte, nameHint, imdb string, explicit bool, nzbURL string) {
-	if !usenetEntitled(s.hasUsenetProvider(r.Context(), user.ID), plan) {
+	if !s.usenetEntitledFor(r.Context(), user.ID, plan) {
 		web.WriteError(w, 403, "usenet needs your own provider, add NNTP credentials in settings, or upgrade to a plan that includes usenet")
 		return
 	}
@@ -134,15 +123,10 @@ func (s *Server) ingestNZB(w http.ResponseWriter, r *http.Request, user *auth.Us
 	defer lockGrab(dedupKey)()
 
 	// Obfuscated indexers re-roll message-ids (so a new content hash) on every
-	// fetch; players re-resolve on buffering. Dedup on the stable nzb link so a
-	// retry reuses the first job instead of starting another download.
-	if nzbURL != "" && s.JobsPG != nil {
-		if prior, err := s.JobsPG.ContentHashByURL(r.Context(), dedupKey); err == nil && prior != "" {
-			hash = prior
-		} else {
-			s.JobsPG.MapNzbURL(r.Context(), dedupKey, hash)
-		}
-	}
+	// fetch; players re-resolve on buffering. Resolve the stable nzb link to one
+	// canonical content hash atomically so retries and concurrent replicas reuse
+	// the first job instead of starting another download.
+	hash = grabCanonicalHash(r.Context(), s, dedupKey, hash, nzbURL)
 
 	sibs, _ := s.Jobs.ListByInfoHash(r.Context(), hash)
 	if j := userJobForHash(sibs, user.ID); j != nil {
@@ -194,7 +178,7 @@ func (s *Server) ingestNZB(w http.ResponseWriter, r *http.Request, user *auth.Us
 			return
 		}
 		job.Name = name
-		if imdb != "" {
+		if imdb != "" && s.JobsPG != nil {
 			s.JobsPG.SetIMDB(r.Context(), hash, imdb)
 			job.IMDBID = imdb
 		}
@@ -233,15 +217,19 @@ func (s *Server) ingestNZB(w http.ResponseWriter, r *http.Request, user *auth.Us
 		return
 	}
 
-	if over, _ := s.Users.MonthlyQuotaExceeded(r.Context(), user.ID, plan.MonthlyIngestBytes); over {
-		web.WriteError(w, 429, "monthly download limit reached, resets on the 1st")
-		return
+	if s.Users != nil {
+		if over, _ := s.Users.MonthlyQuotaExceeded(r.Context(), user.ID, plan.MonthlyIngestBytes); over {
+			web.WriteError(w, 429, "monthly download limit reached, resets on the 1st")
+			return
+		}
 	}
 	if err := s.Store.Put(r.Context(), nzb.StorageKey(hash), bytes.NewReader(body), "application/x-nzb"); err != nil {
 		web.WriteError(w, 500, "failed to store nzb")
 		return
 	}
-	s.Users.SetJobNZB(r.Context(), hash, body)
+	if s.Users != nil {
+		s.Users.SetJobNZB(r.Context(), hash, body)
+	}
 
 	job := &jobs.Job{
 		UserID: user.ID, InfoHash: hash, Name: name, FileSize: size,
