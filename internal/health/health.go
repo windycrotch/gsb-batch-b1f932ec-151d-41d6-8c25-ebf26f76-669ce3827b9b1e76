@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,11 +23,47 @@ const (
 	shutdownTimeout         = 5 * time.Second
 )
 
+// State is the process's health state as reported by /healthz. A new process
+// starts healthy; shutdown marks it unhealthy so probes fail while in-flight
+// scrapes drain. A nil *State reports healthy, which keeps the zero-value use
+// in tests simple.
+type State struct {
+	healthy atomic.Bool
+}
+
+// NewState returns a State that starts healthy.
+func NewState() *State {
+	s := &State{}
+	s.healthy.Store(true)
+	return s
+}
+
+// SetHealthy records whether the process should report healthy.
+func (s *State) SetHealthy(healthy bool) {
+	if s == nil {
+		return
+	}
+	s.healthy.Store(healthy)
+}
+
+// Healthy reports the current health state.
+func (s *State) Healthy() bool {
+	if s == nil {
+		return true
+	}
+	return s.healthy.Load()
+}
+
 // Handler serves the loopback /healthz endpoint.
-func Handler() http.Handler {
+func Handler(state *State) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if !state.Healthy() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"unavailable"}` + "\n"))
+			return
+		}
 		_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
 	})
 	return mux
@@ -56,9 +93,9 @@ func Listen(addr string) (net.Listener, error) {
 }
 
 // Serve runs the health HTTP server on l until ctx is cancelled.
-func Serve(ctx context.Context, l net.Listener) error {
+func Serve(ctx context.Context, l net.Listener, state *State) error {
 	srv := &http.Server{
-		Handler:           Handler(),
+		Handler:           Handler(state),
 		ReadHeaderTimeout: serverReadHeaderTimeout,
 		ReadTimeout:       serverReadTimeout,
 		IdleTimeout:       serverIdleTimeout,

@@ -11,8 +11,9 @@ Every metric carries an `interface` label naming the NIC it was read from; laser
 additionally carry `laser_index` (a transceiver can have more than one laser, e.g. parallel-fiber
 QSFP optics).
 
-There is no background collection loop: everything below is read fresh, synchronously, on every
-scrape of `/metrics`.
+There is no background collection loop: everything below is read fresh on every scrape of
+`/metrics`. Interfaces within one scrape are read independently, so a failure or a slow read on one
+NIC affects only that NIC's series.
 
 ## Emission conditions
 

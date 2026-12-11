@@ -12,7 +12,7 @@ import (
 )
 
 func TestHandlerHealthz(t *testing.T) {
-	srv := httptest.NewServer(Handler())
+	srv := httptest.NewServer(Handler(NewState()))
 	defer srv.Close()
 
 	if err := Probe(context.Background(), srv.URL); err != nil {
@@ -99,7 +99,7 @@ func TestServeAndProbeListen(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- Serve(ctx, l)
+		errCh <- Serve(ctx, l, NewState())
 	}()
 
 	if err := ProbeListen(context.Background(), addr); err != nil {
@@ -128,4 +128,42 @@ func TestServeAndProbeListen(t *testing.T) {
 	if err := ProbeListen(context.Background(), closedAddr); err == nil {
 		t.Fatalf("ProbeListen(%q) succeeded on closed port", closedAddr)
 	}
+}
+
+func TestHealthzReflectsShutdownState(t *testing.T) {
+	state := NewState()
+	srv := httptest.NewServer(Handler(state))
+	defer srv.Close()
+
+	if err := Probe(context.Background(), srv.URL); err != nil {
+		t.Fatalf("Probe() on healthy state: %v", err)
+	}
+
+	state.SetHealthy(false)
+	if err := Probe(context.Background(), srv.URL); err == nil {
+		t.Fatal("Probe() succeeded while the process was unhealthy")
+	}
+
+	resp, err := srv.Client().Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("GET /healthz status = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+
+	state.SetHealthy(true)
+	if err := Probe(context.Background(), srv.URL); err != nil {
+		t.Fatalf("Probe() after recovery: %v", err)
+	}
+}
+
+func TestNilStateReportsHealthy(t *testing.T) {
+	if !(*State)(nil).Healthy() {
+		t.Fatal("nil state should report healthy")
+	}
+	// SetHealthy on a nil state must not panic.
+	var s *State
+	s.SetHealthy(false)
 }

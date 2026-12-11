@@ -74,7 +74,7 @@ func TestRunHealthcheck(t *testing.T) {
 		defer cancelSrv()
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- health.Serve(srvCtx, l)
+			errCh <- health.Serve(srvCtx, l, health.NewState())
 		}()
 
 		var stdout, stderr bytes.Buffer

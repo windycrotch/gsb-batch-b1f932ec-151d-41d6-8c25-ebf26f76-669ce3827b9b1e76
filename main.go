@@ -152,6 +152,12 @@ func compileRegexes(excludePattern, includePattern string) (*regexp.Regexp, *reg
 }
 
 func serve(ctx context.Context, opts cliOptions, excludeRe, includeRe *regexp.Regexp) error {
+	return serveWithSource(ctx, opts, excludeRe, includeRe, nil)
+}
+
+// serveWithSource binds both listeners and runs the process lifecycle. The
+// source factory is nil in production and substituted by tests.
+func serveWithSource(ctx context.Context, opts cliOptions, excludeRe, includeRe *regexp.Regexp, newSource sourceFactory) error {
 	log.Infof("Starting transceiver-exporter (version: %s)\n", version)
 
 	healthListener, err := health.Listen(opts.healthListenAddress)
@@ -166,6 +172,19 @@ func serve(ctx context.Context, opts cliOptions, excludeRe, includeRe *regexp.Re
 	}
 	defer metricsListener.Close()
 
+	return runServers(ctx, opts, excludeRe, includeRe, newSource, healthListener, metricsListener)
+}
+
+// runServers serves both endpoints on already-bound listeners and shuts them
+// down in a fixed order when ctx is cancelled.
+func runServers(ctx context.Context, opts cliOptions, excludeRe, includeRe *regexp.Regexp, newSource sourceFactory, healthListener, metricsListener net.Listener) error {
+	state := health.NewState()
+
+	// Scrapes in flight when the shutdown starts are cancelled once the grace
+	// period expires, so a slow interface cannot hold the process open.
+	scrapeCtx, cancelScrapes := context.WithCancel(context.Background())
+	defer cancelScrapes()
+
 	mux := http.NewServeMux()
 	escapedVersion := html.EscapeString(version)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
@@ -177,15 +196,17 @@ func serve(ctx context.Context, opts cliOptions, excludeRe, includeRe *regexp.Re
             </body>
             </html>`))
 	})
-	mux.HandleFunc(opts.metricsPath, newMetricsHandler(opts, excludeRe, includeRe))
+	mux.HandleFunc(opts.metricsPath, newMetricsHandler(opts, excludeRe, includeRe, scrapeCtx, newSource))
 
 	metricsServer := newMetricsServer(opts.listenAddress, mux)
 
 	log.Infof("Listening on %s", metricsListener.Addr())
 	log.Infof("Health endpoint listening on %s", healthListener.Addr())
 
-	serveCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// The health server outlives the signal: it stays reachable, reporting
+	// unavailable, for the whole drain window, and is closed last.
+	healthCtx, stopHealth := context.WithCancel(context.Background())
+	defer stopHealth()
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -196,29 +217,46 @@ func serve(ctx context.Context, opts cliOptions, excludeRe, includeRe *regexp.Re
 		errCh <- err
 	}()
 	go func() {
-		errCh <- health.Serve(serveCtx, healthListener)
+		errCh <- health.Serve(healthCtx, healthListener, state)
 	}()
 
 	var firstErr error
 	remaining := 2
 	select {
-	case <-serveCtx.Done():
+	case <-ctx.Done():
 	case err := <-errCh:
 		firstErr = err
 		remaining = 1
-		cancel()
 	}
+
+	// Shutdown order is fixed:
+	//   1. mark unhealthy so /healthz returns 503 while drains happen;
+	//   2. stop accepting new scrapes and wait for in-flight ones, bounded by
+	//      serverShutdownTimeout; the AfterFunc cancels their contexts when the
+	//      deadline expires so a blocked read cannot hold the process open;
+	//   3. close the metrics listener, then the health listener.
+	state.SetHealthy(false)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
 	defer shutdownCancel()
-	_ = metricsServer.Shutdown(shutdownCtx)
-	cancel()
+	stopScrapes := context.AfterFunc(shutdownCtx, cancelScrapes)
 
+	_ = metricsServer.Shutdown(shutdownCtx)
+
+	// Shutdown has returned: either in-flight scrapes finished or the deadline
+	// cancelled them. Either way no scrape may keep running past this point.
+	stopScrapes()
+	cancelScrapes()
+	_ = metricsListener.Close()
+
+	// Metrics are fully closed before the health endpoint goes away.
+	stopHealth()
 	for range remaining {
 		if err := <-errCh; err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+	_ = healthListener.Close()
 	return firstErr
 }
 
@@ -239,17 +277,7 @@ type transceiverCollectorWrapper struct {
 }
 
 func (t transceiverCollectorWrapper) Collect(ch chan<- prometheus.Metric) {
-	errs := make(chan error)
-	done := make(chan struct{})
-	go t.collector.Collect(ch, errs, done)
-	for {
-		select {
-		case err := <-errs:
-			log.Errorf("Error while collecting metrics: %v", err)
-		case <-done:
-			return
-		}
-	}
+	t.collector.Collect(ch)
 }
 
 func (t transceiverCollectorWrapper) Describe(ch chan<- *prometheus.Desc) {
@@ -267,11 +295,27 @@ func splitTrimmedInterfaces(raw string) []string {
 	return parts
 }
 
-func newMetricsHandler(opts cliOptions, excludeRe, includeRe *regexp.Regexp) http.HandlerFunc {
+// sourceFactory builds the interface source for one scrape request. Production
+// uses transceivercollector.NewEthtoolSource; tests substitute a simulated one.
+type sourceFactory func(collectFeatures bool) transceivercollector.Source
+
+func newMetricsHandler(opts cliOptions, excludeRe, includeRe *regexp.Regexp, scrapeCtx context.Context, newSource sourceFactory) http.HandlerFunc {
 	excludedIfaceNames := splitTrimmedInterfaces(opts.excludeInterfaces)
 	includedIfaceNames := splitTrimmedInterfaces(opts.includeInterfaces)
+	if newSource == nil {
+		newSource = func(collectFeatures bool) transceivercollector.Source {
+			return transceivercollector.NewEthtoolSource(collectFeatures)
+		}
+	}
 
 	return func(w http.ResponseWriter, request *http.Request) {
+		// The scrape's lifetime is bounded by the client going away and by the
+		// process-wide scrape context that shutdown cancels.
+		ctx, cancel := context.WithCancel(request.Context())
+		defer cancel()
+		stop := context.AfterFunc(scrapeCtx, cancel)
+		defer stop()
+
 		registry := prometheus.NewRegistry()
 		transceiverCollector := transceivercollector.NewCollector(
 			excludedIfaceNames,
@@ -281,6 +325,8 @@ func newMetricsHandler(opts cliOptions, excludeRe, includeRe *regexp.Regexp) htt
 			opts.excludeInterfacesDown,
 			opts.collectInterfaceFeatures,
 			opts.powerUnitdBm,
+			transceivercollector.WithContext(ctx),
+			transceivercollector.WithSource(newSource(opts.collectInterfaceFeatures)),
 		)
 		wrapper := &transceiverCollectorWrapper{
 			collector: transceiverCollector,
@@ -290,6 +336,8 @@ func newMetricsHandler(opts cliOptions, excludeRe, includeRe *regexp.Regexp) htt
 		l := log.New()
 		l.Level = log.ErrorLevel
 
+		// ContinueOnError keeps the response at 200 and still writes every
+		// metric that was gathered successfully when part of the scrape fails.
 		promhttp.HandlerFor(registry, promhttp.HandlerOpts{
 			ErrorLog:      l,
 			ErrorHandling: promhttp.ContinueOnError,

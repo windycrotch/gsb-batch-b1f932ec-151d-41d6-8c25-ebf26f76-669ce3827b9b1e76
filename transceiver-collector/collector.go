@@ -1,18 +1,25 @@
 package transceivercollector
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"net"
 	"regexp"
+	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rknightion/transceiver-exporter/internal/telemetry/semconv"
 	log "github.com/sirupsen/logrus"
-	"github.com/wobcom/go-ethtool"
 	"github.com/wobcom/go-ethtool/eeprom"
 )
+
+// DefaultMaxConcurrentReads bounds the number of interfaces read at the same
+// time in one scrape. Each read is an independent ioctl exchange, so a handful
+// in flight keeps a many-port host's scrape inside its timeout without
+// overwhelming the kernel.
+const DefaultMaxConcurrentReads = 8
 
 var (
 	driverDesc              *prometheus.Desc
@@ -88,7 +95,11 @@ var (
 
 var laserLabels = []string{string(semconv.InterfaceKey), string(semconv.LaserIndexKey)}
 
-// TransceiverCollector implements prometheus.Collector interface and collects various interface statistics
+// TransceiverCollector implements prometheus.Collector interface and collects various interface statistics.
+//
+// A collector is bound to one scrape: it carries the request's context and a
+// Source, and Collect never shares state with another collector. Requests
+// therefore run independently, and cancelling the context stops the scrape.
 type TransceiverCollector struct {
 	excludeInterfaces        []string
 	includeInterfaces        []string
@@ -97,6 +108,10 @@ type TransceiverCollector struct {
 	excludeInterfacesDown    bool
 	collectInterfaceFeatures bool
 	powerUnitdBm             bool
+
+	ctx      context.Context
+	source   Source
+	maxReads int
 }
 
 type measurementDesc struct {
@@ -206,9 +221,45 @@ func init() {
 	laserRxPowerLowWarningThresholdDescMw = prometheus.NewDesc(semconv.TransceiverExporterLaserRxPowerLowWarningThresholdMilliwattsName, semconv.TransceiverExporterLaserRxPowerLowWarningThresholdMilliwattsDescription, laserLabels, nil)
 }
 
+// CollectorOption customises a TransceiverCollector beyond its flag-derived
+// fields. Options exist for the request-scoped wiring (context, source and
+// read concurrency) that a scrape owns.
+type CollectorOption func(*TransceiverCollector)
+
+// WithContext binds the collector to a scrape context. Cancelling it stops the
+// scrape: no new interface reads start, and in-flight reads are abandoned as
+// soon as they return.
+func WithContext(ctx context.Context) CollectorOption {
+	return func(t *TransceiverCollector) {
+		if ctx != nil {
+			t.ctx = ctx
+		}
+	}
+}
+
+// WithSource replaces the default ethtool source. Tests use it to simulate
+// many interfaces, failing interfaces and slow interfaces.
+func WithSource(source Source) CollectorOption {
+	return func(t *TransceiverCollector) {
+		if source != nil {
+			t.source = source
+		}
+	}
+}
+
+// WithMaxConcurrentReads bounds how many interfaces are read at once.
+// Non-positive values keep the default.
+func WithMaxConcurrentReads(n int) CollectorOption {
+	return func(t *TransceiverCollector) {
+		if n > 0 {
+			t.maxReads = n
+		}
+	}
+}
+
 // NewCollector initializes a new TransceiverCollector
-func NewCollector(excludeInterfaces []string, includeInterfaces []string, excludeInterfacesRegex, includeInterfacesRegex *regexp.Regexp, excludeInterfacesDown bool, collectInterfaceFeatures bool, powerUnitdBm bool) *TransceiverCollector {
-	return &TransceiverCollector{
+func NewCollector(excludeInterfaces []string, includeInterfaces []string, excludeInterfacesRegex, includeInterfacesRegex *regexp.Regexp, excludeInterfacesDown bool, collectInterfaceFeatures bool, powerUnitdBm bool, opts ...CollectorOption) *TransceiverCollector {
+	t := &TransceiverCollector{
 		excludeInterfaces:        excludeInterfaces,
 		includeInterfaces:        includeInterfaces,
 		excludeInterfacesRegex:   excludeInterfacesRegex,
@@ -216,7 +267,16 @@ func NewCollector(excludeInterfaces []string, includeInterfaces []string, exclud
 		excludeInterfacesDown:    excludeInterfacesDown,
 		collectInterfaceFeatures: collectInterfaceFeatures,
 		powerUnitdBm:             powerUnitdBm,
+		ctx:                      context.Background(),
+		maxReads:                 DefaultMaxConcurrentReads,
 	}
+	for _, opt := range opts {
+		opt(t)
+	}
+	if t.source == nil {
+		t.source = NewEthtoolSource(collectInterfaceFeatures)
+	}
+	return t
 }
 
 // Name returns the string "transceiver-collector"
@@ -299,9 +359,9 @@ func (t *TransceiverCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (t *TransceiverCollector) getMonitoredInterfaces() ([]string, error) {
-	interfaces, err := net.Interfaces()
+	interfaces, err := t.source.Interfaces(t.ctx)
 	if err != nil {
-		return []string{}, fmt.Errorf("could not enumerate system's interfaces: %w", err)
+		return []string{}, err
 	}
 
 	InterfacesExcluded := len(t.excludeInterfaces) > 0
@@ -317,6 +377,10 @@ func (t *TransceiverCollector) getMonitoredInterfaces() ([]string, error) {
 
 	var ifaceNames []string
 	for _, iface := range interfaces {
+		// stop promptly when the scrape is cancelled
+		if err := t.ctx.Err(); err != nil {
+			return ifaceNames, err
+		}
 		if iface.Flags&net.FlagLoopback > 0 {
 			continue
 		}
@@ -341,46 +405,128 @@ func (t *TransceiverCollector) getMonitoredInterfaces() ([]string, error) {
 	return ifaceNames, nil
 }
 
-// Collect implements prometheus.Collector interface's Collect function
-func (t *TransceiverCollector) Collect(ch chan<- prometheus.Metric, errs chan error, done chan struct{}) {
-	defer func() {
-		done <- struct{}{}
-	}()
+type interfaceRead struct {
+	data *InterfaceData
+	err  error
+}
 
+// Collect implements prometheus.Collector interface's Collect function.
+//
+// Interfaces are read concurrently, bounded by maxReads. A read failure or a
+// slow interface affects only that interface: every read that completes before
+// the scrape is cancelled is exported in full, and the request still succeeds.
+// Cancelling the collector's context stops new reads and returns Collect
+// without waiting for a read that is still blocked in the kernel.
+func (t *TransceiverCollector) Collect(ch chan<- prometheus.Metric) {
+	if t.ctx.Err() != nil {
+		return
+	}
 	ifaceNames, err := t.getMonitoredInterfaces()
 	if err != nil {
-		log.Error(err.Error())
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Error(err.Error())
+		}
 		return
 	}
-	tool, err := ethtool.NewEthtool()
-	if err != nil {
-		errs <- fmt.Errorf("could not instantiate ethtool: %w", err)
+	if len(ifaceNames) == 0 {
 		return
 	}
-	defer tool.Close()
 
-	for _, ifaceName := range ifaceNames {
-		log.Debugln("Collecting metrics for interface", ifaceName)
-		iface, err := tool.NewInterface(ifaceName, true)
-		if err != nil {
-			errs <- fmt.Errorf("error fetching information for interface %s: %w", ifaceName, err)
+	var (
+		mu      sync.Mutex
+		results = make(map[int]interfaceRead, len(ifaceNames))
+		wg      sync.WaitGroup
+	)
+	sem := make(chan struct{}, t.maxReads)
+	for index, ifaceName := range ifaceNames {
+		if t.ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-t.ctx.Done():
+		}
+		if t.ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(index int, ifaceName string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			log.Debugln("Collecting metrics for interface", ifaceName)
+			if err := t.ctx.Err(); err != nil {
+				mu.Lock()
+				results[index] = interfaceRead{err: err}
+				mu.Unlock()
+				return
+			}
+			data, err := t.source.ReadInterface(t.ctx, ifaceName)
+			mu.Lock()
+			results[index] = interfaceRead{data: data, err: err}
+			mu.Unlock()
+		}(index, ifaceName)
+	}
+
+	// Wait for every read, but never past cancellation: a read blocked in the
+	// kernel must not hold the scrape open.
+	readsDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(readsDone)
+	}()
+	select {
+	case <-readsDone:
+	case <-t.ctx.Done():
+	}
+
+	mu.Lock()
+	snapshot := make([]interfaceRead, len(ifaceNames))
+	for index := range ifaceNames {
+		snapshot[index] = results[index]
+	}
+	mu.Unlock()
+
+	for index, read := range snapshot {
+		if err := t.ctx.Err(); err != nil {
+			return
+		}
+		if read.err != nil {
+			if !errors.Is(read.err, context.Canceled) && !errors.Is(read.err, context.DeadlineExceeded) {
+				log.Errorf("Error while collecting metrics for interface %s: %v", ifaceNames[index], read.err)
+			}
 			continue
 		}
-		if iface != nil {
-			t.exportMetricsForInterface(iface, ch)
+		if read.data != nil {
+			t.safeExportMetricsForInterface(ifaceNames[index], read.data, ch)
 		}
 	}
 }
 
-func (t *TransceiverCollector) exportMetricsForInterface(iface *ethtool.Interface, ch chan<- prometheus.Metric) {
-	if t.collectInterfaceFeatures {
+// safeExportMetricsForInterface converts one interface's data into metrics,
+// containing any panic from a malformed driver response to that interface.
+// Without this, a panic in Collect would surface as a gather error and, when
+// nothing else was gathered, turn the request into a 5xx.
+func (t *TransceiverCollector) safeExportMetricsForInterface(ifaceName string, iface *InterfaceData, ch chan<- prometheus.Metric) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorf("Error while exporting metrics for interface %s: %v", ifaceName, r)
+		}
+	}()
+	t.exportMetricsForInterface(iface, ch)
+}
+
+func (t *TransceiverCollector) exportMetricsForInterface(iface *InterfaceData, ch chan<- prometheus.Metric) {
+	if t.collectInterfaceFeatures && len(iface.Features) > 0 {
 		log.Debugln("Getting Interface features for", iface.Name)
-		features, err := iface.GetFeatures()
-		if err == nil {
-			for name, status := range features {
-				ch <- prometheus.MustNewConstMetric(interfaceFeatureAvailableDesc, prometheus.GaugeValue, boolToFloat64(status.Available), iface.Name, name)
-				ch <- prometheus.MustNewConstMetric(interfaceFeatureActiveDesc, prometheus.GaugeValue, boolToFloat64(status.Active), iface.Name, name)
-			}
+		featureNames := make([]string, 0, len(iface.Features))
+		for name := range iface.Features {
+			featureNames = append(featureNames, name)
+		}
+		sort.Strings(featureNames)
+		for _, name := range featureNames {
+			status := iface.Features[name]
+			ch <- prometheus.MustNewConstMetric(interfaceFeatureAvailableDesc, prometheus.GaugeValue, boolToFloat64(status.Available), iface.Name, name)
+			ch <- prometheus.MustNewConstMetric(interfaceFeatureActiveDesc, prometheus.GaugeValue, boolToFloat64(status.Active), iface.Name, name)
 		}
 	}
 	if iface.DriverInfo != nil {
@@ -391,7 +537,7 @@ func (t *TransceiverCollector) exportMetricsForInterface(iface *ethtool.Interfac
 	}
 }
 
-func exportDriverInfoMetricsForInterface(ifaceName string, driverInfo *ethtool.DriverInfo, ch chan<- prometheus.Metric) {
+func exportDriverInfoMetricsForInterface(ifaceName string, driverInfo *DriverInfo, ch chan<- prometheus.Metric) {
 	log.Debugln("Exporting Driver Info Metrics for", ifaceName)
 
 	ch <- prometheus.MustNewConstMetric(driverDesc, prometheus.GaugeValue, 1, ifaceName, driverInfo.DriverName)
