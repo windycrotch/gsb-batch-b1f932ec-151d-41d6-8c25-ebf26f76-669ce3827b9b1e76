@@ -3,7 +3,9 @@
 package gateway
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/inja-online/llm-gateway/config"
@@ -24,6 +26,26 @@ func WithHook(h hooks.Hook) Option {
 	return func(o *options) { o.extraHooks = append(o.extraHooks, h) }
 }
 
+// Handler is the gateway HTTP handler plus lifecycle control.
+type Handler struct {
+	http.Handler
+	server  *proxy.Server
+	closers []io.Closer
+}
+
+// Shutdown stops accepting new requests and converges in-flight streaming
+// requests into attributable usage records (estimated where the stream was
+// cut), waiting for them until ctx expires. Call it before closing the
+// serving http.Server so no in-flight request loses its usage record.
+// Owned sinks (jsonl file) are closed afterwards so buffered state is flushed.
+func (h *Handler) Shutdown(ctx context.Context) error {
+	err := h.server.Shutdown(ctx)
+	for _, c := range h.closers {
+		_ = c.Close()
+	}
+	return err
+}
+
 // New builds the gateway HTTP handler from config. Hooks configured in the
 // YAML (jsonl, webhook) are wired automatically; WithHook adds more.
 func New(cfg *config.Config, opts ...Option) (http.Handler, error) {
@@ -32,16 +54,19 @@ func New(cfg *config.Config, opts ...Option) (http.Handler, error) {
 		opt(&o)
 	}
 	var all hooks.Multi
+	var closers []io.Closer
 	if cfg.Hooks.JSONL != nil {
 		sink, err := jsonl.New(cfg.Hooks.JSONL.Output)
 		if err != nil {
 			return nil, fmt.Errorf("hooks.jsonl: %w", err)
 		}
 		all = append(all, sink)
+		closers = append(closers, sink)
 	}
 	if cfg.Hooks.Webhook != nil {
 		all = append(all, webhook.New(cfg.Hooks.Webhook.URL, cfg.Hooks.Webhook.Timeout))
 	}
 	all = append(all, o.extraHooks...)
-	return proxy.NewServer(cfg, all).Handler(), nil
+	srv := proxy.NewServer(cfg, all)
+	return &Handler{Handler: srv.Handler(), server: srv, closers: closers}, nil
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/inja-online/llm-gateway/canonical"
@@ -32,7 +33,24 @@ type exchange struct {
 	start    time.Time
 	ev       hooks.UsageEvent
 	writeErr errWriter
-	emitted  bool
+
+	// emitMu makes emit exactly-once even if reached from two goroutines.
+	emitMu  sync.Mutex
+	emitted bool
+
+	// cancel ends this request's context (client abort, drain, or emit).
+	cancel context.CancelFunc
+
+	// measuredUsage sticks once the upstream reports usage, so a later
+	// usage-less event can never flip the record back to estimated.
+	measuredUsage bool
+	// streamChars counts generated content characters observed while
+	// streaming; it backs the token estimate when the upstream never
+	// reports usage or the stream is cut short.
+	streamChars int
+	// reqBody is the request payload; it backs the input-token estimate
+	// when the upstream never reports usage. Shared, never mutated.
+	reqBody []byte
 }
 
 // bodyLimit returns the configured request/response body cap for this exchange.
@@ -52,10 +70,13 @@ func (s *Server) bodyLimit() int64 {
 }
 
 func (s *Server) newExchange(w http.ResponseWriter, r *http.Request, dialect string, writeErr errWriter) *exchange {
-	return &exchange{
+	// Derive a per-request context so the gateway itself (drain on shutdown)
+	// can converge in-flight streams, independent of the client connection.
+	ctx, cancel := context.WithCancel(r.Context())
+	x := &exchange{
 		s:     s,
 		w:     w,
-		r:     r,
+		r:     r.WithContext(ctx),
 		start: time.Now(),
 		ev: hooks.UsageEvent{
 			RequestID: newRequestID(),
@@ -63,21 +84,35 @@ func (s *Server) newExchange(w http.ResponseWriter, r *http.Request, dialect str
 			DialectIn: dialect,
 		},
 		writeErr: writeErr,
+		cancel:   cancel,
 	}
+	s.track(x)
+	return x
 }
 
 // emit sends the usage event exactly once.
 func (x *exchange) emit() {
+	x.emitMu.Lock()
 	if x.emitted {
+		x.emitMu.Unlock()
 		return
 	}
 	x.emitted = true
+	x.emitMu.Unlock()
+	if x.cancel != nil {
+		x.cancel()
+	}
 	x.ev.LatencyMS = time.Since(x.start).Milliseconds()
 	// Always print a human-readable line so operators see usage in gateway.log
 	// (jsonl hooks may also write structured lines to stdout/file).
 	log.Print(formatUsageLog(x.ev))
 	if x.s != nil && x.s.hook != nil {
 		x.s.hook.OnUsage(context.WithoutCancel(x.r.Context()), x.ev)
+	}
+	// Untrack only after the record is persisted: Server.Shutdown must not
+	// report convergence (and let sinks close) before the event has landed.
+	if x.s != nil {
+		x.s.untrack(x)
 	}
 }
 
@@ -118,19 +153,33 @@ func formatUsageLog(ev hooks.UsageEvent) string {
 	)
 }
 
-// applyCanonUsage copies token totals and optional detail fields from
-// canonical usage into the exchange event.
+// applyCanonUsage merges token totals and optional detail fields from
+// canonical usage into the exchange event. Merging is monotonic: once the
+// upstream reports usage the record stays measured, and per-field values
+// never shrink — a mid-stream event must not overwrite the final (larger)
+// cumulative report with a smaller partial one.
 func (x *exchange) applyCanonUsage(u canonical.Usage) {
-	x.ev.TokensIn = u.InputTokens
-	x.ev.TokensOut = u.OutputTokens
-	x.ev.Estimated = !u.HasUsage
-	if u.CacheReadTokens > 0 {
+	if !u.HasUsage {
+		if !x.measuredUsage {
+			x.ev.Estimated = true
+		}
+		return
+	}
+	x.measuredUsage = true
+	x.ev.Estimated = false
+	if u.InputTokens > x.ev.TokensIn {
+		x.ev.TokensIn = u.InputTokens
+	}
+	if u.OutputTokens > x.ev.TokensOut {
+		x.ev.TokensOut = u.OutputTokens
+	}
+	if u.CacheReadTokens > x.ev.CachedTokens {
 		x.ev.CachedTokens = u.CacheReadTokens
 	}
-	if u.CacheWriteTokens > 0 {
+	if u.CacheWriteTokens > x.ev.CacheWriteTokens {
 		x.ev.CacheWriteTokens = u.CacheWriteTokens
 	}
-	if u.ReasoningTokens > 0 {
+	if u.ReasoningTokens > x.ev.ReasoningTokens {
 		x.ev.ReasoningTokens = u.ReasoningTokens
 	}
 }
@@ -157,6 +206,7 @@ func (x *exchange) readBody() ([]byte, bool) {
 			hooks.StatusBadRequest)
 		return nil, false
 	}
+	x.reqBody = body
 	return body, true
 }
 
@@ -192,13 +242,13 @@ type usageExtractor func(data []byte, ev *hooks.UsageEvent) bool
 
 // passthroughStream relays SSE bytes verbatim while scanning data lines for
 // usage. done payloads (e.g. "[DONE]") are handled by extract returning false.
-func (x *exchange) passthroughStream(resp *http.Response, extract usageExtractor) {
-	x.passthroughStreamMap(resp, extract, nil)
+func (x *exchange) passthroughStream(resp *http.Response, extract usageExtractor, count contentCounter) {
+	x.passthroughStreamMap(resp, extract, nil, count)
 }
 
 // passthroughStreamMap is like passthroughStream but rewrites Claude OAuth tool
 // names on each SSE line using reverseMap (may be nil).
-func (x *exchange) passthroughStreamMap(resp *http.Response, extract usageExtractor, reverse map[string]string) {
+func (x *exchange) passthroughStreamMap(resp *http.Response, extract usageExtractor, reverse map[string]string, count contentCounter) {
 	flusher, ok := x.w.(http.Flusher)
 	if !ok {
 		x.fail(http.StatusInternalServerError, "api_error", "streaming unsupported by server", hooks.StatusUpstreamError)
@@ -223,6 +273,9 @@ func (x *exchange) passthroughStreamMap(resp *http.Response, extract usageExtrac
 			if extract(data, &x.ev) {
 				sawUsage = true
 			}
+			if count != nil {
+				x.streamChars += count(data)
+			}
 		}
 		out := line
 		if len(reverse) > 0 {
@@ -234,19 +287,51 @@ func (x *exchange) passthroughStreamMap(resp *http.Response, extract usageExtrac
 		flusher.Flush()
 		return nil
 	})
-	x.ev.Estimated = !sawUsage
+	if sawUsage {
+		x.measuredUsage = true
+		x.ev.Estimated = false
+	} else {
+		x.ev.Estimated = true
+	}
 	x.finishStream(err)
 }
 
-// finishStream sets the terminal status for a stream based on the scan error.
+// finishStream sets the terminal status for a stream based on the scan error
+// and finalizes usage: a stream that did not run to completion is always
+// estimated, and estimated records carry heuristic token counts instead of
+// zeros so billing never sees a measured-looking 0.
 func (x *exchange) finishStream(err error) {
 	switch {
 	case err == nil:
 		x.ev.Status = hooks.StatusOK
 	case errors.Is(x.r.Context().Err(), context.Canceled):
-		x.ev.Status = hooks.StatusClientAbort
+		if x.s != nil && x.s.draining.Load() {
+			x.ev.Status = hooks.StatusShutdown
+		} else {
+			x.ev.Status = hooks.StatusClientAbort
+		}
 	default:
 		x.ev.Status = hooks.StatusUpstreamError
+	}
+	x.finalizeStreamUsage(err)
+}
+
+// finalizeStreamUsage marks truncated/aborted streams as estimated and fills
+// any missing token totals with heuristic estimates (never a measured 0).
+func (x *exchange) finalizeStreamUsage(scanErr error) {
+	if scanErr != nil {
+		// The stream did not terminate cleanly, so any partial usage seen
+		// so far is not the upstream's final report: mark estimated.
+		x.ev.Estimated = true
+	}
+	if !x.ev.Estimated {
+		return
+	}
+	if x.ev.TokensIn == 0 && len(x.reqBody) > 0 {
+		x.ev.TokensIn = estimateTokens(x.reqBody)
+	}
+	if x.ev.TokensOut == 0 {
+		x.ev.TokensOut = tokensFromChars(x.streamChars)
 	}
 }
 

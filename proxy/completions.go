@@ -83,7 +83,7 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if head.Stream {
-		x.passthroughStream(resp, extractOpenAIUsage)
+		x.passthroughStream(resp, extractOpenAIUsage, openAIStreamContent)
 		return
 	}
 	// Reuse chat JSON forwarder: same usage shape (prompt_tokens / completion_tokens).

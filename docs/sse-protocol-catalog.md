@@ -45,3 +45,7 @@ Gateway streaming behavior by dialect. Same-family traffic is **byte-passthrough
 - Passthrough: do not strip unknown event types or fields.
 - Translate: rebuild only known IR fields; unknown vendor events are not invented.
 - Mid-stream client disconnect → usage `client_abort` (499 semantics).
+- Usage accounting per stream, exactly one record per request:
+  - Normal completion → measured totals from the upstream's final report; mid-stream events never shrink it.
+  - Upstream cut / no usage reported / client cancel → `estimated=true` with heuristic token estimates (never a measured 0).
+  - Gateway shutdown (SIGTERM) cancels in-flight streams so each converges to an attributable record with status `shutdown` within 5s; new requests get 503 while draining.

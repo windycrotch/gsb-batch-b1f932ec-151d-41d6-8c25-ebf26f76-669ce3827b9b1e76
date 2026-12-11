@@ -87,10 +87,10 @@ func (s *Server) anthropicPassthrough(x *exchange, route Route, body []byte, str
 	}
 	if stream {
 		if len(oauth.ReverseMap) > 0 {
-			x.passthroughStreamMap(resp, extractAnthropicUsage, oauth.ReverseMap)
+			x.passthroughStreamMap(resp, extractAnthropicUsage, oauth.ReverseMap, anthropicStreamContent)
 			return
 		}
-		x.passthroughStream(resp, extractAnthropicUsage)
+		x.passthroughStream(resp, extractAnthropicUsage, anthropicStreamContent)
 		return
 	}
 	if len(oauth.ReverseMap) > 0 {
@@ -209,6 +209,7 @@ func (s *Server) streamOpenAIToAnthropic(x *exchange, resp *http.Response) {
 			if cev.Type == canonical.EventFinish {
 				x.applyCanonUsage(cev.Usage)
 			}
+			x.streamChars += canonicalContentChars(cev)
 			if out := ser.Event(cev); out != nil {
 				if _, werr := x.w.Write(out); werr != nil {
 					return werr
@@ -279,21 +280,28 @@ func extractAnthropicUsage(data []byte, ev *hooks.UsageEvent) bool {
 	}
 	found := false
 	if env.Message != nil && env.Message.Usage != nil && env.Message.Usage.InputTokens > 0 {
-		ev.TokensIn = env.Message.Usage.InputTokens
-		if env.Message.Usage.CacheReadInputTokens > 0 {
+		// Monotonic merge: message_start reports input tokens once, but a
+		// later event must never shrink any total already recorded.
+		if env.Message.Usage.InputTokens > ev.TokensIn {
+			ev.TokensIn = env.Message.Usage.InputTokens
+		}
+		if env.Message.Usage.CacheReadInputTokens > ev.CachedTokens {
 			ev.CachedTokens = env.Message.Usage.CacheReadInputTokens
 		}
-		if env.Message.Usage.CacheCreationInputTokens > 0 {
+		if env.Message.Usage.CacheCreationInputTokens > ev.CacheWriteTokens {
 			ev.CacheWriteTokens = env.Message.Usage.CacheCreationInputTokens
 		}
 		found = true
 	}
 	if env.Usage != nil && env.Usage.OutputTokens > 0 {
-		ev.TokensOut = env.Usage.OutputTokens
-		if env.Usage.CacheReadInputTokens > 0 {
+		// message_delta output_tokens is cumulative; keep the largest seen.
+		if env.Usage.OutputTokens > ev.TokensOut {
+			ev.TokensOut = env.Usage.OutputTokens
+		}
+		if env.Usage.CacheReadInputTokens > ev.CachedTokens {
 			ev.CachedTokens = env.Usage.CacheReadInputTokens
 		}
-		if env.Usage.CacheCreationInputTokens > 0 {
+		if env.Usage.CacheCreationInputTokens > ev.CacheWriteTokens {
 			ev.CacheWriteTokens = env.Usage.CacheCreationInputTokens
 		}
 		found = true

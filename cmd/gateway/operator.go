@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io/fs"
 	"net/http"
 	"path"
@@ -13,6 +14,19 @@ import (
 	"github.com/inja-online/llm-gateway/proxy"
 	"github.com/inja-online/llm-gateway/subauth"
 )
+
+// shutdowner is implemented by handlers that can drain in-flight requests.
+type shutdowner interface {
+	Shutdown(context.Context) error
+}
+
+// shutdownMux re-exposes Shutdown behind a wrapping ServeMux.
+type shutdownMux struct {
+	http.Handler
+	inner shutdowner
+}
+
+func (m shutdownMux) Shutdown(ctx context.Context) error { return m.inner.Shutdown(ctx) }
 
 func buildHandler(cfg *config.Config, opts ...gateway.Option) (http.Handler, error) {
 	if cfg == nil || !cfg.Dashboard.IsEnabled() {
@@ -68,6 +82,9 @@ func mountOperator(cfg *config.Config, proxyH http.Handler, ringSink *ring.Sink,
 	}
 	root.Handle("/v1/dashboard/", h)
 	root.Handle("/", proxyH)
+	if sd, ok := proxyH.(shutdowner); ok {
+		return shutdownMux{Handler: root, inner: sd}
+	}
 	return root
 }
 

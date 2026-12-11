@@ -63,7 +63,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if head.Stream {
-		x.passthroughStream(resp, extractResponsesUsage)
+		x.passthroughStream(resp, extractResponsesUsage, responsesStreamContent)
 		return
 	}
 	s.forwardResponsesJSON(x, resp)
@@ -207,8 +207,14 @@ func extractResponsesUsage(data []byte, ev *hooks.UsageEvent) bool {
 	if in == 0 && out == 0 {
 		return false
 	}
-	ev.TokensIn = in
-	ev.TokensOut = out
+	// Monotonic merge: the terminal response.completed usage wins; an
+	// intermediate event must never shrink the totals.
+	if in > ev.TokensIn {
+		ev.TokensIn = in
+	}
+	if out > ev.TokensOut {
+		ev.TokensOut = out
+	}
 	return true
 }
 

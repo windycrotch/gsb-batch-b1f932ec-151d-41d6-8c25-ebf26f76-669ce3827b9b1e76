@@ -390,7 +390,7 @@ func (s *Server) googlePassthrough(x *exchange, route Route, body []byte, stream
 		return
 	}
 	if stream {
-		x.passthroughStream(resp, extractGoogleUsage)
+		x.passthroughStream(resp, extractGoogleUsage, googleStreamContent)
 		return
 	}
 	s.forwardGoogleJSON(x, resp)
@@ -528,6 +528,7 @@ func (s *Server) streamOpenAIToGoogle(x *exchange, resp *http.Response) {
 			if cev.Type == canonical.EventFinish {
 				x.applyCanonUsage(cev.Usage)
 			}
+			x.streamChars += canonicalContentChars(cev)
 			if out := ser.Event(cev); out != nil {
 				if _, werr := x.w.Write(out); werr != nil {
 					return werr
@@ -583,6 +584,7 @@ func (s *Server) streamAnthropicToGoogle(x *exchange, resp *http.Response) {
 			if cev.Type == canonical.EventFinish {
 				x.applyCanonUsage(cev.Usage)
 			}
+			x.streamChars += canonicalContentChars(cev)
 			if out := ser.Event(cev); out != nil {
 				if _, werr := x.w.Write(out); werr != nil {
 					return werr
@@ -714,6 +716,7 @@ func (s *Server) streamGoogleToOpenAI(x *exchange, resp *http.Response, created 
 			if cev.Type == canonical.EventFinish {
 				x.applyCanonUsage(cev.Usage)
 			}
+			x.streamChars += canonicalContentChars(cev)
 			if out := ser.Event(cev); out != nil {
 				if _, werr := x.w.Write(out); werr != nil {
 					return werr
@@ -760,6 +763,7 @@ func (s *Server) streamGoogleToAnthropic(x *exchange, resp *http.Response) {
 			if cev.Type == canonical.EventFinish {
 				x.applyCanonUsage(cev.Usage)
 			}
+			x.streamChars += canonicalContentChars(cev)
 			if out := ser.Event(cev); out != nil {
 				if _, werr := x.w.Write(out); werr != nil {
 					return werr
@@ -845,12 +849,17 @@ func extractGoogleUsage(data []byte, ev *hooks.UsageEvent) bool {
 	if in == 0 && out == 0 {
 		return false
 	}
-	ev.TokensIn = in
-	ev.TokensOut = out
-	if cached > 0 {
+	// Monotonic merge: usageMetadata is cumulative; keep the largest seen.
+	if in > ev.TokensIn {
+		ev.TokensIn = in
+	}
+	if out > ev.TokensOut {
+		ev.TokensOut = out
+	}
+	if cached > ev.CachedTokens {
 		ev.CachedTokens = cached
 	}
-	if reasoning > 0 {
+	if reasoning > ev.ReasoningTokens {
 		ev.ReasoningTokens = reasoning
 	}
 	return true

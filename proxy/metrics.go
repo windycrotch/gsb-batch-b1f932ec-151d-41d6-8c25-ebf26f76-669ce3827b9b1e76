@@ -51,7 +51,7 @@ func newGatewayMetrics() *gatewayMetrics {
 	}
 	// Pre-create low-cardinality status series so scrapes show zeros before traffic.
 	for _, st := range []string{
-		hooks.StatusOK, hooks.StatusUpstreamError, hooks.StatusClientAbort, hooks.StatusBadRequest,
+		hooks.StatusOK, hooks.StatusUpstreamError, hooks.StatusClientAbort, hooks.StatusBadRequest, hooks.StatusShutdown,
 	} {
 		m.requestsTotal.WithLabelValues(st)
 		m.latencySeconds.WithLabelValues(st)

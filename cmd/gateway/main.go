@@ -76,7 +76,17 @@ var serve = func(cfg *config.Config, h http.Handler) error {
 		return err
 	case sig := <-sigCh:
 		log.Printf("llm-gateway: shutdown signal %v", sig)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// Stop accepting new requests and converge in-flight streaming
+		// requests into attributable usage records within 5s, so no
+		// request loses its metering when the process goes away.
+		if sd, ok := h.(interface{ Shutdown(context.Context) error }); ok {
+			dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := sd.Shutdown(dctx); err != nil {
+				log.Printf("llm-gateway: drain incomplete: %v", err)
+			}
+			dcancel()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
 			return fmt.Errorf("shutdown: %w", err)

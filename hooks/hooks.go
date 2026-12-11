@@ -14,6 +14,10 @@ const (
 	StatusUpstreamError = "upstream_error"
 	StatusClientAbort   = "client_abort"
 	StatusBadRequest    = "bad_request"
+	// StatusShutdown marks requests converged early because the gateway
+	// process is draining (SIGTERM): the stream was cut by the gateway
+	// itself, not by the client or the upstream.
+	StatusShutdown = "shutdown"
 )
 
 // Transport values for UsageEvent.Transport.

@@ -63,7 +63,7 @@ func TestPassthroughStreamNoFlusher(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader("data: {}\n\n")),
 		Header:     make(http.Header),
 	}
-	x.passthroughStream(resp, func([]byte, *hooks.UsageEvent) bool { return false })
+	x.passthroughStream(resp, func([]byte, *hooks.UsageEvent) bool { return false }, nil)
 	if x.ev.Status != hooks.StatusUpstreamError {
 		t.Fatalf("%+v", x.ev)
 	}

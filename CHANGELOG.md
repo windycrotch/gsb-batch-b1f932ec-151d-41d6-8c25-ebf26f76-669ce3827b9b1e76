@@ -19,6 +19,12 @@ Release process: tag `vX.Y.Z` → GitHub Actions builds multi-arch binaries. PRs
 
 ## [Unreleased]
 
+### Fixed
+
+- **Streaming usage accounting:** every streaming request now produces exactly one attributable usage record — normal completion, upstream cut, client cancel, or gateway shutdown alike. Normal completions keep the upstream's final reported totals (mid-stream events can no longer shrink them); truncated or unreported streams are marked `estimated` and carry heuristic token estimates instead of a measured-looking 0. Client cancels settle accounting and release the upstream connection immediately (well under 200ms).
+- **Graceful shutdown draining:** on SIGTERM/SIGINT the gateway stops accepting new requests (503) and cancels in-flight streams so each converges into an attributable record (status `shutdown`) within a 5s budget before listeners close. `gateway.New` now returns a `*gateway.Handler` with a `Shutdown` method for embedders.
+- **SQLite usage sink:** no longer silently drops events under concurrent load (was best-effort `TryLock`); every usage event is written.
+
 ## [0.4.0] — 2026-09-04
 
 Operator dashboard SPA at `/ui`, JSON/SSE API at `/v1/dashboard`, OpenAI refusal translation, and stability hardening.

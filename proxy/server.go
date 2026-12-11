@@ -3,11 +3,15 @@
 package proxy
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/inja-online/llm-gateway/config"
@@ -23,6 +27,13 @@ type Server struct {
 	tokenSources map[string]TokenSource // provider name → ADC / SA token source
 	sessions     *sessionLimiter
 	metrics      *gatewayMetrics
+
+	// draining is set by Shutdown: new requests are rejected with 503 and
+	// in-flight exchanges are canceled so they converge into usage records.
+	draining   atomic.Bool
+	inflightMu sync.Mutex
+	inflight   map[*exchange]context.CancelFunc
+	inflightWg sync.WaitGroup
 }
 
 func NewServer(cfg *config.Config, hook hooks.Hook) *Server {
@@ -37,6 +48,7 @@ func NewServer(cfg *config.Config, hook hooks.Hook) *Server {
 		hook:     hook,
 		metrics:  m,
 		sessions: newSessionLimiter(cfg.Realtime.MaxSessions, cfg.Realtime.MaxSessionMinutes),
+		inflight: make(map[*exchange]context.CancelFunc),
 		client: &http.Client{
 			// No overall timeout: streams are long-lived. Per-request contexts
 			// propagate client disconnects; the transport bounds dials.
@@ -312,7 +324,77 @@ func (s *Server) Handler() http.Handler {
 	// Prometheus text metrics (low cardinality; always on).
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	// Access log outermost after edge auth so 401s are logged too.
-	return withAccessLog(s.withEdgeAuth(mux))
+	return withAccessLog(s.drainGuard(s.withEdgeAuth(mux)))
+}
+
+// track registers an in-flight exchange so Shutdown can converge it.
+func (s *Server) track(x *exchange) {
+	if s == nil {
+		return
+	}
+	s.inflightMu.Lock()
+	if s.inflight == nil {
+		s.inflight = make(map[*exchange]context.CancelFunc)
+	}
+	s.inflight[x] = x.cancel
+	s.inflightWg.Add(1)
+	draining := s.draining.Load()
+	s.inflightMu.Unlock()
+	if draining {
+		// Shutdown already swept: converge this request immediately.
+		x.cancel()
+	}
+}
+
+// untrack removes a completed exchange (called from exchange.emit).
+func (s *Server) untrack(x *exchange) {
+	s.inflightMu.Lock()
+	delete(s.inflight, x)
+	s.inflightMu.Unlock()
+	s.inflightWg.Done()
+}
+
+// Shutdown stops accepting new requests and converges in-flight ones into
+// attributable usage records: every tracked request context is canceled so
+// streaming handlers finalize (estimated where the stream was cut) and emit,
+// then Shutdown waits for them until ctx expires.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.inflightMu.Lock()
+	s.draining.Store(true)
+	cancels := make([]context.CancelFunc, 0, len(s.inflight))
+	for _, c := range s.inflight {
+		cancels = append(cancels, c)
+	}
+	s.inflightMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.inflightWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// drainGuard rejects new requests with 503 once Shutdown has begun, so no
+// unaccounted work starts while the process drains. Liveness probes
+// (/healthz, /metrics) stay answered for orchestrators.
+func (s *Server) drainGuard(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() && r.URL.Path != "/healthz" && r.URL.Path != "/metrics" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"error":{"message":"gateway is shutting down","type":"api_error","code":null}}`)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // handleGoogleLiveRoute dispatches GET /v1beta/models/{action} for Live WS only.

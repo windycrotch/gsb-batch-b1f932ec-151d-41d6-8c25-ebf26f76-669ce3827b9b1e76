@@ -84,7 +84,7 @@ func (s *Server) openAIPassthrough(x *exchange, route Route, body []byte, stream
 		return
 	}
 	if stream {
-		x.passthroughStream(resp, extractOpenAIUsage)
+		x.passthroughStream(resp, extractOpenAIUsage, openAIStreamContent)
 		return
 	}
 	s.forwardOpenAIJSON(x, resp)
@@ -213,6 +213,7 @@ func (s *Server) streamAnthropicToOpenAI(x *exchange, resp *http.Response, creat
 			if cev.Type == canonical.EventFinish {
 				x.applyCanonUsage(cev.Usage)
 			}
+			x.streamChars += canonicalContentChars(cev)
 			if out := ser.Event(cev); out != nil {
 				if _, werr := x.w.Write(out); werr != nil {
 					return werr
@@ -268,12 +269,18 @@ func extractOpenAIUsage(data []byte, ev *hooks.UsageEvent) bool {
 	}
 	if json.Unmarshal(data, &chunk) == nil && chunk.Usage != nil &&
 		(chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0) {
-		ev.TokensIn = chunk.Usage.PromptTokens
-		ev.TokensOut = chunk.Usage.CompletionTokens
-		if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+		// Monotonic merge: the final cumulative report wins; a stray
+		// mid-stream chunk must never shrink the totals.
+		if chunk.Usage.PromptTokens > ev.TokensIn {
+			ev.TokensIn = chunk.Usage.PromptTokens
+		}
+		if chunk.Usage.CompletionTokens > ev.TokensOut {
+			ev.TokensOut = chunk.Usage.CompletionTokens
+		}
+		if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > ev.CachedTokens {
 			ev.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
 		}
-		if chunk.Usage.CompletionTokensDetails != nil && chunk.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
+		if chunk.Usage.CompletionTokensDetails != nil && chunk.Usage.CompletionTokensDetails.ReasoningTokens > ev.ReasoningTokens {
 			ev.ReasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
 		}
 		return true

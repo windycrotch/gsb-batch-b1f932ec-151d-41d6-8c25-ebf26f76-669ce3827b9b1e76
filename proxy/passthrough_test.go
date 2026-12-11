@@ -190,9 +190,13 @@ func TestStreamUpstreamCutMidway(t *testing.T) {
 
 	ev := col.one(t)
 	// A killed connection surfaces as a read error mid-stream: upstream_error,
-	// no usage seen -> estimated. Exactly one event either way.
-	if ev.Status != hooks.StatusUpstreamError || !ev.Estimated || ev.TokensIn != 0 {
+	// no final usage report -> estimated with non-zero heuristic tokens
+	// (never a measured-looking 0). Exactly one event either way.
+	if ev.Status != hooks.StatusUpstreamError || !ev.Estimated {
 		t.Errorf("bad event after upstream cut: %+v", ev)
+	}
+	if ev.TokensIn == 0 || ev.TokensOut == 0 {
+		t.Errorf("truncated stream must carry non-zero estimates: %+v", ev)
 	}
 }
 

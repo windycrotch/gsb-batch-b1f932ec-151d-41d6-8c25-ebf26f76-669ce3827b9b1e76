@@ -79,10 +79,10 @@ func New(path string) (*Sink, error) {
 }
 
 func (s *Sink) OnUsage(_ context.Context, ev hooks.UsageEvent) {
-	// ponytail: global mutex; drop if busy so the proxy never waits on sqlite.
-	if !s.mu.TryLock() {
-		return
-	}
+	// Serialize writes. The insert is bounded (single connection, WAL,
+	// busy_timeout=0), so blocking briefly here is safe — and every usage
+	// event must land: silently dropping under load breaks reconciliation.
+	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.insert == nil {
 		return
