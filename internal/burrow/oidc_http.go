@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/zitadel/oidc/v3/pkg/oidc"
@@ -30,6 +31,13 @@ func (b *Server) discovery(w http.ResponseWriter, r *http.Request) {
 }
 func (b *Server) protocol(w http.ResponseWriter, r *http.Request) {
 	if (r.URL.Path == "/oidc/jwks" || r.URL.Path == "/oidc/userinfo") && !b.readCORS(w, r) {
+		return
+	}
+	// UserInfo is handled locally so token/session invalidation (401
+	// invalid_token/session_invalid) stays distinguishable from a live identity
+	// whose application permission was revoked (403 insufficient_permission).
+	if r.URL.Path == "/oidc/userinfo" {
+		b.userinfo(w, r)
 		return
 	}
 	if r.URL.Path == "/oidc/token" {
@@ -189,6 +197,41 @@ func (b *Server) oidcLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	http.Redirect(w, r, "/oidc/authorize/callback?id="+url.QueryEscape(id), 302)
 }
+
+// bearerToken extracts the access token from an Authorization header or a
+// POST form body, matching the framework's ParseUserinfoRequest behavior.
+func bearerToken(r *http.Request) (string, bool) {
+	if header := r.Header.Get("Authorization"); header != "" {
+		const prefix = "Bearer "
+		if len(header) < len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+			return "", false
+		}
+		return strings.TrimSpace(header[len(prefix):]), true
+	}
+	if err := r.ParseForm(); err == nil {
+		if token := r.Form.Get("access_token"); token != "" {
+			return token, true
+		}
+	}
+	return "", false
+}
+
+func (b *Server) userinfo(w http.ResponseWriter, r *http.Request) {
+	token, ok := bearerToken(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token", error_description="access token missing"`)
+		write(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token", "error_description": "access token missing"})
+		return
+	}
+	info, status, code, err := oidcStore{b}.userinfoClaims(r.Context(), token, r.Header.Get("Origin"))
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", `Bearer error="`+code+`"`)
+		write(w, status, map[string]string{"error": code})
+		return
+	}
+	write(w, http.StatusOK, info)
+}
+
 func (b *Server) authError(w http.ResponseWriter, r *http.Request, a *authRequest, code string) {
 	u, e := url.Parse(a.Request.RedirectURI)
 	if e != nil {

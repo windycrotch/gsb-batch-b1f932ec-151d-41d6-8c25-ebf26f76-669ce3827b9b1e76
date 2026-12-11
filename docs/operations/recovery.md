@@ -40,7 +40,7 @@
 
 ## 升级失败
 
-当前 schema 为 v6（迁移 006 增加下游 SAML）。迁移 `003_custom_roles.sql` 清理空权限 Viewer 的用户/组关联和未使用的旧 Editor/Viewer，保留有成员及实际权限的旧角色为普通角色；权限码保持不变。详见 [角色升级说明](../development/seed.md#upgrade-from-editor-and-viewer)。升级后旧二进制无法运行在 v6 数据库上，回滚需要升级前备份。
+当前 schema 为 v7（迁移 007 仅为并发登录与授权查询补充索引，不改动任何数据，001–006 校验和不变；迁移 006 增加下游 SAML）。迁移 `003_custom_roles.sql` 清理空权限 Viewer 的用户/组关联和未使用的旧 Editor/Viewer，保留有成员及实际权限的旧角色为普通角色；权限码保持不变。详见 [角色升级说明](../development/seed.md#upgrade-from-editor-and-viewer)。升级后旧二进制无法运行在 v7 数据库上，回滚需要升级前备份。
 
 ## SAML 证书与 schema v6
 

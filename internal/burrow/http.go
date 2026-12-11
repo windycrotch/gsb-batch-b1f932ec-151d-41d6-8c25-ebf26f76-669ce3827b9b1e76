@@ -34,6 +34,7 @@ type Server struct {
 	dummyHash string
 	mfaTime   func() time.Time
 	assets    fs.FS
+	lifecycle *lifecycle
 }
 type attempt struct {
 	Count int
@@ -45,7 +46,7 @@ func NewServer(s *Store, assets ...fs.FS) (*Server, error) {
 		return nil, err
 	}
 	h, _ := passwordHash(random(32))
-	b := &Server{Store: s, attempts: map[string]attempt{}, dummyHash: h, mfaTime: time.Now}
+	b := &Server{Store: s, attempts: map[string]attempt{}, dummyHash: h, mfaTime: time.Now, lifecycle: newLifecycle()}
 	if _, err := (oidcStore{b}).SigningKey(context.Background()); err != nil {
 		return nil, fmt.Errorf("signing key unavailable; run migrate and verify master key: %w", err)
 	}
@@ -59,9 +60,14 @@ func NewServer(s *Store, assets ...fs.FS) (*Server, error) {
 		return nil, err
 	}
 	r := chi.NewRouter()
+	r.Use(b.drainMiddleware)
 	r.Use(b.security)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]string{"status": "ok"}) })
 	r.Get("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if b.lifecycle.Draining() {
+			fail(w, r, 503, "shutting_down")
+			return
+		}
 		if err := s.Health(r.Context()); err != nil {
 			fail(w, r, 503, "not_ready")
 			return
@@ -132,6 +138,11 @@ func NewServer(s *Store, assets ...fs.FS) (*Server, error) {
 	return b, nil
 }
 func (b *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { b.router.ServeHTTP(w, r) }
+
+// Shutdown starts the drain window: new requests fail with shutting_down and
+// admitted requests are canceled when DrainTimeout expires. It returns once
+// the window closes; callers then stop the underlying http.Server.
+func (b *Server) Shutdown() { b.lifecycle.Shutdown() }
 func write(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

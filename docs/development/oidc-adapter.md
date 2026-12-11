@@ -34,3 +34,9 @@ Nightingale v9.1.1 可作为兼容目标：登记为 Web，显式开启此选项
 独立互操作客户端见 [examples](../../examples/README.md)，实际覆盖见 [协议验证记录](../testing/oidc-conformance.md)。本项目未进行 OpenID Foundation 认证，不能据此宣称认证通过。
 
 OIDC `amr` 如实返回认证方式：密码登录为 `pwd`，完成 MFA 的会话为 `pwd` 和 `otp`；`auth_time` 是全部必要认证步骤完成时刻，不声明未定义的 ACR。符合当前策略的有效会话支持 SSO；`prompt=login` 或触发 `max_age` 的请求需重新完成密码及当前策略要求的 MFA，检查精确到请求创建时间，避免同一秒内复用旧会话。`prompt=none` 在受限登录期间返回 `login_required`。MFA 重置撤销共享会话、Access Token 和未兑换授权码，UserInfo 及换码重新检查 MFA 策略/版本；下游自有会话和离线 ID Token 保持既有边界。参见 [MFA](mfa-proposal.md)。
+
+同一浏览器并发发起的多个授权请求各自持有独立的授权事务与受限登录事务，按 `(browser, requestId)` 解析，互不覆盖或消费；登录页、改密和 MFA 步骤在全链路透传 `requestId`/`requestType`，一个标签页的取消或重登只影响其自身事务。
+
+UserInfo 对在线 Access Token 做实时校验，并以不同状态码区分失败类别，供调用方决定重新登录还是提示无权限：令牌缺失、无法解析、已撤销、已过期，或其会话/账号认证状态失效时返回 `401 invalid_token`/`401 session_invalid`；账号与会话仍然有效、仅当前角色不再拥有该应用登录权限或应用已停用时返回 `403 insufficient_permission`。应用或权限的停用、用户登录权限的撤销都在同一数据库事务内完成令牌/会话失效，两种驱动行为一致。
+
+进程收到 SIGINT/SIGTERM 后进入最长 10 秒的排空窗口：监听器立即停止接收新连接，路由对之后到达的请求返回可识别的 `503 shutting_down`（`/readyz` 同步失败以便负载均衡摘流，`/healthz` 保持可用于存活探针）；已进入处理链的请求继续执行，到达排空期限时其请求上下文被取消，相关数据库事务回滚，不留下半完成的登录或授权状态。

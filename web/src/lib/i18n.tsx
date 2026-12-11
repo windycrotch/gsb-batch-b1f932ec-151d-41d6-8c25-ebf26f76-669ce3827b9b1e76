@@ -148,6 +148,8 @@ const en = {
   denied: "You do not have permission to view this page.",
   requestFailed: "The request could not be completed.",
   unavailable: "The service is temporarily unavailable.",
+  shuttingDown:
+    "The service is restarting. Please retry this action in a moment.",
   invalidCredentials: "The username or password is incorrect.",
   conflict: "This record conflicts with an existing record or is still in use.",
   lastAdmin: "At least one enabled administrator with a password must remain.",
@@ -308,6 +310,7 @@ const zh: Record<Key, string> = {
   denied: "你没有权限访问此页面。",
   requestFailed: "无法完成请求。",
   unavailable: "服务暂时不可用。",
+  shuttingDown: "服务正在重启，请稍后重试该操作。",
   invalidCredentials: "用户名或密码错误。",
   conflict: "记录已存在或仍被其他记录引用。",
   lastAdmin: "必须保留至少一位可用密码登录的有效管理员。",
@@ -333,12 +336,14 @@ export type TranslationKey = Key;
 export function errorKey(code: string): Key {
   if (/PASSWORD_POLICY/.test(code)) return "passwordHint";
   if (/INVALID_MFA_CODE/.test(code)) return "mfaInvalidCode";
-  if (/INVALID_TRANSACTION|INVALID_STEP/.test(code)) return "loginExpired";
+  if (/INVALID_TRANSACTION|INVALID_STEP|SESSION_INVALID/.test(code))
+    return "loginExpired";
   if (/RATE_LIMITED/.test(code)) return "rateLimited";
   if (/CREDENTIAL|PASSWORD_INVALID/.test(code)) return "invalidCredentials";
   if (/LAST_ADMIN/.test(code)) return "lastAdmin";
   if (/FORBIDDEN|PERMISSION/.test(code)) return "denied";
   if (/CONFLICT|DUPLICATE|IN_USE/.test(code)) return "conflict";
+  if (/SHUTTING_DOWN/.test(code)) return "shuttingDown";
   if (/UNAVAILABLE/.test(code)) return "unavailable";
   return "requestFailed";
 }

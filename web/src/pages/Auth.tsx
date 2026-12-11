@@ -59,13 +59,17 @@ export function AuthFrame({ children }: { children: React.ReactNode }) {
 }
 export function continueLogin(value: LoginState) {
   resetCSRF();
-  window.location.assign(
-    value.step === "complete"
-      ? safeRedirect(value.redirect)
-      : value.step === "password"
-        ? "/change-password"
-        : "/mfa",
-  );
+  if (value.step === "complete") {
+    window.location.assign(safeRedirect(value.redirect));
+    return;
+  }
+  // Carry the request identity through every restricted step so concurrent
+  // authorizations in separate tabs keep resolving their own login transaction.
+  const target = value.step === "password" ? "/change-password" : "/mfa";
+  const params = new URLSearchParams();
+  params.set("requestType", value.requestType || "oidc");
+  if (value.requestId) params.set("requestId", value.requestId);
+  window.location.assign(`${target}?${params.toString()}`);
 }
 export function LoginPage() {
   const { t } = useI18n();
@@ -87,7 +91,10 @@ export function LoginPage() {
       setError("INVALID_TRANSACTION");
       return;
     }
-    void api<LoginState>("/auth/login/status")
+    const statusQuery = requestId
+      ? `?requestType=${encodeURIComponent(requestType)}&requestId=${encodeURIComponent(requestId)}`
+      : "";
+    void api<LoginState>(`/auth/login/status${statusQuery}`)
       .then((value) => {
         if (sameLoginRequest(value, { requestId, requestType }))
           continueLogin(value);
@@ -191,6 +198,10 @@ export function PasswordForm({ required = false }: { required?: boolean }) {
   const [query] = useSearchParams();
   const [busy, setBusy] = useState(false);
   const [form] = Form.useForm();
+  const requestRef = {
+    requestId: query.get("requestId") || "",
+    requestType: query.get("requestType") || "oidc",
+  };
   const submit = async (values: Record<string, string>) => {
     setBusy(true);
     try {
@@ -198,8 +209,7 @@ export function PasswordForm({ required = false }: { required?: boolean }) {
         required ? "/auth/login/password" : "/me/password",
         {
           ...values,
-          requestId: query.get("requestId") || "",
-          requestType: query.get("requestType") || "oidc",
+          ...requestRef,
         },
       );
       resetCSRF();
@@ -263,21 +273,29 @@ export function ChangePasswordPage() {
 }
 export function MFAPage() {
   const { t } = useI18n();
+  const [query] = useSearchParams();
+  const requestRef = {
+    requestId: query.get("requestId") || "",
+    requestType: query.get("requestType") || "oidc",
+  };
   const [state, setState] = useState<LoginState>();
   const [binding, setBinding] = useState<{ secret: string; uri: string }>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [expired, setExpired] = useState(false);
+  const statusQuery = requestRef.requestId
+    ? `?requestType=${encodeURIComponent(requestRef.requestType)}&requestId=${encodeURIComponent(requestRef.requestId)}`
+    : "";
   useEffect(() => {
     let live = true;
-    void api<LoginState>("/auth/login/status")
+    void api<LoginState>(`/auth/login/status${statusQuery}`)
       .then(async (value) => {
         if (!live) return;
         setState(value);
         if (value.step === "bind") {
           const secret = await write<{ secret: string; uri: string }>(
             "/auth/login/bind",
-            {},
+            requestRef,
           );
           if (live) setBinding(secret);
         }
@@ -288,7 +306,7 @@ export function MFAPage() {
     return () => {
       live = false;
     };
-  }, []);
+  }, [statusQuery]);
   useEffect(() => {
     if (!state) return;
     const timer = window.setInterval(() => {
@@ -304,7 +322,12 @@ export function MFAPage() {
     setBusy(true);
     setError("");
     try {
-      continueLogin(await write<LoginState>("/auth/login/verify", values));
+      continueLogin(
+        await write<LoginState>("/auth/login/verify", {
+          ...values,
+          ...requestRef,
+        }),
+      );
     } catch (e) {
       setError((e as APIError).code);
     } finally {
@@ -313,7 +336,7 @@ export function MFAPage() {
   };
   const restart = async () => {
     try {
-      await write("/auth/login/cancel", {});
+      await write("/auth/login/cancel", requestRef);
       window.location.assign(
         "/login" +
           (state?.requestId && state.requestType !== "saml"

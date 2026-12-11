@@ -65,7 +65,7 @@ func (c *browser) request(method, path string, body any, csrf bool) *httptest.Re
 	}
 	return w
 }
-func (c *browser) init(t *testing.T) {
+func (c *browser) init(t testing.TB) {
 	t.Helper()
 	w := c.request("GET", "/api/v1/auth/csrf", nil, false)
 	var v map[string]string
@@ -75,7 +75,7 @@ func (c *browser) init(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 }
-func (c *browser) login(t *testing.T, username, password string) {
+func (c *browser) login(t testing.TB, username, password string) {
 	t.Helper()
 	c.init(t)
 	w := c.request("POST", "/api/v1/auth/login", map[string]string{"username": username, "password": password}, true)
@@ -88,7 +88,7 @@ func (c *browser) login(t *testing.T, username, password string) {
 		c.verifyMFA(t)
 	}
 }
-func (c *browser) verifyMFA(t *testing.T) {
+func (c *browser) verifyMFA(t testing.TB) {
 	t.Helper()
 	u, l, err := c.b.loginStateDB(c.b.DB, cookieRequest(c))
 	if err != nil {
@@ -126,7 +126,7 @@ func (c *browser) verifyMFA(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 }
-func openTestStore(t *testing.T, driver string) *Store {
+func openTestStore(t testing.TB, driver string) *Store {
 	t.Helper()
 	dsn := filepath.Join(t.TempDir(), "test.db")
 	if driver == "postgres" {
@@ -172,7 +172,7 @@ func openTestStore(t *testing.T, driver string) *Store {
 	}
 	return s
 }
-func testStore(t *testing.T, driver string) *Store {
+func testStore(t testing.TB, driver string) *Store {
 	t.Helper()
 	s := openTestStore(t, driver)
 	if err := s.Migrate(); err != nil {
@@ -180,7 +180,7 @@ func testStore(t *testing.T, driver string) *Store {
 	}
 	return s
 }
-func testServer(t *testing.T, driver string) (*Server, *browser, User) {
+func testServer(t testing.TB, driver string) (*Server, *browser, User) {
 	t.Helper()
 	s := testStore(t, driver)
 	if e := s.RotateKeys(); e != nil {
@@ -313,7 +313,7 @@ func TestAdminSafetyAndRBAC(t *testing.T) {
 		})
 	}
 }
-func testApp(t *testing.T, b *Server, kind string) Application {
+func testApp(t testing.TB, b *Server, kind string) Application {
 	t.Helper()
 	app := Application{ID: random(18), ClientID: random(18), Name: "Test app", Enabled: true, ClientType: kind, RedirectURLs: []string{"http://client.example/callback"}, LogoutURLs: []string{"http://client.example/logout"}, Origins: []string{"http://client.example"}, LoginURL: "http://client.example/login"}
 	if kind == "web" {
@@ -327,7 +327,7 @@ func testApp(t *testing.T, b *Server, kind string) Application {
 	}
 	return app
 }
-func authorize(t *testing.T, c *browser, a Application, extra url.Values) (string, string) {
+func authorize(t testing.TB, c *browser, a Application, extra url.Values) (string, string) {
 	t.Helper()
 	verifier := oauth2.GenerateVerifier()
 	q := url.Values{"client_id": {a.ClientID}, "redirect_uri": {a.RedirectURLs[0]}, "response_type": {"code"}, "scope": {"openid profile email"}, "state": {"state-check"}, "nonce": {"nonce-check"}, "code_challenge": {oauth2.S256ChallengeFromVerifier(verifier)}, "code_challenge_method": {"S256"}}

@@ -104,7 +104,21 @@ frontend with `-tags embedweb`; build `web/dist` first, normally through
 - Preserve exact callback, logout and allowed-origin matching. Do not introduce
   wildcard redirects or permissive CORS.
 - Preserve browser-bound state, nonce and PKCE transactions, expiry checks and
-  atomic one-time authorization-code consumption.
+  atomic one-time authorization-code consumption. Concurrent authorizations in
+  one browser must remain independent: restricted login transactions resolve by
+  `(browser_hash, request_id)`, and every restricted step carries its own
+  requestId/requestType; cancelling or re-authenticating one flow must not touch
+  another tab's transaction.
+- UserInfo validates online tokens against current user, application, session
+  and permission state and returns distinguishable failures: `401`
+  `invalid_token`/`session_invalid` for dead tokens or sessions versus `403`
+  `insufficient_permission` for a live identity without the application grant.
+  Keep application/permission changes and their token/session invalidation in a
+  single database transaction, with identical behavior on SQLite and PostgreSQL.
+- Honor the bounded shutdown lifecycle (`DrainTimeout`, 10s): fail new requests
+  with recognizable `503 shutting_down`, keep `/healthz` live and flip `/readyz`,
+  cancel in-flight request contexts at the deadline so transactional work rolls
+  back rather than leaving a half-finished login.
 - Authenticate users with Burrow passwords. Upstream Providers, external identity
   linking and per-user/application authentication-source settings were removed.
   Do not restore these features without an explicit requirement.
@@ -176,6 +190,13 @@ the full Groups API. Avoid per-user membership queries.
   key rotation and application deletion. New sessions/SAML times use UTC; the
   session marker preserves historical expiry comparisons. SAML requires fresh
   authentication for legacy sessions with ambiguous timestamps.
+- Migration 007 adds schema v7 and indexes only (no data or byte changes to
+  earlier migrations): `login_transactions(browser_hash, request_type,
+  request_id)` for request-scoped restricted login resolution and
+  `auth_transactions(browser_hash)`/`(user_id)` for browser-bound authorization
+  lookups and cleanup. Never edit migrations 001–006. Migration SQL is split on
+  `;` and executed statement-by-statement without stripping comments, so keep
+  these files pure DDL with no `--` comments (document intent in Go/tests).
 - Startup order is migration, seed, then server. Keep readiness and signing-key
   validation meaningful. Compose shutdown must preserve database volumes.
 

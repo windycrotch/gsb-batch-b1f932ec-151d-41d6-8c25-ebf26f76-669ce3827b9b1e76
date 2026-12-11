@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -182,12 +183,24 @@ func (b *Server) authorized(tx *gorm.DB, a AuthTransaction) (User, Session, erro
 	var session Session
 	var app Application
 	if e := tx.Where("id = ? AND enabled = ? AND must_change_password = ? AND password_hash <> ?", a.UserID, true, false, "").First(&u).Error; e != nil {
+		if errors.Is(e, gorm.ErrRecordNotFound) {
+			return u, session, sessionInvalid(oidc.ErrLoginRequired())
+		}
 		return u, session, e
 	}
 	if e := b.liveSessions(tx, time.Now()).Where("id = ? AND user_id = ?", a.SessionID, u.ID).First(&session).Error; e != nil {
+		if errors.Is(e, gorm.ErrRecordNotFound) {
+			return u, session, sessionInvalid(oidc.ErrLoginRequired())
+		}
 		return u, session, e
 	}
 	if e := tx.Where("id = ? AND enabled = ? AND protocol = ?", a.ClientID, true, "oidc").First(&app).Error; e != nil {
+		if errors.Is(e, gorm.ErrRecordNotFound) {
+			// The identity and session are still live; the application state no
+			// longer permits access, which is an authorization (403), not a
+			// dead session (401).
+			return u, session, accessDenied(oidc.ErrAccessDenied())
+		}
 		return u, session, e
 	}
 	// Token-backed UserInfo checks have no authorization request payload.
@@ -205,10 +218,10 @@ func (b *Server) authorized(tx *gorm.DB, a AuthTransaction) (User, Session, erro
 		return u, session, e
 	}
 	if !admin && !contains(p, "app:"+app.ID+":login") {
-		return u, session, oidc.ErrAccessDenied()
+		return u, session, accessDenied(oidc.ErrAccessDenied())
 	}
 	if session.Method != "password" || !b.validMFASession(u, session) {
-		return u, session, oidc.ErrLoginRequired()
+		return u, session, sessionInvalid(oidc.ErrLoginRequired())
 	}
 	return u, session, nil
 }
@@ -307,7 +320,7 @@ func (s oidcStore) SetUserinfoFromToken(ctx context.Context, info *oidc.UserInfo
 	if e := s.DB.WithContext(ctx).Where("id = ? AND user_id = ? AND revoked = ? AND expires_at > ?", id, subject, false, time.Now()).First(&token).Error; e != nil {
 		return e
 	}
-	u, _, e := s.authorized(s.DB, AuthTransaction{UserID: token.UserID, ClientID: token.ClientID, SessionID: token.SessionID})
+	u, _, e := s.authorized(s.DB.WithContext(ctx), AuthTransaction{UserID: token.UserID, ClientID: token.ClientID, SessionID: token.SessionID})
 	if e != nil {
 		return e
 	}
@@ -319,6 +332,59 @@ func (s oidcStore) SetUserinfoFromToken(ctx context.Context, info *oidc.UserInfo
 	}
 	fillUserInfo(info, u, token.Scopes)
 	return nil
+}
+
+// userinfoClaims resolves a bearer token to UserInfo claims with error
+// categories the caller can distinguish: an unparseable/expired/revoked token
+// or a dead session yields invalid_token (401); a live identity that lost the
+// application permission yields insufficient_permission (403).
+func (s oidcStore) userinfoClaims(ctx context.Context, accessToken, origin string) (*oidc.UserInfo, int, string, error) {
+	tokenID, subject, ok := decryptBearer(s.OP.Crypto(), accessToken)
+	if !ok {
+		return nil, http.StatusUnauthorized, "invalid_token", errors.New("invalid_token")
+	}
+	var token TokenRecord
+	if e := s.DB.WithContext(ctx).Where("id = ? AND user_id = ? AND revoked = ? AND expires_at > ?", tokenID, subject, false, time.Now()).First(&token).Error; e != nil {
+		if errors.Is(e, gorm.ErrRecordNotFound) {
+			return nil, http.StatusUnauthorized, "invalid_token", e
+		}
+		return nil, http.StatusServiceUnavailable, "unavailable", e
+	}
+	u, _, e := s.authorized(s.DB.WithContext(ctx), AuthTransaction{UserID: token.UserID, ClientID: token.ClientID, SessionID: token.SessionID})
+	if e != nil {
+		var authErr *authorizationError
+		if errors.As(e, &authErr) {
+			category := authorizationCategory(e)
+			if category == "insufficient_permission" {
+				return nil, http.StatusForbidden, category, e
+			}
+			return nil, http.StatusUnauthorized, category, e
+		}
+		return nil, http.StatusServiceUnavailable, "unavailable", e
+	}
+	if origin != "" {
+		var a Application
+		if e = s.DB.WithContext(ctx).First(&a, "id = ? AND protocol = ?", token.ClientID, "oidc").Error; e != nil || !contains(a.Origins, origin) {
+			return nil, http.StatusForbidden, "invalid_request", errors.New("origin denied")
+		}
+	}
+	info := new(oidc.UserInfo)
+	fillUserInfo(info, u, token.Scopes)
+	return info, 0, "", nil
+}
+
+// decryptBearer reverses the framework's op.CreateBearerToken encryption of
+// "tokenID:subject". JWT access tokens are not emitted by this deployment.
+func decryptBearer(crypto op.Crypto, bearer string) (tokenID, subject string, ok bool) {
+	plain, err := crypto.Decrypt(bearer)
+	if err != nil {
+		return "", "", false
+	}
+	parts := strings.Split(plain, ":")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
 }
 func (s oidcStore) SetIntrospectionFromToken(context.Context, *oidc.IntrospectionResponse, string, string, string) error {
 	return errors.New("unsupported")

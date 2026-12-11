@@ -88,17 +88,41 @@ func (b *Server) loginStep(u User, l LoginTransaction) string {
 	return "complete"
 }
 func (b *Server) loginStateDB(tx *gorm.DB, r *http.Request) (User, LoginTransaction, error) {
+	return b.loginStateRef(tx, r, LoginRequestRef{})
+}
+
+// loginStateRef resolves the restricted login transaction. The browser login
+// cookie proves the browser holds an active restricted login; requestId selects
+// the individual authorization transaction when several run in parallel in the
+// same browser. With an empty ref it falls back to the cookie's own credential
+// row, preserving the bare portal login path.
+func (b *Server) loginStateRef(tx *gorm.DB, r *http.Request, ref LoginRequestRef) (User, LoginTransaction, error) {
 	var u User
 	var l LoginTransaction
-	credential, err := r.Cookie("burrow_login")
+	if _, err := r.Cookie("burrow_login"); err != nil {
+		return u, l, errors.New("invalid_transaction")
+	}
 	browser, e := r.Cookie("burrow_browser")
-	if err != nil || e != nil {
+	if e != nil {
 		return u, l, errors.New("invalid_transaction")
 	}
-	if err = tx.Where("credential_hash = ? AND browser_hash = ? AND expires_at > ? AND attempts < ?", hash(credential.Value), hash(browser.Value), time.Now(), 5).First(&l).Error; err != nil {
+	browserHash := hash(browser.Value)
+	query := tx.Where("browser_hash = ? AND expires_at > ? AND attempts < ?", browserHash, time.Now(), 5)
+	if ref.ID != "" {
+		// Request-scoped lookup: each concurrent authorization in the browser
+		// owns a row identified by (browser, request), never another tab's row.
+		query = query.Where("request_type = ? AND request_id = ?", ref.Type, ref.ID)
+	} else {
+		credential, err := r.Cookie("burrow_login")
+		if err != nil {
+			return u, l, errors.New("invalid_transaction")
+		}
+		query = query.Where("credential_hash = ?", hash(credential.Value))
+	}
+	if err := query.First(&l).Error; err != nil {
 		return u, l, errors.New("invalid_transaction")
 	}
-	if err = tx.Where("id = ? AND enabled = ? AND auth_version = ? AND password_hash <> ?", l.UserID, true, l.AuthVersion, "").First(&u).Error; err != nil {
+	if err := tx.Where("id = ? AND enabled = ? AND auth_version = ? AND password_hash <> ?", l.UserID, true, l.AuthVersion, "").First(&u).Error; err != nil {
 		return u, l, errors.New("invalid_transaction")
 	}
 	if err := b.validateLoginRequest(tx, u, l); err != nil {
@@ -185,10 +209,17 @@ func (b *Server) login(w http.ResponseWriter, r *http.Request) {
 		if err := b.validateLoginRequest(tx, current, l); err != nil {
 			return err
 		}
-		if c, e := r.Cookie("burrow_login"); e == nil {
-			if err := tx.Where("credential_hash = ?", hash(c.Value)).Delete(&LoginTransaction{}).Error; err != nil {
-				return err
-			}
+		// Replace any transaction already bound to this same browser+request:
+		// re-submitting a login for one authorization must not touch the other
+		// transactions running concurrently in the same browser.
+		replaceQuery := tx.Where("browser_hash = ?", l.BrowserHash)
+		if ref.ID != "" {
+			replaceQuery = replaceQuery.Where("request_type = ? AND request_id = ?", ref.Type, ref.ID)
+		} else if c, e := r.Cookie("burrow_login"); e == nil {
+			replaceQuery = replaceQuery.Where("credential_hash = ?", hash(c.Value))
+		}
+		if err := replaceQuery.Delete(&LoginTransaction{}).Error; err != nil {
+			return err
 		}
 		// Starting fresh authentication removes access through this browser's old session.
 		if c, e := r.Cookie("burrow_session"); e == nil {
@@ -213,7 +244,12 @@ func (b *Server) login(w http.ResponseWriter, r *http.Request) {
 	b.loginResponse(w, out, sessionCredential)
 }
 func (b *Server) loginStatus(w http.ResponseWriter, r *http.Request) {
-	u, l, err := b.loginStateDB(b.DB, r)
+	ref, err := normalizeLoginRequest(r.URL.Query().Get("requestType"), r.URL.Query().Get("requestId"))
+	if err != nil {
+		mutationError(w, r, err)
+		return
+	}
+	u, l, err := b.loginStateRef(b.DB, r, ref)
 	if err != nil {
 		mutationError(w, r, err)
 		return
@@ -227,9 +263,18 @@ func (b *Server) loginStatus(w http.ResponseWriter, r *http.Request) {
 	write(w, 200, b.loginResult(u, l))
 }
 func (b *Server) loginBind(w http.ResponseWriter, r *http.Request) {
+	var in struct{ RequestID, RequestType string }
+	if !decode(w, r, &in) {
+		return
+	}
+	ref, refErr := normalizeLoginRequest(in.RequestType, in.RequestID)
+	if refErr != nil {
+		mutationError(w, r, refErr)
+		return
+	}
 	var secret string
 	err := b.authenticationTx(func(tx *gorm.DB) error {
-		u, l, err := b.loginStateDB(tx, r)
+		u, l, err := b.loginStateRef(tx, r, ref)
 		if err != nil {
 			return err
 		}
@@ -254,7 +299,7 @@ func (b *Server) loginBind(w http.ResponseWriter, r *http.Request) {
 		mutationError(w, r, err)
 		return
 	}
-	u, _, err := b.loginStateDB(b.DB, r)
+	u, _, err := b.loginStateRef(b.DB, r, ref)
 	if err != nil {
 		mutationError(w, r, err)
 		return
@@ -283,11 +328,20 @@ func (b *Server) consumeOTP(tx *gorm.DB, u User, code string) error {
 	return nil
 }
 func (b *Server) loginVerify(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Code string }
+	var in struct {
+		Code        string
+		RequestID   string
+		RequestType string
+	}
 	if !decode(w, r, &in) {
 		return
 	}
-	u, _, err := b.loginStateDB(b.DB, r)
+	ref, refErr := normalizeLoginRequest(in.RequestType, in.RequestID)
+	if refErr != nil {
+		mutationError(w, r, refErr)
+		return
+	}
+	u, _, err := b.loginStateRef(b.DB, r, ref)
 	if err != nil {
 		mutationError(w, r, err)
 		return
@@ -300,7 +354,7 @@ func (b *Server) loginVerify(w http.ResponseWriter, r *http.Request) {
 	credential := ""
 	rejected := false
 	err = b.authenticationTx(func(tx *gorm.DB) error {
-		u, l, err := b.loginStateDB(tx, r)
+		u, l, err := b.loginStateRef(tx, r, ref)
 		if err != nil {
 			return err
 		}
@@ -402,7 +456,20 @@ func (b *Server) loginResponse(w http.ResponseWriter, out map[string]any, creden
 	write(w, 200, out)
 }
 func (b *Server) loginPassword(w http.ResponseWriter, r *http.Request) {
-	current, login, err := b.loginStateDB(b.DB, r)
+	var in struct {
+		Password    string
+		RequestID   string
+		RequestType string
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	ref, refErr := normalizeLoginRequest(in.RequestType, in.RequestID)
+	if refErr != nil {
+		mutationError(w, r, refErr)
+		return
+	}
+	current, login, err := b.loginStateRef(b.DB, r, ref)
 	if err != nil {
 		mutationError(w, r, err)
 		return
@@ -415,10 +482,6 @@ func (b *Server) loginPassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, 429, "rate_limited")
 		return
 	}
-	var in struct{ Password string }
-	if !decode(w, r, &in) {
-		return
-	}
 	h, err := passwordHash(in.Password)
 	if err != nil {
 		fail(w, r, 400, "password_policy")
@@ -427,7 +490,7 @@ func (b *Server) loginPassword(w http.ResponseWriter, r *http.Request) {
 	var out map[string]any
 	credential, restricted := "", ""
 	err = b.authenticationTx(func(tx *gorm.DB) error {
-		u, l, err := b.loginStateDB(tx, r)
+		u, l, err := b.loginStateRef(tx, r, ref)
 		if err != nil {
 			return err
 		}
@@ -463,27 +526,66 @@ func (b *Server) loginPassword(w http.ResponseWriter, r *http.Request) {
 	b.loginResponse(w, out, credential)
 }
 func (b *Server) cancelLogin(r *http.Request) error {
-	if c, err := r.Cookie("burrow_login"); err == nil {
-		return b.authenticationTx(func(tx *gorm.DB) error {
-			var l LoginTransaction
-			if err := tx.Where("credential_hash = ?", hash(c.Value)).First(&l).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+	return b.cancelLoginRef(r, LoginRequestRef{})
+}
+
+// cancelLoginRef cancels only the restricted transaction(s) bound to the given
+// authorization request. With an empty ref it falls back to the browser login
+// cookie's own transaction, preserving the bare portal logout path.
+func (b *Server) cancelLoginRef(r *http.Request, ref LoginRequestRef) error {
+	if _, err := r.Cookie("burrow_login"); err != nil {
+		return nil
+	}
+	browser, e := r.Cookie("burrow_browser")
+	if e != nil {
+		return e
+	}
+	return b.authenticationTx(func(tx *gorm.DB) error {
+		query := tx.Where("browser_hash = ?", hash(browser.Value))
+		if ref.ID != "" {
+			// Cancel only this tab's authorization transaction; never delete a
+			// concurrent transaction belonging to another tab in the browser.
+			query = query.Where("request_type = ? AND request_id = ?", ref.Type, ref.ID)
+		} else {
+			c, err := r.Cookie("burrow_login")
+			if err != nil {
 				return nil
-			} else if err != nil {
-				return err
 			}
+			query = query.Where("credential_hash = ?", hash(c.Value))
+		}
+		var rows []LoginTransaction
+		if err := query.Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, l := range rows {
 			if l.RequestType == "saml" {
 				if err := tx.Where("id = ? AND browser_hash = ?", l.RequestID, l.BrowserHash).Delete(&SAMLTransaction{}).Error; err != nil {
 					return err
 				}
 			}
-			return tx.Delete(&l).Error
-		})
-	}
-	return nil
+			if err := tx.Delete(&l).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 func (b *Server) loginCancel(w http.ResponseWriter, r *http.Request) {
-	if err := b.cancelLogin(r); err != nil {
-		fail(w, r, 503, "unavailable")
+	// Cancellation historically accepts an empty body; the request reference is
+	// optional and only present when the browser cancels a specific tab's flow.
+	var in struct{ RequestID, RequestType string }
+	if r.ContentLength != 0 {
+		if !decode(w, r, &in) {
+			return
+		}
+	}
+	ref, refErr := normalizeLoginRequest(in.RequestType, in.RequestID)
+	if refErr != nil {
+		mutationError(w, r, refErr)
+		return
+	}
+	if err := b.cancelLoginRef(r, ref); err != nil {
+		mutationError(w, r, err)
 		return
 	}
 	b.cookie(w, "burrow_login", "", -1)

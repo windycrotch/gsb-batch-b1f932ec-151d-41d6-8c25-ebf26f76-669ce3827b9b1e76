@@ -90,7 +90,7 @@ func (s *Store) Migrate() error {
 		if err := tx.First(&v, 1).Error; err != nil {
 			return err
 		}
-		migrations := []string{initialMigration, pkceCompatibilityMigration, customRolesMigration, removeUpstreamMigration, mandatoryMFAMigration, samlIDPMigration}
+		migrations := []string{initialMigration, pkceCompatibilityMigration, customRolesMigration, removeUpstreamMigration, mandatoryMFAMigration, samlIDPMigration, concurrentLoginIndexMigration}
 		if v.Version > len(migrations) {
 			return errors.New("database schema is newer than binary")
 		}
@@ -142,7 +142,7 @@ func (s *Store) SchemaHealth(ctx context.Context) error {
 	if err := s.DB.WithContext(ctx).First(&v, 1).Error; err != nil {
 		return err
 	}
-	if v.Version != 6 || v.Checksum != migrationChecksum(6) {
+	if v.Version != 7 || v.Checksum != migrationChecksum(7) {
 		return errors.New("migration required")
 	}
 	return nil
@@ -315,6 +315,9 @@ var mandatoryMFAMigration string
 //go:embed migrations/006_saml_idp.sql
 var samlIDPMigration string
 
+//go:embed migrations/007_concurrent_login_indexes.sql
+var concurrentLoginIndexMigration string
+
 func migrationChecksum(version int) string {
 	if version == 1 {
 		return hash(initialMigration)
@@ -332,7 +335,10 @@ func migrationChecksum(version int) string {
 	if version == 5 {
 		return hash(previous)
 	}
-	return hash(previous + samlIDPMigration)
+	if version == 6 {
+		return hash(previous + samlIDPMigration)
+	}
+	return hash(previous + samlIDPMigration + concurrentLoginIndexMigration)
 }
 
 func (c *Config) defaults() {

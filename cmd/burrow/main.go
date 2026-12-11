@@ -160,9 +160,17 @@ func run() error {
 		h := &http.Server{Addr: c.ListenAddr, Handler: server, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
 		go func() {
 			<-ctx.Done()
-			shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			// One shared 10s deadline governs the whole drain. http.Server.Shutdown
+			// closes the listener immediately (new connections are refused) and
+			// waits for active handlers; the application lifecycle simultaneously
+			// answers accepted-but-unstarted requests with a recognizable
+			// shutting_down failure and cancels in-flight work at the deadline.
+			// Every state change is transactional, so cancellation rolls back rather
+			// than leaving a half-finished login.
+			drainCtx, cancel := context.WithTimeout(context.Background(), burrow.DrainTimeout)
 			defer cancel()
-			h.Shutdown(shutdown)
+			go func() { _ = h.Shutdown(drainCtx) }()
+			server.Shutdown()
 		}()
 		slog.Info("burrow listening", "address", c.ListenAddr)
 		e = h.ListenAndServe()

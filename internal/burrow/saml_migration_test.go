@@ -57,8 +57,8 @@ func TestSAMLMigration(t *testing.T) {
 				t.Fatal(err)
 			}
 			var version SchemaVersion
-			if err := s.DB.First(&version, 1).Error; err != nil || version.Version != 6 {
-				t.Fatalf("expected schema v6, got %d: %v", version.Version, err)
+			if err := s.DB.First(&version, 1).Error; err != nil || version.Version != 7 {
+				t.Fatalf("expected schema v7, got %d: %v", version.Version, err)
 			}
 			if err := s.Migrate(); err != nil {
 				t.Fatalf("migration not idempotent: %v", err)
