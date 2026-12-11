@@ -29,9 +29,37 @@ func (r *refreshTokenRepository) FindByClientIDAndRefreshTokenHash(ctx context.C
 	return &refreshToken, err
 }
 
+// UpdateUsedRefreshToken atomically consumes a refresh token.
+//
+// The UPDATE is guarded with `status = 'issued' AND used_at IS NULL`, so a token
+// can only transition from issued+unused to used exactly once. Under concurrent
+// refreshes of the same token the first transaction to acquire the row lock
+// updates exactly one row; every other transaction re-evaluates the guard
+// against the latest committed row and reports zero affected rows. This keeps
+// the DB as the single source of truth for the "consume exactly once"
+// invariant, independent of the cache layer. Because the guard also pins
+// `status = 'issued'`, a token revoked by a concurrent request can never be
+// consumed even if a stale cache entry still reports it as issued.
+//
+// The expiry predicate (`issued_at + expires_in > UTC_TIMESTAMP(4)`) is
+// evaluated atomically with the used marker, so a token that expires between the
+// caller's read and this UPDATE is still rejected. UTC is used deliberately:
+// issued_at is written by the Go MySQL driver, which serialises time.Time in UTC
+// (the connection does not set a `loc`, so the driver defaults to UTC).
+// Comparing against server-local NOW() would misjudge expiry whenever the
+// database's session time zone is not UTC. Expired, revoked, and already-used
+// tokens therefore never succeed regardless of how concurrent requests
+// interleave.
+//
+// A zero return value therefore means the token is no longer consumable (already
+// used, revoked, expired, or otherwise not issued) and the caller must reject
+// the exchange.
 func (r *refreshTokenRepository) UpdateUsedRefreshToken(ctx context.Context, refreshToken *entities.RefreshToken) (int, error) {
-	var q = "UPDATE refresh_tokens SET status = ?, used_at = NOW(4), updated_at = NOW(4) WHERE id = ?"
-	return repositories.ExecOne(ctx, r.qx, q, constants.RefreshTokenStatusUsed, refreshToken.ID)
+	var q = `UPDATE refresh_tokens SET status = ?, used_at = NOW(4), updated_at = NOW(4)
+			 WHERE id = ? AND status = ? AND used_at IS NULL
+			   AND issued_at IS NOT NULL AND expires_in IS NOT NULL
+			   AND DATE_ADD(issued_at, INTERVAL expires_in SECOND) > UTC_TIMESTAMP(4)`
+	return repositories.ExecOne(ctx, r.qx, q, constants.RefreshTokenStatusUsed, refreshToken.ID, constants.RefreshTokenStatusIssued)
 }
 
 func (r *refreshTokenRepository) UpdateAsRevoked(ctx context.Context, refreshToken *entities.RefreshToken) (int, error) {

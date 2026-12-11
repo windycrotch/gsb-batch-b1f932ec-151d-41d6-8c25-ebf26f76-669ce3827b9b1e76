@@ -51,58 +51,75 @@ func (s *accessTokenService) handleAuthorizationCode(ctx context.Context, req *m
 		return nil, errors.ErrInvalidCodeVerifier
 	}
 
-	var result *models.ExchangeTokenResponse
+	// Pre-build the new tokens and JWT *before* opening the transaction. These
+	// steps are pure in-memory work (ID generation, hashing, signing) and moving
+	// them out keeps the row-lock window inside the transaction as short as
+	// possible, which keeps the p95 latency of a 50-way concurrent exchange
+	// burst low. Building them here is safe: nothing is persisted until the
+	// transaction commits, so a rollback simply discards them.
+	newRefreshToken, refreshTokenPlain := s.buildRefreshToken(ctx, client, project, authCode.AccountID, authCode.UserID)
+	newAccessToken := s.buildAccessToken(ctx, req.GrantType, client, project, authCode.AccountID, authCode.UserID)
+	newAccessToken.RefreshTokenID = &newRefreshToken.ID
+	newAccessToken.AuthCodeID = &authCode.ID
+	jwt, err := s.buildJWT(ctx, newAccessToken)
+	if err != nil {
+		return nil, err
+	}
+	result := &models.ExchangeTokenResponse{
+		AccessToken:           jwt,
+		TokenType:             tokenTypeBearer,
+		ExpiresIn:             *newAccessToken.ExpiresIn,
+		RefreshToken:          refreshTokenPlain,
+		RefreshTokenExpiresIn: *newRefreshToken.ExpiresIn,
+	}
+
+	// consumeFailed records whether the authorization code could not be
+	// transitioned to "used" (i.e. another concurrent request won the race).
+	// In that case we still purge the cache so the stale "unused" entry is
+	// dropped and subsequent reads observe the committed used state.
+	consumeFailed := false
 	err = s.registry.Tx(func(registry repositories.Registry) error {
-		// Create a new auth code repository instance within the transaction
-		authCodeRepo := registry.AuthCodeRepository()
-		// Mark auth code as used
-		affected, err := authCodeRepo.UpdateUsedAuthCode(ctx, authCode)
+		// Atomically consume the authorization code. The UPDATE is guarded by
+		// `used_at IS NULL` (and `expires_at > UTC_TIMESTAMP(4)`) in the
+		// repository, so at most one concurrent transaction can affect a row. A
+		// zero row count means the code was already consumed or has expired —
+		// reject the exchange instead of issuing a second set of tokens.
+		affected, err := registry.AuthCodeRepository().UpdateUsedAuthCode(ctx, authCode)
 		if err != nil {
 			log.WithContext(ctx).Errorw("Failed to mark auth code as used", "error", err)
 			return pkgerrors.ErrSystemError.WithError(err)
 		}
 		if affected == 0 {
-			log.WithContext(ctx).Errorw("Failed to mark auth code as used, no rows affected", "auth_code_id", authCode.ID)
-			return errors.ErrInvalidAuthorizationCode
+			log.WithContext(ctx).Warnw("Authorization code could not be consumed, already used or expired", "auth_code_id", authCode.ID)
+			consumeFailed = true
+			return errors.ErrAuthCodeAlreadyUsed
 		}
-		// Create a new refresh token
-		newRefreshToken, refreshTokenPlain := s.buildRefreshToken(ctx, client, project, authCode.AccountID, authCode.UserID)
-		refreshTokenRepo := registry.RefreshTokenRepository()
-		err = refreshTokenRepo.Create(ctx, newRefreshToken)
-		if err != nil {
+		// Create a new refresh token. Part of the same transaction, so it rolls
+		// back together with the used marker on any later failure.
+		if err := registry.RefreshTokenRepository().Create(ctx, newRefreshToken); err != nil {
 			log.WithContext(ctx).Errorw("Failed to create new refresh token", "error", err)
 			return pkgerrors.ErrSystemError.WithError(err)
 		}
-		// Create a new access token with account ID from the auth code (user's account id)
-		accessTokenRepo := registry.AccessTokenRepository()
-		newAccessToken := s.buildAccessToken(ctx, req.GrantType, client, project, authCode.AccountID, authCode.UserID)
-		newAccessToken.RefreshTokenID = &newRefreshToken.ID
-		newAccessToken.AuthCodeID = &authCode.ID
-		err = accessTokenRepo.Create(ctx, newAccessToken)
-		if err != nil {
+		// Create a new access token linked to the new refresh token and the
+		// consumed auth code.
+		if err := registry.AccessTokenRepository().Create(ctx, newAccessToken); err != nil {
 			log.WithContext(ctx).Errorw("Failed to create new access token", "error", err)
 			return pkgerrors.ErrSystemError.WithError(err)
-		}
-		// Build JWT
-		jwt, err := s.buildJWT(ctx, newAccessToken)
-		if err != nil {
-			return err
-		}
-		result = &models.ExchangeTokenResponse{
-			AccessToken:           jwt,
-			TokenType:             tokenTypeBearer,
-			ExpiresIn:             *newAccessToken.ExpiresIn,
-			RefreshToken:          refreshTokenPlain,
-			RefreshTokenExpiresIn: *newRefreshToken.ExpiresIn,
 		}
 		return nil
 	})
 
 	if err != nil {
+		if consumeFailed {
+			// Drop any stale "unused" cache entry so a subsequent read is served
+			// from the DB and observes the committed used state.
+			shared.InvalidateAuthCodeCache(ctx, s.redisService, client.ID, codeHash)
+		}
 		return nil, err
 	}
 
-	// Invalidate the used auth code cache after successful exchange
+	// Invalidate the used auth code cache after successful exchange so later
+	// requests cannot be served a stale "unused" view of the credential.
 	shared.InvalidateAuthCodeCache(ctx, s.redisService, client.ID, codeHash)
 
 	return result, nil

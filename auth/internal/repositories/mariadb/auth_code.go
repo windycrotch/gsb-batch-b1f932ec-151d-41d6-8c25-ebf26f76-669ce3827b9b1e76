@@ -60,7 +60,26 @@ func (r *authCodeRepository) FindByClientIDAndCodeHash(ctx context.Context, clie
 	return &authCode, err
 }
 
+// UpdateUsedAuthCode atomically consumes an authorization code.
+//
+// The UPDATE is guarded with `used_at IS NULL`, so it only ever transitions an
+// unused code to a used one. Under concurrent exchanges of the same code the
+// first transaction to acquire the row lock updates exactly one row and
+// commits; every other transaction re-evaluates the guard against the latest
+// committed row and reports zero affected rows. This makes the DB the single
+// source of truth for the "consume exactly once" invariant, independent of the
+// cache layer.
+//
+// A zero return value therefore means the code was already consumed (or is
+// otherwise no longer consumable) and the caller must reject the exchange.
+//
+// The `expires_at > UTC_TIMESTAMP(4)` predicate is evaluated atomically with the
+// used marker so a code that expires between the caller's read and this UPDATE
+// is still rejected. UTC is used deliberately: expires_at is written by the Go
+// MySQL driver, which serialises time.Time in UTC (the connection does not set a
+// `loc`, so the driver defaults to UTC). Comparing against server-local NOW()
+// would misjudge expiry whenever the database's session time zone is not UTC.
 func (r *authCodeRepository) UpdateUsedAuthCode(ctx context.Context, authCode *entities.AuthCode) (int, error) {
-	var q = `UPDATE auth_codes SET used_at = NOW(4), updated_at = NOW(4) WHERE id = ?`
+	var q = `UPDATE auth_codes SET used_at = NOW(4), updated_at = NOW(4) WHERE id = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP(4)`
 	return repositories.ExecOne(ctx, r.qx, q, authCode.ID)
 }
