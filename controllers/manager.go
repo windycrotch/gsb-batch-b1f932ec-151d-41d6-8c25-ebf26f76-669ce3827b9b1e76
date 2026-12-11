@@ -70,6 +70,31 @@ func (manager *Manager) RegisterController(nsp string, controllable Controllable
 	})
 }
 
+// SocketServer exposes the underlying go-socket.io server for wiring
+// additional gateways or tests.
+func (manager *Manager) SocketServer() *socketio.Server {
+	return manager.server
+}
+
+// StartServeLoop runs the socket.io Accept loop in the background. The HTTP
+// listener itself is owned by the caller (Serve or an httptest.Server).
+func (manager *Manager) StartServeLoop() {
+	go func() {
+		if err := manager.server.Serve(); err != nil {
+			logger.Debug("socket.io serve loop exited: %v", err)
+		}
+	}()
+}
+
+// Close stops the socket.io server and closes all transport connections.
+func (manager *Manager) Close() error {
+	if manager.server == nil {
+		return nil
+	}
+
+	return manager.server.Close()
+}
+
 // Serve used to serve
 func (manager *Manager) Serve(port string, httpHandler func()) {
 	logger.Debug("Initializing fab.io...")

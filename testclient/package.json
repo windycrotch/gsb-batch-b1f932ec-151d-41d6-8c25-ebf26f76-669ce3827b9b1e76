@@ -1,0 +1,16 @@
+{
+  "name": "fabio-room-testclient",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Independent official socket.io-client v2 (Engine.IO v3) observer and load driver for the fab.io room lifecycle acceptance.",
+  "scripts": {
+    "reconnect": "node room_client.cjs --scenario reconnect",
+    "join": "node room_client.cjs --scenario join",
+    "load": "node room_client.cjs --scenario load --clients 200",
+    "cycles": "node room_client.cjs --scenario cycles --cycles 500",
+    "all": "node room_client.cjs --scenario reconnect && node room_client.cjs --scenario load --clients 200"
+  },
+  "dependencies": {
+    "socket.io-client": "2.5.0"
+  }
+}

@@ -1,6 +1,7 @@
 package actors
 
 import (
+	"fmt"
 	"runtime/debug"
 	"time"
 
@@ -73,7 +74,7 @@ func (handler *ActionsHandler) handleEvent(event event) {
 			logger.Debug("%v", r)
 			debug.PrintStack()
 
-			event.nak(r.(error).Error())
+			event.nak(fmt.Sprintf("actor action panic: %v", r))
 		}
 	}()
 

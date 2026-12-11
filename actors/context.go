@@ -95,10 +95,13 @@ func (context *Context) PrepareRender(viewName string) *views.Renderer {
 
 // Tell used to delegating a task to an actor asynchronously
 func (context *Context) Tell(actor *Actor, eventName string, params map[string]interface{}, cascade bool) {
-	ch := actor.ch
 	event := makeEvent(actor.Identifier(), eventName, params, nil, cascade)
 
-	event.dispatch(ch)
+	if err := actor.sendEvent(event); err != nil {
+		// The target actor is closing or its mailbox is full; the event is
+		// explicitly dropped at this boundary instead of panicking.
+		_ = err
+	}
 }
 
 // PopMessage used to pop message from messages queue, return nil if queue is empty

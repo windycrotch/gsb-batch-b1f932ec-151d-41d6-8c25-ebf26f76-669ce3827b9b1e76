@@ -26,20 +26,20 @@ func (bot *ChildBot) RegisterActorActions(actionsHandler *ActionsHandler) {
 	// actionsHandler.RegisterAction("Attack", bot.attack)
 }
 
-func (bot *ChildBot) start(context *Context) error {
+func (bot *ChildBot) start(context *Context) (interface{}, error) {
 	var err error
 
 	bot.started = true
 
-	return err
+	return nil, err
 }
 
-func (bot *ChildBot) update(context *Context) error {
+func (bot *ChildBot) update(context *Context) (interface{}, error) {
 	var err error
 
 	bot.updated = true
 
-	return err
+	return nil, err
 }
 
 type TesterBot struct {
@@ -75,7 +75,7 @@ func (bot *TesterBot) after(actionName string, context *Context) {
 	}
 }
 
-func (bot *TesterBot) start(context *Context) error {
+func (bot *TesterBot) start(context *Context) (interface{}, error) {
 	var err error
 
 	bot.replenishInterval = 2
@@ -102,10 +102,10 @@ func (bot *TesterBot) start(context *Context) error {
 	err = bot.tester.manager.RegisterChildActor(bot, childBot)
 	expect.Expect(err.Error()).To.Equal("actor already registered")
 
-	return err
+	return nil, err
 }
 
-func (bot *TesterBot) update(context *Context) error {
+func (bot *TesterBot) update(context *Context) (interface{}, error) {
 	var err error
 
 	dt := context.ParamsFloat64("dt", 0)
@@ -120,21 +120,21 @@ func (bot *TesterBot) update(context *Context) error {
 	expect.Expect(context.PropertyBool("dirty")).To.Equal(false)
 	context.SetProperty("dirty", true)
 
-	return err
+	return nil, err
 }
 
-func (bot *TesterBot) attack(context *Context) error {
+func (bot *TesterBot) attack(context *Context) (interface{}, error) {
 	var err error
 
 	if bot.energy <= 0 {
 		err = fmt.Errorf("not enough energy")
 
-		return err
+		return nil, err
 	}
 
 	bot.energy--
 
-	return err
+	return nil, err
 }
 
 type Tester struct {
@@ -174,10 +174,10 @@ func (tester *Tester) RegistorActions() {
 	expect.Expect(bot.dirty).To.Equal(true)
 	expect.Expect(bot.energy).To.Equal(2)
 
-	err = tester.manager.Request(bot.GetActorIdentifier(), "attack", helpers.H{})
+	_, err = tester.manager.Request(bot.GetActorIdentifier(), "attack", helpers.H{})
 	expect.Expect(err.Error()).To.Equal("no action found")
 
-	err = tester.manager.Request(bot.GetActorIdentifier(), "Attack", helpers.H{})
+	_, err = tester.manager.Request(bot.GetActorIdentifier(), "Attack", helpers.H{})
 	expect.Expect(bot.energy).To.Equal(1)
 }
 

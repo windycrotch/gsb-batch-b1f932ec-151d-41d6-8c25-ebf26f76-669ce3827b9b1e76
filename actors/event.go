@@ -20,7 +20,11 @@ func makeEvent(actorIdentifier string, eventName string, params map[string]inter
 	return event
 }
 
-// dispatch used to send event to channel without blocking. if channel's buffer is full, error response will be returned
+// dispatch used to send event to channel without blocking. if channel's
+// buffer is full, error response will be returned.
+//
+// Deprecated: prefer Actor.sendEvent which is lifecycle aware and rejects
+// events after the actor has started shutting down.
 func (event *event) dispatch(ch chan event) {
 	select {
 	case ch <- *event:
@@ -30,17 +34,24 @@ func (event *event) dispatch(ch chan event) {
 }
 
 func (event *event) ack(result interface{}) {
-	if event.resCh != nil {
-		response := makeResponse(0, "success", result)
-
-		event.resCh <- *response
-	}
+	event.reply(makeResponse(0, "success", result))
 }
 
 func (event *event) nak(message string) {
-	if event.resCh != nil {
-		response := makeResponse(1, message, nil)
+	event.reply(makeResponse(1, message, nil))
+}
 
-		event.resCh <- *response
+// reply delivers exactly one response. Request channels are created with a
+// buffer of one, so the send never blocks the serial actor loop; the select
+// fallback additionally guarantees a misconfigured/uncollected reply can
+// never stall event processing.
+func (event *event) reply(response *Response) {
+	if event.resCh == nil {
+		return
+	}
+
+	select {
+	case event.resCh <- *response:
+	default:
 	}
 }

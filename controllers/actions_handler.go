@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/json"
+	"fmt"
 	"runtime/debug"
 
 	socketio "github.com/googollee/go-socket.io"
@@ -148,9 +149,9 @@ func (handler *ActionsHandler) execute(actionName string, conn socketio.Conn, me
 			logger.Debug("%v", r)
 			debug.PrintStack()
 
-			result := makeResult()
+			result = makeResult()
 
-			result.Set(nil, StatusInternalServerError, r.(error))
+			result.Set(nil, StatusInternalServerError, fmt.Errorf("%v", r))
 		}
 	}()
 
@@ -164,7 +165,9 @@ func (handler *ActionsHandler) execute(actionName string, conn socketio.Conn, me
 	if context.result == nil {
 		action := handler.actions[actionName]
 
-		action(context)
+		if action != nil {
+			action(context)
+		}
 
 		if context.result == nil {
 			context.SetSuccessResult(nil)
