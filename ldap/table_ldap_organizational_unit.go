@@ -207,66 +207,39 @@ func listOrganizationalUnits(ctx context.Context, d *plugin.QueryData, _ *plugin
 		}
 	}
 
-	var searchReq *ldap.SearchRequest
-	paging := ldap.NewControlPaging(pageSize)
-
-	for {
-		// If no attributes are passed in, search request will get all of them
-		if attributes != nil {
-			searchReq = ldap.NewSearchRequest(baseDN, ldap.ScopeWholeSubtree, 0, 0, 0, false, filter, attributes, []ldap.Control{paging})
-		} else {
-			searchReq = ldap.NewSearchRequest(baseDN, ldap.ScopeWholeSubtree, 0, 0, 0, false, filter, []string{}, []ldap.Control{paging})
+	// listEntries owns the paging loop: fresh paging state per query, session
+	// rebuild + page retry on connection loss, and prompt stop on cancellation.
+	err := listEntries(ctx, d.ConnectionCache, &ldapConfig, baseDN, filter, attributes, pageSize, func(entry *ldap.Entry) bool {
+		row := organizationalUnitRow{
+			Dn:          entry.DN,
+			BaseDn:      baseDN,
+			Ou:          entry.GetAttributeValue("ou"),
+			Description: entry.GetAttributeValue("description"),
+			ObjectClass: entry.GetAttributeValues("objectClass"),
+			ManagedBy:   entry.GetAttributeValue("managedBy"),
+			Attributes:  transformAttributes(ctx, entry.Attributes),
 		}
 
-		result, err := search(ctx, d, searchReq)
-		if err != nil {
-			logger.Error("ldap_organizational_unit.listOrganizationalUnits", "search_error", err)
-			return nil, err
+		if keyQuals["filter"] != nil {
+			row.Filter = keyQuals["filter"].GetStringValue()
 		}
 
-		for _, entry := range result.Entries {
-			row := organizationalUnitRow{
-				Dn:          entry.DN,
-				BaseDn:      *ldapConfig.BaseDN,
-				Ou:          entry.GetAttributeValue("ou"),
-				Description: entry.GetAttributeValue("description"),
-				ObjectClass: entry.GetAttributeValues("objectClass"),
-				ManagedBy:   entry.GetAttributeValue("managedBy"),
-				Attributes:  transformAttributes(ctx, entry.Attributes),
-			}
-
-			if keyQuals["filter"] != nil {
-				row.Filter = keyQuals["filter"].GetStringValue()
-			}
-
-			// Populate Time fields
-			if !time.Time.IsZero(*convertToTimestamp(ctx, entry.GetAttributeValue("whenCreated"))) {
-				row.WhenCreated = convertToTimestamp(ctx, entry.GetAttributeValue("whenCreated"))
-			}
-			if !time.Time.IsZero(*convertToTimestamp(ctx, entry.GetAttributeValue("whenChanged"))) {
-				row.WhenChanged = convertToTimestamp(ctx, entry.GetAttributeValue("whenChanged"))
-			}
-
-			d.StreamListItem(ctx, row)
-
-			// Check if context has been cancelled or if the limit has been hit (if specified)
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		// Populate Time fields
+		if !time.Time.IsZero(*convertToTimestamp(ctx, entry.GetAttributeValue("whenCreated"))) {
+			row.WhenCreated = convertToTimestamp(ctx, entry.GetAttributeValue("whenCreated"))
+		}
+		if !time.Time.IsZero(*convertToTimestamp(ctx, entry.GetAttributeValue("whenChanged"))) {
+			row.WhenChanged = convertToTimestamp(ctx, entry.GetAttributeValue("whenChanged"))
 		}
 
-		// If the result control does not have paging or if the paging control does not
-		// have a next page cookie exit from the loop
-		resultCtrl := ldap.FindControl(result.Controls, paging.GetControlType())
-		if resultCtrl == nil {
-			break
-		}
-		if pagingCtrl, ok := resultCtrl.(*ldap.ControlPaging); ok {
-			if len(pagingCtrl.Cookie) == 0 {
-				break
-			}
-			paging.SetCookie(pagingCtrl.Cookie)
-		}
+		d.StreamListItem(ctx, row)
+
+		// Stop if the context has been cancelled or if the limit has been hit (if specified)
+		return d.RowsRemaining(ctx) != 0
+	})
+	if err != nil {
+		logger.Error("ldap_organizational_unit.listOrganizationalUnits", "search_error", err)
+		return nil, err
 	}
 
 	return nil, nil

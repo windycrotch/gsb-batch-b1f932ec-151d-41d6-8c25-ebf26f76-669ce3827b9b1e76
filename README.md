@@ -69,6 +69,22 @@ steampipe query
 > .inspect ldap
 ```
 
+### Testing
+
+The plugin ships with a local LDAP directory simulator (`ldap/ldaptest`) so
+the resilience behavior can be verified without a real enterprise directory:
+
+```
+make test    # reconnect/paging/cancellation/concurrency/perf tests
+make bench   # full-list benchmark against the simulated directory
+```
+
+The suite covers: automatic session rebuild + page retry when the directory
+drops the connection, independent paging state per query, prompt return on
+cancellation/LIMIT, isolation of concurrent queries, and the performance
+budget (20 full scans of 5 pages x 1000 entries, P95 <= 800ms, session
+rebuilds bounded by the number of injected failures).
+
 Further reading:
 
 - [Writing plugins](https://steampipe.io/docs/develop/writing-plugins)

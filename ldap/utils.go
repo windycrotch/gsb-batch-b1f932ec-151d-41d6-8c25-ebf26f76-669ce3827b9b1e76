@@ -2,8 +2,6 @@ package ldap
 
 import (
 	"context"
-	"crypto/tls"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -31,113 +29,6 @@ const FilterTimestampFormat = "20060102150405.000Z"
 
 // Disabled User Filter
 const DisabledUserFilter = "(userAccountControl:1.2.840.113556.1.4.803:=2)"
-
-func connect(ctx context.Context, d *plugin.QueryData) (*ldap.Conn, error) {
-
-	// Load connection from cache
-	cacheKey := "ldap"
-	if cachedData, ok := d.ConnectionCache.Get(ctx, cacheKey); ok {
-		return cachedData.(*ldap.Conn), nil
-	}
-
-	var username, password, host, port, baseDN string
-	tlsRequired := false
-	tlsInsecureSkipVerify := true
-
-	ldapConfig := GetConfig(d.Connection)
-	if ldapConfig.Username != nil {
-		username = *ldapConfig.Username
-	}
-	if ldapConfig.Password != nil {
-		password = *ldapConfig.Password
-	}
-	if ldapConfig.Host != nil {
-		host = *ldapConfig.Host
-	}
-	if ldapConfig.Port != nil {
-		port = *ldapConfig.Port
-	}
-	if ldapConfig.TLSRequired != nil {
-		tlsRequired = *ldapConfig.TLSRequired
-	}
-	if ldapConfig.BaseDN != nil {
-		baseDN = *ldapConfig.BaseDN
-	}
-
-	// Check for all required config args
-	if username == "" {
-		return nil, errors.New("'username' must be set in the connection configuration. Edit your connection configuration file and then restart Steampipe")
-	}
-	if password == "" {
-		return nil, errors.New("'password' must be set in the connection configuration. Edit your connection configuration file and then restart Steampipe")
-	}
-	if host == "" {
-		return nil, errors.New("'host' must be set in the connection configuration. Edit your connection configuration file and then restart Steampipe")
-	}
-	if port == "" {
-		return nil, errors.New("'port' must be set in the connection configuration. Edit your connection configuration file and then restart Steampipe")
-	}
-	if baseDN == "" {
-		return nil, errors.New("'base_dn' must be set in the connection configuration. Edit your connection configuration file and then restart Steampipe")
-	}
-
-	var ldapConn *ldap.Conn
-	var connErr error
-
-	if tlsRequired {
-		ldapURL := fmt.Sprintf("ldaps://%s:%s", host, port)
-		ldapConn, connErr = ldap.DialURL(ldapURL, ldap.DialWithTLSConfig(&tls.Config{InsecureSkipVerify: tlsInsecureSkipVerify}))
-	} else {
-		ldapURL := fmt.Sprintf("ldap://%s:%s", host, port)
-		ldapConn, connErr = ldap.DialURL(ldapURL)
-	}
-
-	if connErr != nil {
-		return nil, connErr
-	}
-
-	if err := ldapConn.Bind(username, password); err != nil {
-		return nil, err
-	}
-
-	// Save to cache
-	// TODO: Use SetWithTTL once we know what default timeout is
-	_ = d.ConnectionCache.Set(ctx, cacheKey, ldapConn)
-
-	return ldapConn, nil
-}
-
-func reconnect(ctx context.Context, d *plugin.QueryData) (*ldap.Conn, error) {
-	d.ConnectionCache.Delete(ctx, "ldap")
-	conn, err := connect(ctx, d)
-	if err != nil {
-		plugin.Logger(ctx).Error("ldap_utils.reconnect", "reconnect_error", err)
-		return nil, err
-	}
-	return conn, nil
-}
-
-func search(ctx context.Context, d *plugin.QueryData, searchReq *ldap.SearchRequest) (*ldap.SearchResult, error) {
-	conn, err := connect(ctx, d)
-	if err != nil {
-		plugin.Logger(ctx).Error("ldap_utils.search", "connection_error", err)
-		return nil, err
-	}
-	searchResult, e := conn.Search(searchReq)
-	if e != nil && ldap.IsErrorWithCode(e, 200) {
-		plugin.Logger(ctx).Info("LDAP Connection closed, trying to reconnect...")
-		conn, err := reconnect(ctx, d)
-		if err != nil {
-			return nil, err
-		}
-		searchResult, err := conn.Search(searchReq)
-		if err != nil {
-			return nil, err
-		}
-		return searchResult, nil
-	}
-	return searchResult, nil
-}
 
 func generateFilterString(d *plugin.QueryData, objectFilter string) string {
 	var andClauses strings.Builder
