@@ -72,17 +72,17 @@ func runJammingAnalyze(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	timeline, err := resolveJammingTimeline()
-	if err != nil {
-		return err
-	}
-
-	findings := jamming.Analyze(timeline, jamming.Options{
+	options := jamming.Options{
 		SlotSaturationThreshold:      jammingSlotThreshold,
 		LiquiditySaturationThreshold: jammingLiquidityThreshold,
 		MinSustainedSamples:          jammingMinSustained,
 		EmitObserved:                 jammingEmitObserved,
-	})
+	}
+
+	findings, snapshotCount, err := resolveJammingFindings(options)
+	if err != nil {
+		return err
+	}
 
 	fullScore := report.JammingScore(findings)
 	fullRating := report.JammingRating(findings)
@@ -93,11 +93,11 @@ func runJammingAnalyze(cmd *cobra.Command, args []string) error {
 	minThreshold, _ := scanner.ParseSeverity(jammingMinSeverity)
 	filtered := filterJammingFindings(findings, minThreshold)
 	hasFailure := hasJammingFindingsAtOrAbove(findings, failThreshold)
-	if len(timeline.Snapshots) < jammingMinSustained && !jammingEmitObserved && !jammingQuiet {
+	if snapshotCount < jammingMinSustained && !jammingEmitObserved && !jammingQuiet {
 		fmt.Fprintf(
 			os.Stderr,
 			"  ⚠  collected %d snapshot(s); sustained findings require at least %d samples. Use --record or --emit-observed for single-snapshot visibility.\n",
-			len(timeline.Snapshots),
+			snapshotCount,
 			jammingMinSustained,
 		)
 	}
@@ -162,16 +162,20 @@ func validateJammingAnalyzeFlags() error {
 	return nil
 }
 
-func resolveJammingTimeline() (jamming.Timeline, error) {
+// resolveJammingFindings produces the findings and the number of sampling
+// points they reflect. For a file timeline the analysis streams the file
+// without materializing it; live/recorded paths analyze the snapshots they
+// already hold.
+func resolveJammingFindings(options jamming.Options) ([]jamming.Finding, int, error) {
 	if jammingFromFile != "" {
-		timeline, err := jamming.LoadTimeline(jammingFromFile)
+		findings, sampleCount, err := jamming.AnalyzeFile(jammingFromFile, options)
 		if err != nil {
-			return jamming.Timeline{}, err
+			return nil, 0, err
 		}
-		if len(timeline.Snapshots) == 0 {
-			return jamming.Timeline{}, fmt.Errorf("timeline %s has no snapshots", jammingFromFile)
+		if sampleCount == 0 {
+			return nil, 0, fmt.Errorf("timeline %s has no snapshots", jammingFromFile)
 		}
-		return timeline, nil
+		return findings, sampleCount, nil
 	}
 
 	certPath := jammingTLSCertPath
@@ -179,7 +183,7 @@ func resolveJammingTimeline() (jamming.Timeline, error) {
 	if certPath == "" || macPath == "" {
 		paths, err := lndpath.Detect(jammingLndDir, "")
 		if err != nil {
-			return jamming.Timeline{}, fmt.Errorf("detecting LND paths: %w", err)
+			return nil, 0, fmt.Errorf("detecting LND paths: %w", err)
 		}
 		if certPath == "" {
 			certPath = paths.TLSCert
@@ -189,38 +193,39 @@ func resolveJammingTimeline() (jamming.Timeline, error) {
 		}
 	}
 	if certPath == "" {
-		return jamming.Timeline{}, fmt.Errorf("no TLS cert found; set --tlscert or --lnddir")
+		return nil, 0, fmt.Errorf("no TLS cert found; set --tlscert or --lnddir")
 	}
 	if macPath == "" {
-		return jamming.Timeline{}, fmt.Errorf("no macaroon found; set --macaroon or --lnddir")
+		return nil, 0, fmt.Errorf("no macaroon found; set --macaroon or --lnddir")
 	}
 
 	client, err := lngrpc.Connect(jammingConnectAddr, certPath, macPath)
 	if err != nil {
-		return jamming.Timeline{}, fmt.Errorf("connecting to LND for jamming analysis: %w", err)
+		return nil, 0, fmt.Errorf("connecting to LND for jamming analysis: %w", err)
 	}
 	defer client.Close()
 
 	snapshot, err := jamming.RecordSnapshot(client, time.Now().UTC())
 	if err != nil {
-		return jamming.Timeline{}, err
+		return nil, 0, err
 	}
 
 	if jammingRecordPath != "" {
 		if err := jamming.AppendSnapshot(jammingRecordPath, snapshot); err != nil {
-			return jamming.Timeline{}, err
+			return nil, 0, err
 		}
-		timeline, err := jamming.LoadTimeline(jammingRecordPath)
+		findings, sampleCount, err := jamming.AnalyzeFile(jammingRecordPath, options)
 		if err != nil {
-			return jamming.Timeline{}, err
+			return nil, 0, err
 		}
-		if len(timeline.Snapshots) == 0 {
-			return jamming.Timeline{}, fmt.Errorf("timeline %s has no snapshots", jammingRecordPath)
+		if sampleCount == 0 {
+			return nil, 0, fmt.Errorf("timeline %s has no snapshots", jammingRecordPath)
 		}
-		return timeline, nil
+		return findings, sampleCount, nil
 	}
 
-	return jamming.Timeline{Snapshots: []jamming.Snapshot{snapshot}}, nil
+	timeline := jamming.Timeline{Snapshots: []jamming.Snapshot{snapshot}}
+	return jamming.Analyze(timeline, options), 1, nil
 }
 
 func filterJammingFindings(findings []jamming.Finding, minSeverity scanner.Severity) []jamming.Finding {

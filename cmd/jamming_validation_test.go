@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/0xciph3r/lnaudit/pkg/jamming"
 )
 
 func resetJammingFlagsForTest() {
@@ -91,7 +93,7 @@ func TestResolveJammingTimeline_RejectsEmptyTimelineFile(t *testing.T) {
 	}
 
 	jammingFromFile = path
-	_, err := resolveJammingTimeline()
+	_, _, err := resolveJammingFindings(jamming.DefaultOptions())
 	if err == nil {
 		t.Fatal("expected empty timeline file to error")
 	}

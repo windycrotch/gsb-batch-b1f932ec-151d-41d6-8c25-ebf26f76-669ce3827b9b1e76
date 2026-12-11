@@ -198,6 +198,127 @@ func TestAnalyze_ChannelAbsenceBreaksStreak(t *testing.T) {
 	}
 }
 
+func TestAnalyze_ChannelMissingAtSampledPointBreaksStreak(t *testing.T) {
+	// The middle snapshot is a full sampling point, but this particular
+	// channel is absent from it. The two surrounding segments must not be
+	// spliced into one three-sample window.
+	timeline := Timeline{
+		Snapshots: []Snapshot{
+			{Timestamp: mustTime(t, "2026-02-06T00:00:00Z"), Channels: []ChannelSample{
+				{ChanID: 9501, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30},
+				{ChanID: 9502, CapacitySat: 1_000_000, PendingHTLCCount: 1, PendingHTLCValueSat: 1_000, RemoteMaxHTLCs: 30},
+			}},
+			{Timestamp: mustTime(t, "2026-02-06T00:01:00Z"), Channels: []ChannelSample{
+				{ChanID: 9502, CapacitySat: 1_000_000, PendingHTLCCount: 1, PendingHTLCValueSat: 1_000, RemoteMaxHTLCs: 30},
+			}},
+			{Timestamp: mustTime(t, "2026-02-06T00:02:00Z"), Channels: []ChannelSample{
+				{ChanID: 9501, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30},
+				{ChanID: 9502, CapacitySat: 1_000_000, PendingHTLCCount: 1, PendingHTLCValueSat: 1_000, RemoteMaxHTLCs: 30},
+			}},
+		},
+	}
+
+	findings := Analyze(timeline, Options{MinSustainedSamples: 3})
+	if hasHighOrAbove(findings) {
+		t.Fatalf("channel absent at a sampled point must break its streak: %+v", findings)
+	}
+
+	// Two consecutive present samples still sustain a finding.
+	later := Timeline{
+		Snapshots: []Snapshot{
+			timeline.Snapshots[0],
+			timeline.Snapshots[1],
+			timeline.Snapshots[2],
+			{Timestamp: mustTime(t, "2026-02-06T00:03:00Z"), Channels: []ChannelSample{
+				{ChanID: 9501, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30},
+			}},
+		},
+	}
+	findings = Analyze(later, Options{MinSustainedSamples: 2})
+	if !hasClassHighOrAbove(findings, ClassSlotPressure) {
+		t.Fatalf("consecutive present samples should sustain a finding: %+v", findings)
+	}
+}
+
+func TestAnalyze_DuplicateSnapshotTimestampCountsOnce(t *testing.T) {
+	// Three copies of the same timestamp, each showing one elevated sample.
+	// They must be treated as a single sample and therefore not satisfy a
+	// three-sample sustained window.
+	one := Snapshot{
+		Timestamp: mustTime(t, "2026-02-07T00:00:00Z"),
+		Channels: []ChannelSample{
+			{ChanID: 9601, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30},
+		},
+	}
+	timeline := Timeline{Snapshots: []Snapshot{one, one, one}}
+
+	findings := Analyze(timeline, Options{MinSustainedSamples: 3, EmitObserved: true})
+	if hasHighOrAbove(findings) {
+		t.Fatalf("duplicate timestamps must count once: %+v", findings)
+	}
+	if len(findings) != 1 {
+		t.Fatalf("findings = %d, want a single observed finding: %+v", len(findings), findings)
+	}
+	if findings[0].Confidence != ConfidenceObserved {
+		t.Fatalf("confidence = %q, want observed", findings[0].Confidence)
+	}
+	if count, ok := findings[0].Evidence["sample_count"].(int); !ok || count != 1 {
+		t.Fatalf("sample_count = %v, want 1", findings[0].Evidence["sample_count"])
+	}
+}
+
+func TestAnalyze_DuplicateTimestampMergesDifferentChannels(t *testing.T) {
+	// Two collectors recorded the same instant, each seeing a different
+	// channel. Both channels must remain analyzable from that one sample.
+	timeline := Timeline{
+		Snapshots: []Snapshot{
+			{Timestamp: mustTime(t, "2026-02-08T00:00:00Z"), Channels: []ChannelSample{
+				{ChanID: 9701, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30},
+			}},
+			{Timestamp: mustTime(t, "2026-02-08T00:00:00Z"), Channels: []ChannelSample{
+				{ChanID: 9702, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30},
+			}},
+		},
+	}
+
+	findings := Analyze(timeline, Options{MinSustainedSamples: 2, EmitObserved: true})
+	channels := make(map[uint64]bool)
+	for _, finding := range findings {
+		channels[finding.ChannelID] = true
+	}
+	if !channels[9701] || !channels[9702] {
+		t.Fatalf("merged sample should retain both channels: %+v", findings)
+	}
+	if hasHighOrAbove(findings) {
+		t.Fatalf("a single merged sample cannot be sustained: %+v", findings)
+	}
+}
+
+func TestAnalyze_UnsortedTimelineIsOrdered(t *testing.T) {
+	// Same timeline in two orders must produce identical findings.
+	snapshots := []Snapshot{
+		{Timestamp: mustTime(t, "2026-02-09T00:00:00Z"), Channels: []ChannelSample{{ChanID: 9801, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30}}},
+		{Timestamp: mustTime(t, "2026-02-09T00:01:00Z"), Channels: []ChannelSample{{ChanID: 9801, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30}}},
+		{Timestamp: mustTime(t, "2026-02-09T00:02:00Z"), Channels: []ChannelSample{{ChanID: 9801, CapacitySat: 1_000_000, PendingHTLCCount: 24, PendingHTLCValueSat: 20_000, RemoteMaxHTLCs: 30}}},
+	}
+	reversed := []Snapshot{snapshots[2], snapshots[1], snapshots[0]}
+
+	forward := Analyze(Timeline{Snapshots: snapshots}, DefaultOptions())
+	backward := Analyze(Timeline{Snapshots: reversed}, DefaultOptions())
+	if !reflect.DeepEqual(forward, backward) {
+		t.Fatalf("order-dependent findings\nforward=%+v\nbackward=%+v", forward, backward)
+	}
+}
+
+func TestAnalyzeOrdered_MatchesAnalyze(t *testing.T) {
+	timeline := loadFixtureTimeline(t, "sustained_corroborated_jam.json")
+	fromTimeline := Analyze(timeline, DefaultOptions())
+	fromOrdered := AnalyzeOrdered(timeline.Snapshots, DefaultOptions())
+	if !reflect.DeepEqual(fromTimeline, fromOrdered) {
+		t.Fatalf("AnalyzeOrdered diverged from Analyze\nAnalyze=%+v\nAnalyzeOrdered=%+v", fromTimeline, fromOrdered)
+	}
+}
+
 func TestAnalyze_UnknownRemoteMaxDoesNotEscalateToHigh(t *testing.T) {
 	timeline := Timeline{
 		Snapshots: []Snapshot{

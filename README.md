@@ -259,6 +259,40 @@ lnaudit jamming analyze \
   - `corroborated`: sustained across multiple metric families
 - **Evidence payload** includes metric, measured value, threshold, sample count, and confidence for explainability.
 
+### Timeline durability and analysis semantics
+
+Timeline recording is safe to run from overlapping schedulers (for example a cron job
+and a manual run at the same time):
+
+- **Atomic appends.** Each `--record` appends by rewriting the timeline to a
+  temporary file and renaming it into place, while holding a per-timeline advisory
+  lock. Concurrent collectors each keep every snapshot exactly once, and no reader
+  ever observes a half-written JSON document.
+- **Crash recovery.** If a collector is killed mid-append, the file holds either
+  the previous complete timeline or the complete new one. If an older writer left
+  an unparsable tail, the next append recovers every complete snapshot, preserves
+  the damaged bytes in `<timeline>.corrupt`, and continues appending instead of
+  failing.
+- **Owner-only permissions.** The timeline file is created and kept as `0600`.
+
+Analysis applies the same rules to every input:
+
+- **Duplicate timestamps count once.** Snapshots recorded at the same instant are
+  merged into a single sampling point, so repeated collection cannot inflate a
+  "sustained" verdict.
+- **Absence breaks a streak.** If a channel is missing from an intermediate
+  sampling point, that point interrupts its consecutive window; separate segments
+  are never spliced together.
+- **Deterministic output.** Re-analyzing the same timeline produces byte-identical
+  JSON and SARIF.
+- **Bounded cost.** Analysis streams the timeline rather than materializing it, so
+  a 5000-snapshot x 200-channel file stays well inside the P95 <= 800 ms and
+  256 MB budgets and memory use tracks the number of distinct channels, not the
+  number of samples.
+
+`--record` never silently drops a snapshot: an append failure is reported with a
+readable error and a non-zero exit status.
+
 ### What Each Scan Mode Covers
 
 | Mode | Source | Checks |
