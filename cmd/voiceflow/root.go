@@ -9,7 +9,9 @@ import (
 	"io/ioutil"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -133,6 +135,26 @@ func run(cmd *cobra.Command, args []string) error {
 		Handler: loggingMiddleware(mux),
 	}
 
+	// 优雅关停：收到信号后先停止接收新连接/新会话，再在 5 秒内排空在途任务。
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		<-ctx.Done()
+
+		logger.Info("收到关停信号，开始排空在途任务")
+
+		// 停止 HTTP 接收；WebSocket 连接由 Server 管理。
+		httpCtx, httpCancel := context.WithTimeout(context.Background(), serverpkg.DefaultShutdownDrainTimeout)
+		defer httpCancel()
+		_ = srv.Shutdown(httpCtx)
+
+		// 收敛所有连接上的未完成转写与存储任务，最多等待 5 秒。
+		wsServer.Shutdown(serverpkg.DefaultShutdownDrainTimeout)
+		logger.Info("关停完成")
+	}()
+
 	// Start server
 	logger.InfoContext(ctx, "Server starting", "address", srv.Addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -140,6 +162,7 @@ func run(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("server error: %w", err)
 	}
 
+	<-shutdownDone
 	return nil
 }
 

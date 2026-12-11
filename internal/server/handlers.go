@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -24,7 +25,7 @@ var (
 	storageService storage.Service
 )
 
-// 初始化服务实例
+// InitServices 初始化服务实例。
 func InitServices() {
 	cfg, err := config.GetConfig()
 	if err != nil {
@@ -39,102 +40,205 @@ func InitServices() {
 	storageService = storage.NewService()
 }
 
-// 修改消息结构
+// currentServices 返回当前服务快照。
+func currentServices() services {
+	serviceLock.RLock()
+	defer serviceLock.RUnlock()
+	return services{stt: sttService, tts: ttsService, storage: storageService}
+}
+
+// TextMessage 文本消息结构
 type TextMessage struct {
 	Text       string `json:"text"`
 	RequireTTS bool   `json:"require_tts"`
 }
 
+// controlEnvelope 解析文本消息中的控制字段。
+// 兼容两类字段名：session_id / session。
+type controlEnvelope struct {
+	Type       string `json:"type"`
+	SessionID  string `json:"session_id"`
+	Session    string `json:"session"`
+	SessionRaw string `json:"sessionId"`
+	OneShot    bool   `json:"one_shot"`
+
+	Text       string `json:"text"`
+	RequireTTS bool   `json:"require_tts"`
+}
+
+func (c controlEnvelope) sessionID() string {
+	switch {
+	case c.SessionID != "":
+		return c.SessionID
+	case c.Session != "":
+		return c.Session
+	default:
+		return c.SessionRaw
+	}
+}
+
 func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 	ws, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		logger.Error("WebSocket upgrade error: %v", err)
+		logger.Errorf("WebSocket upgrade error: %v", err)
 		return
 	}
-	defer ws.Close()
 
-	// 创建会话管理器
-	sessionManager := NewSessionManager()
+	conn := newConnection(s.shutdownCtx, ws)
+	if !s.track(conn) {
+		logger.Warn("服务正在关停，拒绝新的 WebSocket 连接")
+		conn.close()
+		return
+	}
 
+	// 读循环只有这一个 goroutine，因此同一连接内的开始/追加/结束严格按到达顺序处理。
+	defer func() {
+		// 连接断开：先取消在途任务（防止新的写），再释放缓存、关闭连接，最后等待任务收敛。
+		conn.cancelTasks()
+		conn.sm.ReleaseAll()
+		conn.close()
+		conn.waitTasks()
+		s.untrack(conn)
+	}()
+
+	// 保证每个连接只有一次读取循环，避免并发读。
 	for {
 		mt, data, err := ws.ReadMessage()
 		if err != nil {
-			if websocket.IsCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
-				logger.Info("WebSocket connection closed normally")
+			if websocket.IsCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) ||
+				websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				logger.Info("WebSocket connection closed")
 			} else {
 				logger.Error("WebSocket read error", "error", err)
 			}
-			break
+			return
 		}
 
 		switch mt {
 		case websocket.TextMessage:
-			var msg map[string]interface{}
-			if err := json.Unmarshal(data, &msg); err != nil {
-				logger.Error("解析消息失败", "error", err)
-				continue
-			}
-
-			// 检查是否是音频相关的控制消息
-			if msgType, ok := msg["type"].(string); ok {
-				switch msgType {
-				case "audio_start":
-					sessionID, _ := msg["session_id"].(string)
-					sessionManager.StartSession(sessionID)
-				case "audio_end":
-					sessionID, _ := msg["session_id"].(string)
-					if err := sessionManager.EndSession(sessionID, ws); err != nil {
-						logger.Error("处理会话结束失败", "error", err)
-					}
-				}
-			} else {
-				// 处理普通文本消息
-				text, _ := msg["text"].(string)
-				requireTTS, _ := msg["require_tts"].(bool)
-
-				if requireTTS {
-					// 调用 TTS 服务
-					audio, err := ttsService.Synthesize(text)
-					if err != nil {
-						logger.Error("语音合成失败", "error", err)
-						continue
-					}
-
-					// 存储音频文件
-					audioURL, err := storageService.StoreAudio(audio)
-					if err != nil {
-						logger.Error("存储音频失败", "error", err)
-						continue
-					}
-
-					// 发送响应给客户端
-					response := map[string]interface{}{
-						"type":      "tts_complete",
-						"text":      text,
-						"audio_url": audioURL,
-					}
-
-					if err := ws.WriteJSON(response); err != nil {
-						logger.Error("发送响应失败", "error", err)
-					}
-				}
-			}
-
+			s.handleTextFrame(conn, data)
 		case websocket.BinaryMessage:
-			currentSession := sessionManager.GetCurrentSession()
-			if currentSession == "" {
-				logger.Error("收到二进制数据但没有活动会话")
-				continue
-			}
-
-			if err := sessionManager.AppendAudioData(currentSession, data); err != nil {
-				logger.Error("追加音频数据失败", "error", err)
-			}
+			s.handleBinaryFrame(conn, data)
 		}
 	}
 }
 
-// 配置更新处理函数
+// handleTextFrame 处理文本帧：控制消息（audio_start/audio_end/audio_metadata）或普通文本。
+func (s *Server) handleTextFrame(conn *connection, data []byte) {
+	var msg controlEnvelope
+	if err := json.Unmarshal(data, &msg); err != nil {
+		logger.Error("解析消息失败", "error", err)
+		return
+	}
+
+	switch msg.Type {
+	case "audio_start":
+		sid := msg.sessionID()
+		if s.isDraining() {
+			conn.sendJSON(map[string]interface{}{
+				"type":       "session_error",
+				"session_id": sid,
+				"error":      "server shutting down",
+			})
+			return
+		}
+		if _, err := conn.sm.StartSessionWithMode(sid, msg.OneShot); err != nil {
+			logger.Error("开始会话失败", "error", err)
+			conn.sendJSON(map[string]interface{}{
+				"type":       "session_error",
+				"session_id": sid,
+				"error":      err.Error(),
+			})
+		}
+	case "audio_metadata":
+		// 客户端在二进制帧前发送的元数据，用于显式路由。
+		if sid := msg.sessionID(); sid != "" {
+			if s.isDraining() {
+				return
+			}
+			if err := conn.sm.RouteAudio(sid); err != nil {
+				logger.Error("设置音频路由失败", "error", err)
+			}
+		}
+	case "audio_end":
+		sid := msg.sessionID()
+		s.handleAudioEnd(conn, sid, msg.OneShot)
+	default:
+		if msg.Type != "" {
+			logger.Warnf("未知的消息类型: %s", msg.Type)
+			return
+		}
+		// 普通文本消息（TTS）
+		if msg.Text != "" || msg.RequireTTS {
+			s.handleTextMessage(conn, TextMessage{Text: msg.Text, RequireTTS: msg.RequireTTS})
+		}
+	}
+}
+
+// handleBinaryFrame 把二进制音频追加到该连接上正确的会话。
+func (s *Server) handleBinaryFrame(conn *connection, data []byte) {
+	if err := conn.sm.AppendToCurrent(data); err != nil {
+		logger.Warnf("丢弃无法归属的二进制音频: %v", err)
+	}
+}
+
+// handleAudioEnd 是唯一的会话结束入口：原子 detach 后建立且仅建立一个收尾任务。
+func (s *Server) handleAudioEnd(conn *connection, sessionID string, oneShot bool) {
+	if sessionID == "" {
+		// 与旧行为一致：缺少 session_id 的结束信号无法定位会话，直接忽略。
+		return
+	}
+
+	audio, ok, sessionOneShot := conn.sm.EndSessionWithMode(sessionID)
+	if !ok {
+		// 重复 end 或未知会话：不产生第二份存储/第二条完成消息。
+		logger.Debugf("忽略重复或未知的结束信号: %s", sessionID)
+		return
+	}
+
+	s.endSessionTask(conn, sessionID, audio, oneShot || sessionOneShot)
+}
+
+// handleTextMessage 处理普通文本（TTS）消息。异步执行，避免阻塞读循环。
+func (s *Server) handleTextMessage(conn *connection, msg TextMessage) {
+	if !msg.RequireTTS {
+		return
+	}
+	svc := s.services()
+	s.startTask(conn, func(ctx context.Context) {
+		audio, err := synthesizeWithContext(ctx, svc.tts, msg.Text)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			conn.sendJSONFromTask(ctx, map[string]interface{}{
+				"type":  "tts_error",
+				"error": err.Error(),
+			})
+			return
+		}
+
+		audioURL, err := storeWithContext(ctx, svc.storage, audio)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			conn.sendJSONFromTask(ctx, map[string]interface{}{
+				"type":  "tts_error",
+				"error": err.Error(),
+			})
+			return
+		}
+
+		conn.sendJSONFromTask(ctx, map[string]interface{}{
+			"type":      "tts_complete",
+			"text":      msg.Text,
+			"audio_url": audioURL,
+		})
+	})
+}
+
+// HandleConfig 配置更新处理函数
 func (s *Server) HandleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -161,9 +265,6 @@ func (s *Server) HandleConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	// 根据新的配置重新初始化服务实例
-	//initServices()
 
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("Configuration updated"))
