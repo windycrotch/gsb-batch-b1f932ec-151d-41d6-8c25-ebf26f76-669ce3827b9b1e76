@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"log/slog"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
@@ -14,10 +15,12 @@ import (
 type Handlers struct {
 	Permits *permits.PermitHandler
 	Policy  *policy.PolicyHandler
+	/* Reaper reclaims expired leases; main starts it and stops it during graceful shutdown */
+	Reaper *permits.LeaseReaper
 }
 
 /* NewHandlers wires each module: repository -> service -> handler */
-func NewHandlers(log *slog.Logger, db *gorm.DB, redisClient *redis.Client) *Handlers {
+func NewHandlers(log *slog.Logger, db *gorm.DB, redisClient *redis.Client, reaperInterval ...time.Duration) *Handlers {
 	policyRepo := policy.NewPolicyRepository(db)
 	policyService := policy.NewPolicyService(policyRepo)
 
@@ -26,8 +29,15 @@ func NewHandlers(log *slog.Logger, db *gorm.DB, redisClient *redis.Client) *Hand
 	permitRepo := permits.NewRedisRepository(redisClient)
 	permitService := permits.NewPermitService(permitRepo, policyService)
 
+	interval := permits.DefaultReaperInterval
+	if len(reaperInterval) > 0 && reaperInterval[0] > 0 {
+		interval = reaperInterval[0]
+	}
+	reaper := permits.NewLeaseReaper(permitRepo, log, interval)
+
 	return &Handlers{
 		Permits: permits.NewPermitHandler(permitService, log),
 		Policy:  policy.NewPolicyHandler(policyService, log),
+		Reaper:  reaper,
 	}
 }

@@ -92,13 +92,24 @@ func (s *permitService) Acquire(ctx context.Context, req AcquireRequest) (*Permi
 			return nil, err
 		}
 
-		/* First time full: take a waiter slot, or reject now if the waiting line is full */
+		/*
+			First time full: take a waiter slot, or reject now if the waiting line is full.
+			The token is unique to this request, so the deferred removal gives back exactly
+			this request's slot on every exit path (grant, timeout, client disconnect, shutdown).
+		*/
 		if !waiting {
-			if !s.repo.tryAddWaiter(ctx, req.Resource, resPolicy.MaxWaiters) {
+			waiterToken := uuid.NewV4().String()
+			waiterTTL := resPolicy.MaxWaitDurationValue() + waiterTTLSlack
+			if !s.repo.tryAddWaiter(ctx, req.Resource, waiterToken, resPolicy.MaxWaiters, waiterTTL) {
 				return nil, err
 			}
-			/* Runs once (guarded by waiting) when Acquire returns: success, timeout or cancel */
-			defer s.repo.removeWaiter(ctx, req.Resource)
+			/*
+				Runs once (guarded by waiting) when Acquire returns: success, timeout, cancel or
+				shutdown. A detached context on purpose: by the time the client disconnects or the
+				server drains, ctx is already cancelled, and a cancelled SREM would leave the slot
+				occupied. The unique token still makes the removal idempotent.
+			*/
+			defer s.repo.removeWaiter(context.WithoutCancel(ctx), req.Resource, waiterToken)
 			waiting = true
 		}
 

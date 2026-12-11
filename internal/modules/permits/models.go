@@ -46,7 +46,6 @@ type limitCheck struct {
 
 type ResourceUsage struct {
 	ActivePermits int
-	Waiters       int /* Checked against MaxWaiters when waiting is enabled */
 }
 
 type AcquisitionOutcome string

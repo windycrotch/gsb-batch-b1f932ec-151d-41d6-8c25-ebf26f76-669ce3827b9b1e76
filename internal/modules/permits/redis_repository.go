@@ -18,7 +18,9 @@ Keys used by the redis repository:
 
 	permit:<id>                               -> permit as JSON
 	idempotency:<product>:<idempotency key>   -> permit id
-	usage:<resource>[:<product>[:<tenant>]]   -> hash { active_permits, waiters }
+	usage:<resource>[:<product>[:<tenant>]]   -> hash { active_permits }
+	waiters:<resource>                        -> set of waiter tokens, one per waiting request
+	permit:expiry-index                       -> zset { permit id: score = expires_at in unix ms }
 
 Every check-then-write runs as a Lua script: Redis runs a script start to finish without
 running any other command in between, which is what the mutex does for the memory repository.
@@ -26,6 +28,14 @@ running any other command in between, which is what the mutex does for the memor
 permit:<id> and idempotency:... get a TTL of (expires_at + permitRetention), refreshed on renewal,
 so finished permits don't pile up forever but stay readable for a while after their lease
 (GET, repeated release, idempotent acquire retries).
+
+The expiry index lets the reaper fetch only permits whose lease is due (ZRANGEBYSCORE) instead
+of scanning every permit key on every tick. A member whose permit key has vanished is removed by
+the reaper, so the index heals itself even after a long Redis outage.
+
+The waiters set gets a TTL of the maximum wait plus a safety margin on every add: if a process
+dies mid-wait and can't run its removal, the orphaned slot still disappears on its own instead
+of filling the waiting line forever.
 */
 type redisRepository struct {
 	client *redis.Client
@@ -40,6 +50,12 @@ func NewRedisRepository(client *redis.Client) PermitRepository {
 /* How long a permit record outlives its lease in Redis */
 const permitRetention = time.Hour
 
+/* Safety margin on top of the policy's max wait when TTL-ing a waiters set */
+const waiterTTLSlack = 5 * time.Second
+
+/* How many due permits one reaper step processes, so a large backlog is reclaimed in batches */
+const reaperBatchSize = 500
+
 /* TTL for a permit's keys: until its lease ends, plus retention */
 func permitKeyTTL(p Permit, now time.Time) time.Duration {
 	return p.ExpiresAt.Sub(now) + permitRetention
@@ -49,12 +65,17 @@ func permitKey(id string) string {
 	return "permit:" + id
 }
 
+/* Shared zset indexing every active permit by its lease expiry */
+func expiryIndexKey() string {
+	return "permit:expiry-index"
+}
+
 /* Idempotency keys are only unique within a product, so the product is part of the key */
 func idempotencyRedisKey(productID, key string) string {
 	return fmt.Sprintf("idempotency:%s:%s", productID, key)
 }
 
-/* Same hierarchy as UsageKey: the resource-level key holds the global count and the waiters */
+/* Same hierarchy as UsageKey: the resource-level key holds the global count */
 func usageRedisKey(key UsageKey) string {
 	redisKey := "usage:" + key.Resource
 	if key.ProductID != "" {
@@ -67,10 +88,17 @@ func usageRedisKey(key UsageKey) string {
 	return redisKey
 }
 
+/* One waiters set per resource; tokens make a removal touch only its own request */
+func waitersRedisKey(resource string) string {
+	return "waiters:" + resource
+}
+
 /*
-KEYS[1] = idempotency key, KEYS[2] = permit key, KEYS[3..] = usage keys, one per limit check
-ARGV[1] = permit JSON, ARGV[2] = permit id, ARGV[3..#KEYS] = limits, in the same order as the usage keys,
-ARGV[#KEYS + 1] = TTL of the permit and idempotency keys, in milliseconds
+KEYS[1] = idempotency key, KEYS[2] = permit key, KEYS[3..#KEYS-1] = usage keys, one per limit check,
+KEYS[#KEYS] = expiry index
+ARGV[1] = permit JSON, ARGV[2] = permit id, ARGV[3..#KEYS-1] = limits, in the same order as the usage keys,
+ARGV[#KEYS] = TTL of the permit and idempotency keys, in milliseconds,
+ARGV[#KEYS + 1] = lease expiry as unix milliseconds (the index score)
 
 Returns {2, existing id} on a retry, {0, failed check (1-based), usage} when full, {1} when created
 */
@@ -80,19 +108,21 @@ if existingID then
 	return {2, existingID}
 end
 
-for i = 3, #KEYS do
+for i = 3, #KEYS - 1 do
 	local usage = tonumber(redis.call('HGET', KEYS[i], 'active_permits') or '0')
 	if usage >= tonumber(ARGV[i]) then
 		return {0, i - 2, usage}
 	end
 end
 
-local ttl = ARGV[#KEYS + 1]
+local ttl = ARGV[#KEYS]
 redis.call('SET', KEYS[2], ARGV[1], 'PX', ttl)
 redis.call('SET', KEYS[1], ARGV[2], 'PX', ttl)
-for i = 3, #KEYS do
+for i = 3, #KEYS - 1 do
 	redis.call('HINCRBY', KEYS[i], 'active_permits', 1)
 end
+
+redis.call('ZADD', KEYS[#KEYS], ARGV[#KEYS + 1], ARGV[2])
 
 return {1}
 `)
@@ -114,7 +144,8 @@ func (r *redisRepository) acquirePermit(ctx context.Context, permit Permit, chec
 		keys = append(keys, usageRedisKey(check.key))
 		args = append(args, check.limit)
 	}
-	args = append(args, permitKeyTTL(permit, time.Now()).Milliseconds())
+	keys = append(keys, expiryIndexKey())
+	args = append(args, permitKeyTTL(permit, time.Now()).Milliseconds(), permit.ExpiresAt.UnixMilli())
 
 	result, err := acquireScript.Run(ctx, r.client, keys, args...).Slice()
 	if err != nil {
@@ -135,7 +166,8 @@ func (r *redisRepository) acquirePermit(ctx context.Context, permit Permit, chec
 }
 
 /*
-KEYS[1] = permit key, KEYS[2..] = usage keys of the permit
+KEYS[1] = permit key, KEYS[2..#KEYS-1] = usage keys of the permit, KEYS[#KEYS] = expiry index
+ARGV[1] = permit id
 
 Returns the permit JSON after the release, nil if the permit doesn't exist.
 KEEPTTL: a plain SET would drop the key's TTL.
@@ -152,13 +184,14 @@ if permit.status ~= 'active' then
 	return data
 end
 
-for i = 2, #KEYS do
+for i = 2, #KEYS - 1 do
 	redis.call('HINCRBY', KEYS[i], 'active_permits', -1)
 end
 
 permit.status = 'released'
 data = cjson.encode(permit)
 redis.call('SET', KEYS[1], data, 'KEEPTTL')
+redis.call('ZREM', KEYS[#KEYS], ARGV[1])
 
 return data
 `)
@@ -170,7 +203,7 @@ func (r *redisRepository) removePermit(ctx context.Context, id string) (Permit, 
 		return Permit{}, err
 	}
 
-	/* Already released: success again, but the slot was freed the first time */
+	/* Already released or expired: success again, but the slot was freed the first time */
 	if permit.Status != PermitStatusActive {
 		return permit, nil
 	}
@@ -179,8 +212,9 @@ func (r *redisRepository) removePermit(ctx context.Context, id string) (Permit, 
 	for _, usageKey := range permit.usageKeys() {
 		keys = append(keys, usageRedisKey(usageKey))
 	}
+	keys = append(keys, expiryIndexKey())
 
-	data, err := releaseScript.Run(ctx, r.client, keys).Text()
+	data, err := releaseScript.Run(ctx, r.client, keys, id).Text()
 	if errors.Is(err, redis.Nil) {
 		return Permit{}, errPermitNotFound()
 	}
@@ -192,11 +226,134 @@ func (r *redisRepository) removePermit(ctx context.Context, id string) (Permit, 
 }
 
 /*
-KEYS[1] = permit key, KEYS[2] = idempotency key
-ARGV[1] = permit JSON as Go read it, ARGV[2] = renewed permit JSON, ARGV[3] = new TTL in ms
+KEYS[1] = permit key, KEYS[2..#KEYS-1] = usage keys of the permit, KEYS[#KEYS] = expiry index
+ARGV[1] = the exact permit JSON Go read before deciding it had expired, ARGV[2] = permit id
+
+Compare-and-swap, the same trick as renewScript: the permit is reclaimed only while Redis still
+holds the exact bytes Go evaluated. If a release or a renewal changed the permit in between, the
+script changes nothing and the next sweep re-reads the new state. That makes expiry mutually
+exclusive with release and renewal: one permit's counters are decremented exactly once.
+
+Returns 1 when reclaimed, 0 when the permit changed or is no longer active, false when missing.
+*/
+var expireScript = redis.NewScript(`
+local stored = redis.call('GET', KEYS[1])
+if not stored then
+	return false
+end
+
+if stored ~= ARGV[1] then
+	return 0
+end
+
+local permit = cjson.decode(stored)
+if permit.status ~= 'active' then
+	return 0
+end
+
+for i = 2, #KEYS - 1 do
+	redis.call('HINCRBY', KEYS[i], 'active_permits', -1)
+end
+
+permit.status = 'expired'
+redis.call('SET', KEYS[1], cjson.encode(permit), 'KEEPTTL')
+redis.call('ZREM', KEYS[#KEYS], ARGV[2])
+
+return 1
+`)
+
+/*
+removeExpiredPermits is the lease-recovery sweep. The expiry index hands back only permits whose
+lease is due; each candidate is re-read and re-checked in Go, then expireScript performs the
+transition atomically. A permit renewed before the sweep has a future score and is never listed;
+a permit released (or reclaimed by another instance) between the read and the script fails the
+compare-and-swap and is skipped, and an index member whose permit key has vanished is removed, so
+counters can never go negative, be freed twice, or leave a stale index entry behind.
+*/
+func (r *redisRepository) removeExpiredPermits(ctx context.Context, now time.Time) (int, error) {
+	nowMs := now.UnixMilli()
+	reclaimed := 0
+
+	for {
+		/* Only due permits, oldest first, in bounded batches */
+		ids, err := r.client.ZRangeByScore(ctx, expiryIndexKey(), &redis.ZRangeBy{
+			Min:    "-inf",
+			Max:    strconv.FormatInt(nowMs, 10),
+			Count:  reaperBatchSize,
+			Offset: 0,
+		}).Result()
+		if err != nil {
+			return reclaimed, fmt.Errorf("read expiry index: %w", err)
+		}
+		if len(ids) == 0 {
+			return reclaimed, nil
+		}
+
+		for _, id := range ids {
+			data, err := r.client.Get(ctx, permitKey(id)).Bytes()
+			if errors.Is(err, redis.Nil) {
+				/* The permit record is gone (evicted after retention) but its index entry lingered */
+				if err := r.client.ZRem(ctx, expiryIndexKey(), id).Err(); err != nil {
+					return reclaimed, fmt.Errorf("clean stale expiry index entry: %w", err)
+				}
+
+				continue
+			}
+			if err != nil {
+				return reclaimed, fmt.Errorf("read permit for expiry: %w", err)
+			}
+
+			permit, err := decodePermit(data, nil)
+			if err != nil {
+				return reclaimed, err
+			}
+			/*
+				Defensive: the index score comes from expires_at, but a renewal that raced the
+				listing could have moved the lease. The stored permit is the authority.
+			*/
+			if permit.Status != PermitStatusActive || now.Before(permit.ExpiresAt) {
+				if permit.Status != PermitStatusActive {
+					/* Terminal permit still indexed: drop the stale entry */
+					if err := r.client.ZRem(ctx, expiryIndexKey(), id).Err(); err != nil {
+						return reclaimed, fmt.Errorf("clean terminal expiry index entry: %w", err)
+					}
+				}
+
+				continue
+			}
+
+			keys := []string{permitKey(id)}
+			for _, usageKey := range permit.usageKeys() {
+				keys = append(keys, usageRedisKey(usageKey))
+			}
+			keys = append(keys, expiryIndexKey())
+
+			outcome, err := expireScript.Run(ctx, r.client, keys, string(data), id).Int()
+			if errors.Is(err, redis.Nil) {
+				continue
+			}
+			if err != nil {
+				return reclaimed, fmt.Errorf("expire permit script: %w", err)
+			}
+			if outcome == 1 {
+				reclaimed++
+			}
+		}
+
+		/* A short batch means everything due was processed; otherwise loop for the next batch */
+		if len(ids) < reaperBatchSize {
+			return reclaimed, nil
+		}
+	}
+}
+
+/*
+KEYS[1] = permit key, KEYS[2] = idempotency key, KEYS[3] = expiry index
+ARGV[1] = permit JSON as Go read it, ARGV[2] = renewed permit JSON, ARGV[3] = new TTL in ms,
+ARGV[4] = permit id, ARGV[5] = new lease expiry as unix milliseconds
 
 Compare-and-swap: write the renewed permit only if the stored one is still exactly what Go read.
-If a release (or another renewal) changed it in between, nothing is written.
+If a release (or another renewal, or the reaper) changed it in between, nothing is written.
 
 Returns 1 when renewed, 0 when the permit changed meanwhile, nil if the permit doesn't exist.
 */
@@ -212,6 +369,7 @@ end
 
 redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
 redis.call('PEXPIRE', KEYS[2], ARGV[3])
+redis.call('ZADD', KEYS[3], ARGV[5], ARGV[4])
 
 return 1
 `)
@@ -221,8 +379,9 @@ Renewal needs date math, which is awkward in Lua (dates are stored as text), so:
  1. Go reads the permit and computes the new lease (extendLease)
  2. renewScript writes it only if the permit didn't change since step 1
 
-A change in between means someone else got there first (e.g. a release): we answer 409 and the
-client can simply retry, since renewing is safe to repeat.
+A change in between means someone else got there first (e.g. a release or the expiry reaper):
+we answer 409 and the client can simply retry, since renewing is safe to repeat. A renewed
+permit gets a future index score, so the reaper can never pick it up.
 */
 func (r *redisRepository) renewPermit(ctx context.Context, id string, now time.Time, ttl, maxLifetime time.Duration) (Permit, error) {
 	read, err := r.client.Get(ctx, permitKey(id)).Bytes()
@@ -241,8 +400,16 @@ func (r *redisRepository) renewPermit(ctx context.Context, id string, now time.T
 		return Permit{}, fmt.Errorf("encode permit %s: %w", id, err)
 	}
 
-	keys := []string{permitKey(id), idempotencyRedisKey(renewed.ProductID, renewed.IdempotencyKey)}
-	result, err := renewScript.Run(ctx, r.client, keys, string(read), string(data), permitKeyTTL(renewed, now).Milliseconds()).Int()
+	keys := []string{
+		permitKey(id),
+		idempotencyRedisKey(renewed.ProductID, renewed.IdempotencyKey),
+		expiryIndexKey(),
+	}
+	result, err := renewScript.Run(
+		ctx, r.client, keys,
+		string(read), string(data), permitKeyTTL(renewed, now).Milliseconds(),
+		id, renewed.ExpiresAt.UnixMilli(),
+	).Int()
 	if errors.Is(err, redis.Nil) {
 		return Permit{}, errPermitNotFound()
 	}
@@ -338,26 +505,56 @@ func (r *redisRepository) getCurrentResourceUsage(ctx context.Context, key Usage
 	return usage
 }
 
-/* KEYS[1] = resource-level usage key, ARGV[1] = max waiters. Returns 1 if a slot was taken */
+/*
+KEYS[1] = waiters set, ARGV[1] = waiter token, ARGV[2] = max waiters, ARGV[3] = set TTL in ms.
+The set only accepts the token while it has fewer than maxWaiters members, so a full waiting
+line rejects immediately instead of queueing.
+*/
 var addWaiterScript = redis.NewScript(`
-local waiters = tonumber(redis.call('HGET', KEYS[1], 'waiters') or '0')
-if waiters >= tonumber(ARGV[1]) then
+if redis.call('SCARD', KEYS[1]) >= tonumber(ARGV[2]) then
 	return 0
 end
 
-redis.call('HINCRBY', KEYS[1], 'waiters', 1)
+redis.call('SADD', KEYS[1], ARGV[1])
+redis.call('PEXPIRE', KEYS[1], ARGV[3])
 
 return 1
 `)
 
-/* Takes a waiter slot for the resource if one is free. On a Redis error it doesn't wait */
-func (r *redisRepository) tryAddWaiter(ctx context.Context, resource string, maxWaiters int) bool {
-	added, err := addWaiterScript.Run(ctx, r.client, []string{usageRedisKey(UsageKey{Resource: resource})}, maxWaiters).Int()
+/*
+Takes a waiter slot for the resource if one is free. The TTL covers the longest possible wait
+plus slack: a process that dies while waiting can't keep its slot past the wait it would have
+used anyway. On a Redis error it doesn't wait (fail closed).
+*/
+func (r *redisRepository) tryAddWaiter(ctx context.Context, resource, token string, maxWaiters int, ttl time.Duration) bool {
+	if ttl <= 0 {
+		ttl = waiterTTLSlack
+	}
+
+	added, err := addWaiterScript.Run(
+		ctx,
+		r.client,
+		[]string{waitersRedisKey(resource)},
+		token, maxWaiters, ttl.Milliseconds(),
+	).Int()
 
 	return err == nil && added == 1
 }
 
-/* Gives back a slot taken by tryAddWaiter; called once the wait ends for any reason */
-func (r *redisRepository) removeWaiter(ctx context.Context, resource string) {
-	r.client.HIncrBy(ctx, usageRedisKey(UsageKey{Resource: resource}), "waiters", -1)
+/*
+KEYS[1] = waiters set, ARGV[1] = waiter token. SREM on a token means a removed request can't
+delete another waiter's slot, and an empty set is deleted so it doesn't linger.
+*/
+var removeWaiterScript = redis.NewScript(`
+local removed = redis.call('SREM', KEYS[1], ARGV[1])
+if removed == 1 and redis.call('SCARD', KEYS[1]) == 0 then
+	redis.call('DEL', KEYS[1])
+end
+
+return removed
+`)
+
+/* Gives back exactly this request's slot; a missing token changes nothing, so the count can't go negative */
+func (r *redisRepository) removeWaiter(ctx context.Context, resource, token string) {
+	removeWaiterScript.Run(ctx, r.client, []string{waitersRedisKey(resource)}, token)
 }

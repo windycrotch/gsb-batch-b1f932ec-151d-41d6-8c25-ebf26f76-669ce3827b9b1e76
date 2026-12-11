@@ -330,11 +330,7 @@ func assertCode(t *testing.T, err error, want string) {
 
 /* Reads the waiter count straight from the memory repository (tests are in the same package) */
 func waiters(repo PermitRepository) int {
-	mem := repo.(*memoryRepository)
-	mem.mux.Lock()
-	defer mem.mux.Unlock()
-
-	return mem.usage[UsageKey{Resource: testResource}].Waiters
+	return repo.(*memoryRepository).waiterCount(testResource)
 }
 
 /* Fills a new tenant up to its limit and returns its IDs and its first permit */
@@ -613,12 +609,19 @@ func TestRenew(t *testing.T) {
 	})
 
 	t.Run("renewal doesn't take capacity", func(t *testing.T) {
-		repo := NewMemoryRepository()
-		svc := NewPermitService(repo, testPolicies)
+		/*
+			A moved clock, not the real one: on hosts with a coarse timer (e.g. Windows),
+			consecutive time.Now calls can return the same instant, which would make every
+			renewal after the first compute an identical expiry and fail the strict
+			"next must be later" rule. Advancing the clock keeps the test deterministic.
+		*/
+		svc, clock := newClockedService(testPolicies)
+		repo := svc.(*permitService).repo
 		tenant, product := uuid.New(), uuid.New()
 		permit := mustAcquire(t, svc, tenant, product, "req-0")
 
 		for range 3 {
+			*clock = clock.Add(time.Second)
 			if _, err := svc.Renew(ctx, permit.ID); err != nil {
 				t.Fatalf("renew: %v", err)
 			}

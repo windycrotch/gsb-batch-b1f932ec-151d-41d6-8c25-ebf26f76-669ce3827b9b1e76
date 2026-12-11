@@ -73,10 +73,18 @@ func main() {
 	)
 
 	/* Router initialization */
-	router := server.NewAppRouter(log, cfg.App.Env, bootstrap.NewHandlers(log, db, redisClient), health.Checks{
+	handlers := bootstrap.NewHandlers(log, db, redisClient, cfg.Permits.ReaperInterval)
+	router := server.NewAppRouter(log, cfg.App.Env, handlers, health.Checks{
 		"postgres": sqlDB.PingContext,
 		"redis":    func(ctx context.Context) error { return redisClient.Ping(ctx).Err() },
 	})
+
+	/*
+		The reaper owns lease recovery. Its context is cancelled by the first shutdown hook,
+		before Redis is closed, so no sweep keeps running against a closing client.
+	*/
+	reaperCtx, stopReaper := context.WithCancel(context.Background())
+	go handlers.Reaper.Start(reaperCtx)
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.App.Port),
@@ -89,6 +97,11 @@ func main() {
 
 	/* Blocks until a shutdown signal, then drains HTTP and closes resources in order */
 	err = shutdown.Serve(log, srv, shutdownTimeout,
+		shutdown.Hook{
+			/* First: stop reclaiming while in-flight requests drain and release their waiter slots */
+			Name:  "lease-reaper",
+			Close: func(context.Context) error { stopReaper(); return nil },
+		},
 		shutdown.Hook{
 			Name:  "postgres",
 			Close: func(context.Context) error { return sqlDB.Close() },

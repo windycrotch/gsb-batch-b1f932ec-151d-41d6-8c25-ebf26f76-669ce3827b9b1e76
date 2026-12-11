@@ -13,6 +13,12 @@ type Config struct {
 	App      AppConfig      `validate:"required"`
 	Database DatabaseConfig `validate:"required"`
 	Redis    RedisConfig    `validate:"required"`
+	Permits  PermitsConfig  `validate:"required"`
+}
+
+type PermitsConfig struct {
+	/* How often the lease reaper sweeps expired permits; 0/absent uses the built-in default */
+	ReaperInterval time.Duration `validate:"gte=0"`
 }
 
 type AppConfig struct {
@@ -112,6 +118,12 @@ func Load() (*Config, error) {
 	cfg.Redis.Password = os.Getenv("REDIS_PASSWORD")
 
 	cfg.Redis.DB, err = getInt("REDIS_DB", "0")
+	if err != nil {
+		return nil, err
+	}
+
+	/* Optional; zero means the permits package falls back to its default sweep interval */
+	cfg.Permits.ReaperInterval, err = getDuration("PERMIT_REAPER_INTERVAL", "0s")
 	if err != nil {
 		return nil, err
 	}

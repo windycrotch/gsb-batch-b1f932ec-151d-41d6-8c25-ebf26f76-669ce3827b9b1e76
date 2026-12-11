@@ -30,8 +30,7 @@ An internal Go service that decides whether a product backend may start an expen
 - **Why:** Shared resources (DB connections, workers, external API quotas) are finite, and one tenant or heavy workload can use all of them.
 - **What:** Callers acquire a permit before protected work and release it after. Limits cap **how many run at the same time**, at three levels per resource: **global → product → tenant**.
 - **How:** Policies live in PostgreSQL. Active permits live in Redis, so every Gatekeeper instance shares one count. One Lua script checks every level and reserves a slot in a single step.
-- **What worked:** No overshoot under concurrent acquires, idempotent acquire and release, bounded waiting with cancellation, lease renewal, and fail closed when Redis is down.
-- **What didn't:** Expired leases don't give their slot back yet (see [Breaking Points](#breaking-points)). No metrics, tracing or auth.
+- **What worked:** No overshoot under concurrent acquires, idempotent acquire and release, bounded waiting with cancellation, lease renewal, automatic recovery of expired leases, and fail closed when Redis is down.
 - **Status:** Done for now.
 
 ## Problem
@@ -82,6 +81,8 @@ Product backend                     Gatekeeper                         Stores
 - **Wait:** If the policy allows it, the request waits up to `min(requested, policy max)`, capped at `max_waiters` per resource. It stops early if the caller disconnects.
 - **Idempotency:** Retrying an acquire with the same `(product, idempotency_key)` returns the original permit without taking a second slot. A repeated release frees the slot only once.
 - **Renew:** Extends the lease by the policy TTL, never past `created_at + max_permit_ttl`. A concurrent release always wins.
+- **Expire (crash recovery):** A background lease reaper sweeps the expiry index every 250 ms and atomically moves every due active permit to `expired`, returning its global, product and tenant slots. The transition is a compare-and-swap in Redis, so expiry, release and renewal of the same permit can never return its capacity twice, and a renewed permit is never reclaimed early.
+- **Waiter bookkeeping:** Each waiting request holds a unique token in a bounded per-resource set. Timeout, client disconnect and shutdown all return the exact token once; a process crash is covered by the set's TTL. A full waiting line rejects immediately instead of queueing.
 - **Policies:** CRUD over PostgreSQL. A change applies to the next acquire, with no restart.
 - **Operate:** Liveness and readiness checks (Postgres + Redis), structured logs with request IDs, graceful shutdown, and Swagger docs.
 
@@ -119,8 +120,7 @@ The in-memory repository still exists and runs the unit tests, so the service lo
 
 ## Breaking Points
 
-- **Expired leases don't free capacity.** A permit's lease ends at `expires_at`, but Redis only lowers the usage counter on an explicit release. A caller that crashes without releasing holds its slot until the counter is reset. The `expired` status exists in the model but is never set. Fixing this needs a sorted set of expiries swept inside the acquire script.
-- **Expired permit, work still running.** Once expiry is fixed, the slot would be freed while the old work continues, so the real resource could be oversubscribed. Strict safety would need fencing tokens.
+- **Expired permit, work still running.** When the reaper frees a slot while the old work continues, the real resource can be oversubscribed. Strict safety would need fencing tokens.
 - **Redis is a single point of failure.** If it's down, nothing is admitted (by design), so its availability is Gatekeeper's availability.
 - **Redis loses data** (restart without persistence, failover lag): counters reset and capacity can be briefly overshot.
 - **Waiting is polling.** Each waiter retries every 50 ms. That's fine at small scale but wasteful with many waiters.
@@ -166,16 +166,23 @@ The in-memory repository still exists and runs the unit tests, so the service lo
 - **Used:** every permit has `expires_at` (policy TTL), optional renewal up to `max_permit_ttl`, and a status of `active`, `released` or `expired`.
 - **Instead of:** permits that live until released.
 - **Why:** A crashed caller must not hold capacity forever, and the hard lifetime cap stops endless renewal.
-- **Breaks when:** work outlives its lease (see [Breaking Points](#breaking-points)). Automatic capacity recovery on expiry is not implemented yet.
+- **Breaks when:** work outlives its lease (see [Breaking Points](#breaking-points)). A lease reaper (`permit:expiry-index` zset swept every 250 ms) returns the slots of expired permits automatically.
 
-### 6. Polling for bounded waiting
+### 6. Lease reaper for crash recovery
 
-- **Used:** when capacity is full and waiting is allowed, the request takes a waiter slot, then retries the acquire every 50 ms until it succeeds, times out or the caller's context is cancelled. One `select` handles all three.
+- **Used:** every active permit is indexed in a Redis sorted set scored by `expires_at`. One reaper per instance ticks every `PERMIT_REAPER_INTERVAL` (default 250 ms), lists due permits with `ZRANGEBYSCORE`, and runs an expiry Lua script that re-checks the stored permit bytes (compare-and-swap), flips `active -> expired`, decrements the three usage counters and removes the index member.
+- **Instead of:** relying on the permit key's Redis TTL (the key would vanish but the counters would keep counting a non-existent permit) or putting the sweep inside the acquire script (adds work to the hot path and never runs when traffic stops).
+- **Why:** the index makes a sweep touch only due permits instead of scanning every key, the CAS makes expiry mutually exclusive with a concurrent release or renewal (capacity is returned exactly once), and stale index members whose permit key already expired are self-healed.
+- **Breaks when:** Redis is down; the sweep fails closed and retries on the next tick, so no counter is ever decremented on unverified state.
+
+### 7. Polling for bounded waiting
+
+- **Used:** when capacity is full and waiting is allowed, the request takes a waiter slot (a unique token in a bounded per-resource Redis set), then retries the acquire every 50 ms until it succeeds, times out or the caller's context is cancelled. One `select` handles all three, and the token is always returned by a deferred removal.
 - **Instead of:** Redis pub/sub or a list-based queue to wake waiters on release.
-- **Why:** No extra moving parts. Waiting is capped by `max_wait_duration` and `max_waiters`, so cost stays bounded.
+- **Why:** No extra moving parts. Waiting is capped by `max_wait_duration` and `max_waiters`, so cost stays bounded. Tokens make slot removal idempotent, and the set's TTL reclaims the slot of a process that dies mid-wait.
 - **Breaks when:** there are many waiters per resource. That's wasted Redis calls, and there's no FIFO fairness.
 
-### 7. Fail closed
+### 8. Fail closed
 
 - **Used:** if Redis errors, acquire returns an error. Gatekeeper refuses to start without Postgres or Redis.
 - **Instead of:** falling back to in-memory counts or allowing everything.

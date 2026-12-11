@@ -9,7 +9,7 @@ import (
 )
 
 /*
-PermitRepository is what the service depends on. Any storage (memory today, Postgres/Redis later)
+PermitRepository is what the service depends on. Any storage (memory today, Redis in production)
 can be plugged in by implementing these methods with the same behavior.
 ctx is first so storages that do I/O can stop on cancellation or timeout; memory ignores it.
 */
@@ -25,9 +25,22 @@ type PermitRepository interface {
 
 	getCurrentResourceUsage(ctx context.Context, key UsageKey) int
 
-	/* Waiter slots per resource, so at most MaxWaiters requests wait at once */
-	tryAddWaiter(ctx context.Context, resource string, maxWaiters int) bool
-	removeWaiter(ctx context.Context, resource string)
+	/*
+		Bounded waiting. A waiter holds a unique token on its resource for the whole wait, so the
+		same request gives its slot back exactly once even if removal runs more than once.
+		tryAddWaiter takes a slot when fewer than maxWaiters requests are waiting; otherwise false.
+	*/
+	tryAddWaiter(ctx context.Context, resource string, token string, maxWaiters int, ttl time.Duration) bool
+	removeWaiter(ctx context.Context, resource string, token string)
+
+	/*
+		removeExpiredPermits moves every active permit whose lease has run out to expired and frees
+		each one's capacity exactly once. It is the crash-recovery path: a caller that died before
+		releasing must not keep holding its slots. The transition is atomic in every storage so it
+		cannot double-free against a concurrent release, and a renewed permit (expires_at in the
+		future) is never touched.
+	*/
+	removeExpiredPermits(ctx context.Context, now time.Time) (int, error)
 }
 
 type memoryRepository struct {
@@ -35,6 +48,7 @@ type memoryRepository struct {
 	permits          map[string]Permit         /* Permit.ID ==> permit */
 	idempotentPermit map[idempotencyKey]string /* (product, idempotency key) ==> Permit.ID */
 	usage            map[UsageKey]ResourceUsage
+	waiters          map[string]map[string]struct{} /* resource ==> set of waiter tokens */
 }
 
 /* Idempotency keys are only unique within a product, so the product is part of the key */
@@ -49,6 +63,7 @@ func NewMemoryRepository() PermitRepository {
 		permits:          make(map[string]Permit),
 		idempotentPermit: make(map[idempotencyKey]string),
 		usage:            make(map[UsageKey]ResourceUsage),
+		waiters:          make(map[string]map[string]struct{}),
 	}
 }
 
@@ -136,21 +151,55 @@ func (mem *memoryRepository) removePermit(ctx context.Context, id string) (Permi
 		return Permit{}, errPermitNotFound()
 	}
 
-	/* Already released: success again, but the slot was freed the first time */
+	/*
+		Already finished (released or expired): success again, but the slot was freed the first
+		time. An expired permit answers its release idempotently without changing anything.
+	*/
 	if permit.Status != PermitStatusActive {
 		return permit, nil
 	}
 
-	for _, usageKey := range permit.usageKeys() {
-		usage := mem.usage[usageKey]
-		usage.ActivePermits--
-		mem.usage[usageKey] = usage
-	}
-
+	mem.freeCapacityLocked(permit)
 	permit.Status = PermitStatusReleased
 	mem.permits[id] = permit
 
 	return permit, nil
+}
+
+/*
+removeExpiredPermits is the lease-recovery path: every still-active permit whose lease has run
+out becomes expired and gives its slots back. It runs under the same lock as release/renewal,
+so one permit can only ever be reclaimed once, and a permit renewed before the sweep starts
+(its expires_at moved into the future) is skipped.
+*/
+func (mem *memoryRepository) removeExpiredPermits(ctx context.Context, now time.Time) (int, error) {
+	mem.mux.Lock()
+	defer mem.mux.Unlock()
+
+	reclaimed := 0
+	for id, permit := range mem.permits {
+		if permit.Status != PermitStatusActive || now.Before(permit.ExpiresAt) {
+			continue
+		}
+
+		mem.freeCapacityLocked(permit)
+		permit.Status = PermitStatusExpired
+		mem.permits[id] = permit
+		reclaimed++
+	}
+
+	return reclaimed, nil
+}
+
+/* Decrements the three counters of an active permit. Callers must hold mem.mux. */
+func (mem *memoryRepository) freeCapacityLocked(permit Permit) {
+	for _, usageKey := range permit.usageKeys() {
+		usage := mem.usage[usageKey]
+		if usage.ActivePermits > 0 {
+			usage.ActivePermits--
+		}
+		mem.usage[usageKey] = usage
+	}
 }
 
 func (mem *memoryRepository) renewPermit(ctx context.Context, id string, now time.Time, ttl, maxLifetime time.Duration) (Permit, error) {
@@ -180,30 +229,45 @@ func (mem *memoryRepository) getCurrentResourceUsage(ctx context.Context, key Us
 	return mem.usage[key].ActivePermits
 }
 
-/* Takes a waiter slot for the resource if one is free. The count lives on the resource-level key */
-func (mem *memoryRepository) tryAddWaiter(ctx context.Context, resource string, maxWaiters int) bool {
+/*
+Takes a waiter slot for the resource if one is free. ttl is only meaningful for storages that
+need crash cleanup (Redis); an in-process waiter disappears with the process itself.
+*/
+func (mem *memoryRepository) tryAddWaiter(ctx context.Context, resource string, token string, maxWaiters int, _ time.Duration) bool {
 	mem.mux.Lock()
 	defer mem.mux.Unlock()
 
-	key := UsageKey{Resource: resource}
-	usage := mem.usage[key]
-	if usage.Waiters >= maxWaiters {
+	tokens := mem.waiters[resource]
+	if tokens == nil {
+		tokens = make(map[string]struct{})
+		mem.waiters[resource] = tokens
+	}
+	if len(tokens) >= maxWaiters {
 		return false
 	}
 
-	usage.Waiters++
-	mem.usage[key] = usage
+	tokens[token] = struct{}{}
 
 	return true
 }
 
-/* Gives back a slot taken by tryAddWaiter; called once the wait ends for any reason */
-func (mem *memoryRepository) removeWaiter(ctx context.Context, resource string) {
+/* Gives back a slot taken by tryAddWaiter; a missing token changes nothing, so it can't go negative */
+func (mem *memoryRepository) removeWaiter(ctx context.Context, resource string, token string) {
 	mem.mux.Lock()
 	defer mem.mux.Unlock()
 
-	key := UsageKey{Resource: resource}
-	usage := mem.usage[key]
-	usage.Waiters--
-	mem.usage[key] = usage
+	if tokens := mem.waiters[resource]; tokens != nil {
+		delete(tokens, token)
+		if len(tokens) == 0 {
+			delete(mem.waiters, resource)
+		}
+	}
+}
+
+/* How many requests are currently waiting on a resource; test helper, callers are in this package */
+func (mem *memoryRepository) waiterCount(resource string) int {
+	mem.mux.Lock()
+	defer mem.mux.Unlock()
+
+	return len(mem.waiters[resource])
 }

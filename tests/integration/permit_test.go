@@ -51,6 +51,19 @@ func activePermits(t *testing.T, client *redis.Client, ids ...uuid.UUID) int {
 	return usage(t, client, "active_permits", ids...)
 }
 
+// waiterCount reads the waiting-line size. Waiters live in a dedicated set (one token per
+// waiting request) rather than in the usage hash, so they can't be decremented twice.
+func waiterCount(t *testing.T, client *redis.Client) int {
+	t.Helper()
+
+	n, err := client.SCard(context.Background(), "waiters:"+resource).Result()
+	if err != nil {
+		t.Fatalf("read waiters set: %v", err)
+	}
+
+	return int(n)
+}
+
 // Real Redis repository + real policy service on Postgres, the same wiring as bootstrap.
 // One container of each for the whole group; every subtest wipes both first.
 func TestPermitService(t *testing.T) {
@@ -308,7 +321,7 @@ func TestPermitService(t *testing.T) {
 			if p.ID == first.ID {
 				t.Errorf("want a new permit, got the released one")
 			}
-			if got := usage(t, client, "waiters"); got != 0 {
+			if got := waiterCount(t, client); got != 0 {
 				t.Errorf("waiters after the wait: want 0, got %d", got)
 			}
 		})
@@ -328,7 +341,7 @@ func TestPermitService(t *testing.T) {
 			if elapsed < 150*time.Millisecond {
 				t.Errorf("returned after %s, want at least the 150ms wait", elapsed)
 			}
-			if got := usage(t, client, "waiters"); got != 0 {
+			if got := waiterCount(t, client); got != 0 {
 				t.Errorf("waiters after timeout: want 0, got %d", got)
 			}
 		})
@@ -350,7 +363,7 @@ func TestPermitService(t *testing.T) {
 			}
 
 			deadline := time.Now().Add(2 * time.Second)
-			for usage(t, client, "waiters") < 2 {
+			for waiterCount(t, client) < 2 {
 				if time.Now().After(deadline) {
 					cancelWaiters()
 					wg.Wait()
@@ -372,7 +385,7 @@ func TestPermitService(t *testing.T) {
 
 			cancelWaiters()
 			wg.Wait()
-			if got := usage(t, client, "waiters"); got != 0 {
+			if got := waiterCount(t, client); got != 0 {
 				t.Errorf("waiters after cancelling all: want 0, got %d", got)
 			}
 		})
@@ -580,6 +593,200 @@ func TestPermitService(t *testing.T) {
 			}
 			if n := activePermits(t, client, product, tenant); n != 0 {
 				t.Errorf("tenant usage: want 0, got %d", n)
+			}
+		})
+	})
+
+	t.Run("Expiry", func(t *testing.T) {
+		// The reaper is wired through the same exported surface main uses.
+		newReaper := func() *permits.LeaseReaper {
+			return permits.NewLeaseReaper(permits.NewRedisRepository(client), nil, time.Second)
+		}
+
+		t.Run("reclaim frees capacity at every level and marks the permit expired", func(t *testing.T) {
+			reset(t, func(p *policy.Policy) { p.PermitTTL = 1 })
+			tenant, product := uuid.New(), uuid.New()
+			p := mustAcquire(t, tenant, product, "req-0")
+
+			// A sweep before the lease is due must change nothing.
+			if n := newReaper().RunOnce(ctx); n != 0 {
+				t.Fatalf("early sweep reclaimed %d permits", n)
+			}
+			if got := activePermits(t, client, product, tenant); got != 1 {
+				t.Fatalf("early sweep changed usage: %d", got)
+			}
+
+			time.Sleep(time.Until(p.ExpiresAt) + 50*time.Millisecond)
+			if n := newReaper().RunOnce(ctx); n != 1 {
+				t.Fatalf("sweep: want 1 reclaimed, got %d", n)
+			}
+
+			got, err := svc.Get(ctx, p.ID)
+			if err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			if got.Status != permits.PermitStatusExpired {
+				t.Errorf("status: want %s, got %s", permits.PermitStatusExpired, got.Status)
+			}
+			for _, ids := range [][]uuid.UUID{{}, {product}, {product, tenant}} {
+				if got := activePermits(t, client, ids...); got != 0 {
+					t.Errorf("usage %v: want 0, got %d", ids, got)
+				}
+			}
+
+			// A second sweep is a no-op: capacity is returned exactly once.
+			if n := newReaper().RunOnce(ctx); n != 0 {
+				t.Errorf("second sweep reclaimed %d permits", n)
+			}
+		})
+
+		t.Run("a new acquire takes the reclaimed slot within a second", func(t *testing.T) {
+			reset(t, func(p *policy.Policy) { p.PermitTTL = 1; p.DefaultTenantLimit = 1 })
+			tenant, product := uuid.New(), uuid.New()
+			p := mustAcquire(t, tenant, product, "req-0")
+
+			time.Sleep(time.Until(p.ExpiresAt) + 50*time.Millisecond)
+			if n := newReaper().RunOnce(ctx); n != 1 {
+				t.Fatalf("sweep: want 1, got %d", n)
+			}
+
+			start := time.Now()
+			replacement, err := svc.Acquire(ctx, acquireRequest(tenant, product, "req-1"))
+			if err != nil {
+				t.Fatalf("acquire after reclaim: %v", err)
+			}
+			if time.Since(start) > time.Second {
+				t.Errorf("reclaim-to-acquire took %s, want under 1s", time.Since(start))
+			}
+			if replacement.ID == p.ID {
+				t.Error("want a new permit, got the expired one")
+			}
+			if got := activePermits(t, client, product, tenant); got != 1 {
+				t.Errorf("tenant usage: want 1, got %d", got)
+			}
+		})
+
+		t.Run("release and expiry racing never double-free", func(t *testing.T) {
+			reset(t, func(p *policy.Policy) { p.PermitTTL = 1 })
+			tenant, product := uuid.New(), uuid.New()
+			p := mustAcquire(t, tenant, product, "req-0")
+
+			time.Sleep(time.Until(p.ExpiresAt) + 25*time.Millisecond)
+
+			reaper := newReaper()
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for range 20 {
+				wg.Go(func() {
+					<-start
+					reaper.RunOnce(ctx)
+				})
+			}
+			for range 20 {
+				wg.Go(func() {
+					<-start
+					_, _ = svc.Release(ctx, p.ID)
+				})
+			}
+			close(start)
+			wg.Wait()
+
+			for _, ids := range [][]uuid.UUID{{}, {product}, {product, tenant}} {
+				if got := activePermits(t, client, ids...); got != 0 {
+					t.Errorf("usage %v: want 0, got %d", ids, got)
+				}
+			}
+			got, _ := svc.Get(ctx, p.ID)
+			if got.Status != permits.PermitStatusReleased && got.Status != permits.PermitStatusExpired {
+				t.Errorf("status must be terminal, got %s", got.Status)
+			}
+		})
+
+		t.Run("renewal pushes the lease past the reaper and keeps the slot", func(t *testing.T) {
+			reset(t, func(p *policy.Policy) { p.PermitTTL = 1; p.MaxPermitTTL = 30 })
+			tenant, product := uuid.New(), uuid.New()
+			p := mustAcquire(t, tenant, product, "req-0")
+			originalExpiry := p.ExpiresAt
+
+			time.Sleep(time.Until(originalExpiry) - 100*time.Millisecond)
+			if _, err := svc.Renew(ctx, p.ID); err != nil {
+				t.Fatalf("renew: %v", err)
+			}
+
+			time.Sleep(time.Until(originalExpiry).Abs() + 100*time.Millisecond)
+			if n := newReaper().RunOnce(ctx); n != 0 {
+				t.Errorf("sweep reclaimed a renewed permit: %d", n)
+			}
+			got, _ := svc.Get(ctx, p.ID)
+			if got.Status != permits.PermitStatusActive {
+				t.Errorf("renewed permit must stay active, got %s", got.Status)
+			}
+			if got := activePermits(t, client, product, tenant); got != 1 {
+				t.Errorf("tenant usage: want 1, got %d", got)
+			}
+		})
+
+		t.Run("reaper loop reclaims without an explicit sweep", func(t *testing.T) {
+			reset(t, func(p *policy.Policy) { p.PermitTTL = 1 })
+			tenant, product := uuid.New(), uuid.New()
+			p := mustAcquire(t, tenant, product, "req-0")
+
+			reaper := permits.NewLeaseReaper(permits.NewRedisRepository(client), nil, 100*time.Millisecond)
+			reaperCtx, cancel := context.WithCancel(ctx)
+			go reaper.Start(reaperCtx)
+
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				got, err := svc.Get(ctx, p.ID)
+				if err == nil && got.Status == permits.PermitStatusExpired {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			cancel()
+
+			got, _ := svc.Get(ctx, p.ID)
+			if got.Status != permits.PermitStatusExpired {
+				t.Fatalf("reaper loop did not expire the permit: %s", got.Status)
+			}
+			if n := activePermits(t, client, product, tenant); n != 0 {
+				t.Errorf("tenant usage: want 0, got %d", n)
+			}
+		})
+
+		t.Run("list filtered by expired reflects the reclamation", func(t *testing.T) {
+			reset(t, func(p *policy.Policy) { p.PermitTTL = 1 })
+			p := mustAcquire(t, uuid.New(), uuid.New(), "req-0")
+
+			time.Sleep(time.Until(p.ExpiresAt) + 50*time.Millisecond)
+			if n := newReaper().RunOnce(ctx); n != 1 {
+				t.Fatalf("sweep: want 1, got %d", n)
+			}
+
+			listAll := func(status permits.PermitStatus) []string {
+				t.Helper()
+				var ids []string
+				filter := permits.PermitFilter{Status: status, Limit: 10}
+				for {
+					page, err := svc.List(ctx, filter)
+					if err != nil {
+						t.Fatalf("list: %v", err)
+					}
+					for _, got := range page.Permits {
+						ids = append(ids, got.ID)
+					}
+					if page.NextCursor == "" {
+						return ids
+					}
+					filter.Cursor = page.NextCursor
+				}
+			}
+
+			if got := listAll(permits.PermitStatusExpired); !slices.Contains(got, p.ID) {
+				t.Errorf("expired list missing %s: %v", p.ID, got)
+			}
+			if got := listAll(permits.PermitStatusActive); slices.Contains(got, p.ID) {
+				t.Errorf("active list still contains expired %s: %v", p.ID, got)
 			}
 		})
 	})
