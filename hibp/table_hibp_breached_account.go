@@ -3,10 +3,10 @@ package hibp
 import (
 	"context"
 
+	"github.com/turbot/steampipe-plugin-hibp/hibp/upstream"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin/transform"
-	"github.com/wneessen/go-hibp"
 )
 
 func tableHIBPBreachedAccount() *plugin.Table {
@@ -37,8 +37,7 @@ func tableHIBPBreachedAccount() *plugin.Table {
 }
 
 func listBreachedAccounts(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	client, err := getHibpClient(ctx, d)
-
+	client, err := getUpstreamClient(ctx, d)
 	if err != nil {
 		return nil, err
 	}
@@ -46,24 +45,26 @@ func listBreachedAccounts(ctx context.Context, d *plugin.QueryData, h *plugin.Hy
 	quals := d.EqualsQuals
 	account := quals["account"].GetStringValue()
 
-	requestOptions := []hibp.BreachOption{
-		hibp.WithoutTruncate(),
-	}
+	query := upstream.DefaultBreachQuery().WithoutTruncate()
 
 	if val, ok := d.EqualsQuals["is_verified"]; ok && val.GetBoolValue() {
-		requestOptions = append(requestOptions, hibp.WithoutUnverified())
+		query = query.WithoutUnverified()
 	}
-	if val, ok := d.EqualsQuals["domain"]; ok && val.GetBoolValue() {
-		requestOptions = append(requestOptions, hibp.WithDomain(val.GetStringValue()))
+	if val, ok := d.EqualsQuals["domain"]; ok {
+		if domain := val.GetStringValue(); domain != "" {
+			query = query.WithDomain(domain)
+		}
 	}
 
-	breaches, _, err := client.BreachAPI.BreachedAccount(account, requestOptions...)
-
+	breaches, err := client.BreachedAccount(ctx, account, query)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, breach := range breaches {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		d.StreamListItem(ctx, breach)
 		// Context can be cancelled due to manual cancellation or the limit has been hit
 		if d.RowsRemaining(ctx) == 0 {

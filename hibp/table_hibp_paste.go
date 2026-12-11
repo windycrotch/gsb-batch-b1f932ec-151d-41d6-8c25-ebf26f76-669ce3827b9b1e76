@@ -17,7 +17,7 @@ func tableHIBPPaste() *plugin.Table {
 			Hydrate:    listPastes,
 		},
 		Columns: []*plugin.Column{
-			{Name: "id", Type: proto.ColumnType_STRING, Description: "The ID of the paste as it was given at the source service. Combined with the 'source' attribute, this can be used to resolve the URL of the paste.", Transform: transform.FromField("Id")},
+			{Name: "id", Type: proto.ColumnType_STRING, Description: "The ID of the paste as it was given at the source service. Combined with the 'source' attribute, this can be used to resolve the URL of the paste.", Transform: transform.FromField("ID", "Id")},
 			{Name: "account", Type: proto.ColumnType_STRING, Description: "The email account that was found in the paste (this field is required).", Transform: transform.FromQual("account")},
 			{Name: "source", Type: proto.ColumnType_STRING, Description: "The paste service the record was retrieved from. Current values are: Pastebin, Pastie, Slexy, Ghostbin, QuickLeak, JustPaste, AdHocUrl, PermanentOptOut, OptOut."},
 			{Name: "title", Type: proto.ColumnType_STRING, Description: "The title of the paste as observed on the source site. This may be null and if so will be omitted from the response."},
@@ -28,19 +28,23 @@ func tableHIBPPaste() *plugin.Table {
 }
 
 func listPastes(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	client, err := getHibpClient(ctx, d)
-
+	client, err := getUpstreamClient(ctx, d)
 	if err != nil {
 		return nil, err
 	}
 
 	quals := d.EqualsQuals
-	pastes, _, err := client.PasteAPI.PastedAccount(quals["account"].GetStringValue())
+	account := quals["account"].GetStringValue()
+
+	pastes, err := client.ListPastes(ctx, account)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, paste := range pastes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		d.StreamListItem(ctx, paste)
 		// Context can be cancelled due to manual cancellation or the limit has been hit
 		if d.RowsRemaining(ctx) == 0 {

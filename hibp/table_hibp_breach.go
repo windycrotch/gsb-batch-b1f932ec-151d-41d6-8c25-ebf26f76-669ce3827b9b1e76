@@ -3,8 +3,8 @@ package hibp
 import (
 	"context"
 
+	"github.com/turbot/steampipe-plugin-hibp/hibp/upstream"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
-	"github.com/wneessen/go-hibp"
 )
 
 func tableHIBPBreach() *plugin.Table {
@@ -24,30 +24,37 @@ func tableHIBPBreach() *plugin.Table {
 }
 
 func listBreaches(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	client, err := getHibpClient(ctx, d)
-
+	client, err := getUpstreamClient(ctx, d)
 	if err != nil {
 		return nil, err
 	}
 
-	requestOptions := []hibp.BreachOption{
-		hibp.WithoutTruncate(),
-	}
+	query := upstream.DefaultBreachQuery().WithoutTruncate()
 
+	// is_verified = true restricts the API to verified breaches only
+	// (includeUnverified=false), preserving the historical mapping.
 	if val, ok := d.EqualsQuals["is_verified"]; ok && val.GetBoolValue() {
-		requestOptions = append(requestOptions, hibp.WithoutUnverified())
+		query = query.WithoutUnverified()
 	}
-	if val, ok := d.EqualsQuals["domain"]; ok && val.GetBoolValue() {
-		requestOptions = append(requestOptions, hibp.WithDomain(val.GetStringValue()))
+	// domain is a string qual; an empty value means "no filter".
+	if val, ok := d.EqualsQuals["domain"]; ok {
+		if domain := val.GetStringValue(); domain != "" {
+			query = query.WithDomain(domain)
+		}
 	}
 
-	breaches, _, err := client.BreachAPI.Breaches(requestOptions...)
-
+	breaches, err := client.ListBreaches(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, breach := range breaches {
+		// Stop as soon as the query context is canceled or the limit is
+		// satisfied; no further rows are streamed and the (already completed)
+		// upstream call has released its response body.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		d.StreamListItem(ctx, breach)
 		// Context can be cancelled due to manual cancellation or the limit has been hit
 		if d.RowsRemaining(ctx) == 0 {
@@ -58,8 +65,7 @@ func listBreaches(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateDat
 }
 
 func getBreach(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	client, err := getHibpClient(ctx, d)
-
+	client, err := getUpstreamClient(ctx, d)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +73,7 @@ func getBreach(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) 
 	quals := d.EqualsQuals
 	name := quals["name"].GetStringValue()
 
-	breach, _, err := client.BreachAPI.BreachByName(name)
+	breach, err := client.GetBreach(ctx, name)
 	if err != nil {
 		return nil, err
 	}

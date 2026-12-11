@@ -82,6 +82,72 @@ Further reading:
 - [Writing plugins](https://steampipe.io/docs/develop/writing-plugins)
 - [Writing your first table](https://steampipe.io/docs/develop/writing-your-first-table)
 
+## Reliability: rate limiting, cancellation and caching
+
+All four tables (`hibp_breach`, `hibp_breached_account`, `hibp_password`,
+`hibp_paste`) go through a shared resilient client in
+[`hibp/upstream`](hibp/upstream). It makes the plugin converge under the three
+failure/repetition conditions called out in the task:
+
+- **Rate limiting (HTTP 429).** Requests are retried with bounded exponential
+  backoff (honouring `Retry-After`, with jitter and a 3s total wait budget by
+  default). When attempts/budget are exhausted the call returns a typed
+  `*upstream.RateLimitError` wrapping `upstream.ErrRateLimitExhausted` — the
+  query fails with a recognizable error instead of silently returning empty
+  rows or sleeping forever.
+- **Cancellation / `LIMIT`.** Every HTTP request and backoff wait is bound to
+  the query context (`http.NewRequestWithContext`), so manual cancellation
+  aborts in-flight upstream calls and interrupts backoff immediately. Row
+  streaming checks the context and `QueryData.RowsRemaining` after each row,
+  stopping as soon as the limit is satisfied. Response bodies are always
+  closed.
+- **Duplicate / concurrent queries.** A capacity-bounded LRU cache
+  (default 1024 keys, true LRU eviction) plus per-key singleflight coalescing
+  means repeated and concurrent requests for the same account / hash prefix /
+  breach key reuse one result and produce exactly one upstream call for a cold
+  key. Errors are never cached, so a canceled or rate-limited query can be
+  retried and correctly refetched.
+
+The cache capacity and retry limits can be tuned with `HIBP_CACHE_CAPACITY`
+and `HIBP_RETRY_MAX_ATTEMPTS`.
+
+### Pointing the plugin at a local mock upstream
+
+For local reproduction (or a private HIBP-compatible endpoint) the API root
+can be overridden, in precedence order:
+
+1. `base_url` in the connection config (`config/hibp.spc`),
+2. `HIBP_API_BASE_URL` (v3 API root) and `HIBP_PWD_BASE_URL` (password range
+   root),
+3. `HIBP_BASE_URL` — a single root used for **all** endpoints, which is what
+   an in-process mock server implements.
+
+Example:
+
+```sh
+HIBP_BASE_URL=http://127.0.0.1:8080 steampipe query
+```
+
+### Reproducible acceptance verification
+
+The repository ships a deterministic mock-upstream test suite and a standalone
+acceptance driver that exercises every required state and budget
+(normal fields for all four tables, 429 retry success, 429 exhaustion error,
+404, invalid hash input, 20-way concurrent coalescing to one upstream call,
+cached P95 ≤ 50ms, LRU eviction + refetch, cancellation + recovery):
+
+```sh
+go test ./... -count=1          # unit/integration tests with a mock upstream
+go run ./cmd/acceptance         # observable acceptance report, exits non-zero on failure
+bash scripts/run_acceptance.sh  # vet + tests + acceptance run twice (repeatability)
+make test                       # same as go test ./...
+make acceptance                 # run the acceptance driver
+make race                       # race detector on the resilience packages
+```
+
+The acceptance driver uses fixed fixtures and deterministic backoff, so
+repeated runs give identical PASS/FAIL results and request-count guarantees.
+
 ## Credits
 
 - This plugin was based on the [wedtm/steampipe-plugin-hibp](https://gitlab.com/wedtm/steampipe-plugin-hibp) project. The client and table designs in that project served as the base for this plugin, thanks to [@wedtm](https://github.com/wedtm) for his amazing work!

@@ -2,62 +2,132 @@ package hibp
 
 import (
 	"context"
-	"github.com/turbot/steampipe-plugin-hibp/constants"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/turbot/steampipe-plugin-hibp/constants"
+	"github.com/turbot/steampipe-plugin-hibp/hibp/upstream"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
-	"github.com/wneessen/go-hibp"
 )
 
-func getHibpClient(ctx context.Context, d *plugin.QueryData) (*hibp.Client, error) {
-	// Try to load client from cache
-	if cachedData, ok := d.ConnectionCache.Get(ctx, constants.CacheKeyHibpClient); ok {
-		return cachedData.(*hibp.Client), nil
+// Environment variables used to point the plugin at a local/mock upstream and
+// to tune the resilience layer. They are documented in README and the
+// acceptance runner under cmd/acceptance.
+const (
+	envBaseURL         = "HIBP_BASE_URL"
+	envAPIBaseURL      = "HIBP_API_BASE_URL"
+	envPasswordBaseURL = "HIBP_PWD_BASE_URL"
+	envCacheCapacity   = "HIBP_CACHE_CAPACITY"
+	envRetryAttempts   = "HIBP_RETRY_MAX_ATTEMPTS"
+)
+
+// getUpstreamClient returns the connection-scoped resilient upstream client.
+//
+// The client is cached in the plugin connection cache so that all queries on
+// the same connection share one bounded LRU and one singleflight registry.
+// This is what makes repeated/concurrent requests for the same account or hash
+// prefix reuse results and coalesce into a single upstream call.
+func getUpstreamClient(ctx context.Context, d *plugin.QueryData) (*upstream.Client, error) {
+	if d != nil && d.ConnectionCache != nil {
+		if cached, ok := d.ConnectionCache.Get(ctx, constants.CacheKeyHibpUpstreamClient); ok {
+			if client, ok := cached.(*upstream.Client); ok && client != nil {
+				return client, nil
+			}
+		}
 	}
 
-	// Get apiKey
-	apiKey, err := getKeysFromConfig(ctx, d)
+	apiKey, err := getKeysFromConfig(d)
 	if err != nil {
 		return nil, err
 	}
 
-	// create the hibp client
-	client := createClient(ctx, apiKey)
+	cfg := upstream.Config{
+		APIBaseURL:      resolveAPIBaseURL(GetConfig(d.Connection)),
+		PasswordBaseURL: resolvePasswordBaseURL(GetConfig(d.Connection)),
+		APIKey:          apiKey,
+		UserAgent:       "Turbot Steampipe (+https://steampipe.io)",
+		CacheCapacity:   envInt(envCacheCapacity, upstream.DefaultCacheCapacity),
+		RequestTimeout:  3 * time.Second,
+		Retry:           upstream.DefaultRetryPolicy(),
+	}
+	if n := envInt(envRetryAttempts, 0); n > 0 {
+		cfg.Retry.MaxAttempts = n
+	}
 
-	// save client in cache
-	_ = d.ConnectionCache.Set(ctx, constants.CacheKeyHibpClient, client)
+	client := upstream.New(cfg)
+
+	if d != nil && d.ConnectionCache != nil {
+		// Cache the client for the connection lifetime (the connection cache
+		// applies its own TTL; the client's internal LRU remains bounded by
+		// capacity regardless).
+		_ = d.ConnectionCache.Set(ctx, constants.CacheKeyHibpUpstreamClient, client)
+	}
 
 	return client, nil
 }
 
-// getKeysFromConfig fetches the apiKey from the connection config
-// falls back to the environment variables if it cannot find one in the config
-func getKeysFromConfig(ctx context.Context, d *plugin.QueryData) (apiKey string, _ error) {
+// getKeysFromConfig fetches the API key from the connection config, falling
+// back to the HIBP_API_KEY environment variable. The key is optional: the
+// breach and password tables work anonymously.
+func getKeysFromConfig(d *plugin.QueryData) (string, error) {
 	config := GetConfig(d.Connection)
 
-	// Get the authorization publicKey
-	apiKey = os.Getenv(constants.EnvKeyApiKey)
+	apiKey := os.Getenv(constants.EnvKeyApiKey)
 	if config.ApiKey != nil {
 		apiKey = *config.ApiKey
 	}
 
-	// Return nil since some tables like `hibp_password` and `hibp_breach` don't need an API key
-	if len(apiKey) == 0 {
-		return "", nil
-	}
-
-	return apiKey, nil
+	return strings.TrimSpace(apiKey), nil
 }
 
-func createClient(ctx context.Context, apiKey string) *hibp.Client {
-	clientOptions := []hibp.Option{
-		hibp.WithAPIKey(apiKey),
-		hibp.WithUserAgent("Turbot Steampipe (+https://steampipe.io)"),
-		hibp.WithHTTPTimeout(3 * time.Second),
-		hibp.WithRateLimitSleep(),
+// resolveAPIBaseURL resolves the v3 API root with precedence:
+// connection config base_url > HIBP_API_BASE_URL > HIBP_BASE_URL > public HIBP.
+func resolveAPIBaseURL(cfg HibpConfig) string {
+	if v := strings.TrimSpace(deref(cfg.BaseURL)); v != "" {
+		return strings.TrimRight(v, "/")
 	}
+	if v := strings.TrimSpace(os.Getenv(envAPIBaseURL)); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv(envBaseURL)); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return upstream.DefaultAPIBaseURL
+}
 
-	cl := hibp.New(clientOptions...)
-	return &cl
+// resolvePasswordBaseURL resolves the Pwned Passwords range root. A config
+// base_url or HIBP_BASE_URL is assumed to be a single mock root serving all
+// endpoints; HIBP_PWD_BASE_URL overrides only the password endpoint.
+func resolvePasswordBaseURL(cfg HibpConfig) string {
+	if v := strings.TrimSpace(deref(cfg.BaseURL)); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv(envPasswordBaseURL)); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv(envBaseURL)); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return upstream.DefaultPasswordBaseURL
+}
+
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
 }

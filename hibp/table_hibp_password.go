@@ -5,7 +5,6 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
@@ -36,52 +35,93 @@ func tableHIBPPassword() *plugin.Table {
 	}
 }
 
+// ResolvePasswordSearch validates the password key columns and returns:
+//   - fullSearch: the normalized (lowercase) hash to filter returned rows
+//     against. For a plaintext input or a full 40-char hash this is the full
+//     SHA-1; for a hash_prefix it is the supplied prefix (at least 5 chars).
+//   - prefix5: the exactly-5-character lowercase prefix sent to the range API.
+//
+// Validation happens BEFORE any upstream call so illegal hash input produces
+// a clear error and never touches the network.
+func ResolvePasswordSearch(plaintext, hashQual, prefixQual string) (fullSearch, prefix5 string, err error) {
+	switch {
+	case strings.TrimSpace(hashQual) != "":
+		h := strings.ToLower(strings.TrimSpace(hashQual))
+		if len(h) != 40 {
+			return "", "", fmt.Errorf("'hash' must be exactly 40 characters hexadecimal (got %d characters)", len(strings.TrimSpace(hashQual)))
+		}
+		if !isHexString(h) {
+			return "", "", fmt.Errorf("'hash' is not a valid SHA-1 hash: must contain only hexadecimal characters")
+		}
+		return h, h[:5], nil
+
+	case strings.TrimSpace(prefixQual) != "":
+		p := strings.ToLower(strings.TrimSpace(prefixQual))
+		if len(p) < 5 {
+			return "", "", fmt.Errorf("'hash_prefix' must be at least 5 characters (got %d)", len(p))
+		}
+		if !isHexString(p) {
+			return "", "", fmt.Errorf("'hash_prefix' is not a valid SHA-1 hash prefix: must contain only hexadecimal characters")
+		}
+		return p, p[:5], nil
+
+	default:
+		sum := sha1.Sum([]byte(plaintext))
+		full := hex.EncodeToString(sum[:])
+		return full, full[:5], nil
+	}
+}
+
+// isHexString reports whether s contains only hexadecimal digits. It accepts
+// odd lengths (the 5-character range prefix is odd).
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+		case r >= 'a' && r <= 'f':
+		case r >= 'A' && r <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func listPasswords(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-
-	client, err := getHibpClient(ctx, d)
-
+	// Validate and normalize the query input first; invalid input is a clear,
+	// local error with no upstream request.
+	fullSearch, prefix5, err := ResolvePasswordSearch(
+		d.EqualsQualString("plaintext"),
+		d.EqualsQualString("hash"),
+		d.EqualsQualString("hash_prefix"),
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	hashPrefixToSearch := ""
-	if hash := d.EqualsQualString("hash"); len(hash) > 0 {
-		if len(hash) != 40 {
-			return nil, fmt.Errorf("'hash' must be exactly 40 characters hexadecimal")
-		}
-		// make sure that this is a valid hex string
-		dst := make([]byte, hex.DecodedLen(len(hash)))
-		if _, err := hex.Decode(dst, []byte(hash)); err != nil {
-			return nil, fmt.Errorf("'hash' is not a valid SHA-1 hash")
-		}
-		hashPrefixToSearch = hash
-	} else if prefix := d.EqualsQualString("hash_prefix"); len(prefix) > 0 {
-		hashPrefixToSearch = d.EqualsQualString("hash_prefix")
-		if len(hashPrefixToSearch) < 5 {
-			return nil, fmt.Errorf("'hash_prefix' must be at least 5 characters")
-		}
-
-		// make sure that this is a valid hex string
-		_, err := strconv.ParseUint(hashPrefixToSearch, 16, 64)
-		if err != nil {
-			return nil, fmt.Errorf("'hash_prefix' is not a valid SHA-1 hash prefix")
-		}
-	} else {
-		hashPrefixToSearch = fmt.Sprintf("%x", sha1.Sum([]byte(d.EqualsQualString("plaintext"))))
+	client, err := getUpstreamClient(ctx, d)
+	if err != nil {
+		return nil, err
 	}
 
-	matches, _, err := client.PwnedPassAPI.ListHashesPrefix(hashPrefixToSearch[:5])
+	matches, err := client.ListPasswordHashes(ctx, prefix5)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, match := range matches {
-		if match.Count > 0 && strings.HasPrefix(match.Hash, hashPrefixToSearch) {
+		if match.Count > 0 && strings.HasPrefix(match.Hash, fullSearch) {
 			row := &psswrdRow{
 				Match:      match,
-				HashPrefix: match.Hash[:len(hashPrefixToSearch)],
+				HashPrefix: match.Hash[:len(fullSearch)],
 			}
 
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			d.StreamListItem(ctx, row)
 			// Context can be cancelled due to manual cancellation or the limit has been hit
 			if d.RowsRemaining(ctx) < 1 {
