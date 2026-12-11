@@ -104,7 +104,7 @@ func TestListAndRevokeAllSessionsBySubject(t *testing.T) {
 	if _, err := manager.Resolve(ctx, second.Token); !errors.Is(err, sessiontoken.ErrInactive) {
 		t.Fatalf("second session remained active: %v", err)
 	}
-	if len(cache.records) != 1 {
+	if cache.count() != 1 {
 		t.Fatal("revoke all removed an unrelated cached session or left revoked sessions")
 	}
 	if err := manager.RevokeAll(ctx, "user_123"); err != nil {
@@ -153,7 +153,7 @@ func TestRevokeAllReportsCacheSynchronizationFailureAfterDurableSuccess(t *testi
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	cache.deleteErr = errors.New("cache unavailable")
+	cache.deleteError(errors.New("cache unavailable"))
 	if err := manager.RevokeAll(context.Background(), "user_123"); !errors.Is(err, sessiontoken.ErrCacheSync) {
 		t.Fatalf("revoke all cache failure: %v", err)
 	}
@@ -167,15 +167,15 @@ func TestResolveFallsBackToDurableStoreWhenCacheIsUnavailable(t *testing.T) {
 	now := time.Date(2026, time.September, 10, 12, 0, 0, 0, time.UTC)
 	store := newMemoryStore()
 	cache := newMemoryCache()
-	cache.setErr = errors.New("cache unavailable")
+	cache.setError(errors.New("cache unavailable"))
 	manager := newManager(t, store, cache, &now)
 
 	issued, err := manager.Create(ctx, subjectID)
 	if err != nil {
 		t.Fatalf("durable creation should survive cache failure: %v", err)
 	}
-	cache.getErr = errors.New("cache unavailable")
-	cache.setErr = nil
+	cache.getError(errors.New("cache unavailable"))
+	cache.setError(nil)
 
 	resolved, err := manager.Resolve(ctx, issued.Token)
 	if err != nil {
@@ -187,8 +187,8 @@ func TestResolveFallsBackToDurableStoreWhenCacheIsUnavailable(t *testing.T) {
 	if store.findCalls != 1 {
 		t.Fatalf("durable lookup calls = %d, want 1", store.findCalls)
 	}
-	if cache.setCalls != 2 {
-		t.Fatalf("cache population attempts = %d, want 2", cache.setCalls)
+	if cache.setCount() != 2 {
+		t.Fatalf("cache population attempts = %d, want 2", cache.setCount())
 	}
 }
 
@@ -205,7 +205,7 @@ func TestResolveRejectsInvalidCachedStateAndUsesDurableAuthority(t *testing.T) {
 
 	poisoned := issued.Record
 	poisoned.SubjectID = ""
-	cache.records[issued.Record.TokenHash] = poisoned
+	cache.seed(poisoned)
 
 	resolved, err := manager.Resolve(ctx, issued.Token)
 	if err != nil {
@@ -257,7 +257,7 @@ func TestRevocationAndRotationSurfaceCacheInvalidationFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	cache.deleteErr = errors.New("cache unavailable")
+	cache.deleteError(errors.New("cache unavailable"))
 
 	replacement, err := manager.Rotate(ctx, issued.Token)
 	if !errors.Is(err, sessiontoken.ErrCacheSync) {
@@ -275,6 +275,121 @@ func TestRevocationAndRotationSurfaceCacheInvalidationFailure(t *testing.T) {
 	}
 	if store.records[replacement.Record.TokenHash].RevokedAt == nil {
 		t.Fatal("durable session remained active after cache invalidation failure")
+	}
+}
+
+func TestFailedCacheDeleteCannotReauthenticateARevokedCredential(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, time.September, 10, 12, 0, 0, 0, time.UTC)
+	store := newMemoryStore()
+	cache := newMemoryCache()
+	manager := newManager(t, store, cache, &now)
+	issued, err := manager.Create(ctx, subjectID)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	// Simulate a cache that holds a fresh, still-active copy of the record
+	// while every delete attempt fails, which is what an unavailable cache
+	// layer looks like to the manager.
+	cache.deleteError(errors.New("cache unavailable"))
+	cache.seed(issued.Record)
+
+	if err := manager.Revoke(ctx, issued.Token); !errors.Is(err, sessiontoken.ErrCacheSync) {
+		t.Fatalf("revoke error = %v, want cache synchronization failure", err)
+	}
+	if store.records[issued.Record.TokenHash].RevokedAt == nil {
+		t.Fatal("durable session was not revoked")
+	}
+	if _, err := manager.Resolve(ctx, issued.Token); !errors.Is(err, sessiontoken.ErrInactive) {
+		t.Fatalf("resolve revoked credential with stale cache entry: got %v, want inactive", err)
+	}
+}
+
+func TestRevokeAllClearsCachedSessionsEvenWhenDeleteFails(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, time.September, 10, 12, 0, 0, 0, time.UTC)
+	store := newMemoryStore()
+	cache := newMemoryCache()
+	manager := newManager(t, store, cache, &now)
+	first, err := manager.Create(ctx, "user_123")
+	if err != nil {
+		t.Fatalf("create first session: %v", err)
+	}
+	second, err := manager.Create(ctx, "user_123")
+	if err != nil {
+		t.Fatalf("create second session: %v", err)
+	}
+	cache.deleteError(errors.New("cache unavailable"))
+
+	if err := manager.RevokeAll(ctx, "user_123"); !errors.Is(err, sessiontoken.ErrCacheSync) {
+		t.Fatalf("revoke all cache failure: %v", err)
+	}
+	for _, issued := range []sessiontoken.Issued{first, second} {
+		if store.records[issued.Record.TokenHash].RevokedAt == nil {
+			t.Fatal("durable session was not revoked")
+		}
+		if _, err := manager.Resolve(ctx, issued.Token); !errors.Is(err, sessiontoken.ErrInactive) {
+			t.Fatalf("resolve revoked credential after failed cache cleanup: got %v, want inactive", err)
+		}
+	}
+	records, err := manager.List(ctx, "user_123")
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	for _, record := range records {
+		if record.ActiveAt(now) {
+			t.Fatal("listing still reports an active session after revoke all")
+		}
+	}
+}
+
+func TestUnavailableCacheFallsBackToDurableAuthorityForRevocation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, time.September, 10, 12, 0, 0, 0, time.UTC)
+	store := newMemoryStore()
+	cache := newMemoryCache()
+	manager := newManager(t, store, cache, &now)
+	issued, err := manager.Create(ctx, subjectID)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	cache.getError(errors.New("cache unavailable"))
+	cache.setError(errors.New("cache unavailable"))
+	cache.deleteError(errors.New("cache unavailable"))
+
+	if err := manager.RevokeAll(ctx, subjectID); !errors.Is(err, sessiontoken.ErrCacheSync) {
+		t.Fatalf("revoke all with unavailable cache: %v", err)
+	}
+	resolved, err := manager.Resolve(ctx, issued.Token)
+	if !errors.Is(err, sessiontoken.ErrInactive) || resolved.ID != "" {
+		t.Fatalf("resolve with unavailable cache: record=%+v err=%v, want inactive", resolved, err)
+	}
+}
+
+func TestRevokedCredentialStaysUsableOnlyWhileTheCacheEntryCouldBeStale(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, time.September, 10, 12, 0, 0, 0, time.UTC)
+	now := start
+	store := newMemoryStore()
+	cache := newMemoryCache()
+	manager := newManager(t, store, cache, &now)
+	issued, err := manager.Create(ctx, subjectID)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	cache.deleteError(errors.New("cache unavailable"))
+	cache.seed(issued.Record)
+	if err := manager.Revoke(ctx, issued.Token); !errors.Is(err, sessiontoken.ErrCacheSync) {
+		t.Fatalf("revoke error = %v, want cache synchronization failure", err)
+	}
+
+	// Once the cache TTL that guarded the stale copy has elapsed, a later
+	// resolve can consult the cache again and still reaches the durable
+	// authority, which must reject the credential.
+	now = start.Add(5*time.Minute + time.Minute)
+	cache.deleteError(nil)
+	if _, err := manager.Resolve(ctx, issued.Token); !errors.Is(err, sessiontoken.ErrInactive) {
+		t.Fatalf("resolve after guard window: got %v, want inactive", err)
 	}
 }
 
@@ -387,8 +502,8 @@ func TestCacheTTLNeverExceedsSessionExpiry(t *testing.T) {
 	if _, err := manager.Create(context.Background(), subjectID); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if cache.lastTTL != time.Minute {
-		t.Fatalf("cache TTL = %v, want %v", cache.lastTTL, time.Minute)
+	if cache.ttl() != time.Minute {
+		t.Fatalf("cache TTL = %v, want %v", cache.ttl(), time.Minute)
 	}
 }
 
@@ -535,6 +650,7 @@ func (store *memoryStore) RevokeAll(_ context.Context, subjectID string, revoked
 }
 
 type memoryCache struct {
+	mu        sync.Mutex
 	records   map[sessiontoken.TokenHash]sessiontoken.Record
 	getErr    error
 	setErr    error
@@ -548,6 +664,8 @@ func newMemoryCache() *memoryCache {
 }
 
 func (cache *memoryCache) Get(_ context.Context, tokenHash sessiontoken.TokenHash) (sessiontoken.Record, error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 	if cache.getErr != nil {
 		return sessiontoken.Record{}, cache.getErr
 	}
@@ -559,6 +677,8 @@ func (cache *memoryCache) Get(_ context.Context, tokenHash sessiontoken.TokenHas
 }
 
 func (cache *memoryCache) Set(_ context.Context, record sessiontoken.Record, ttl time.Duration) error {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 	cache.setCalls++
 	cache.lastTTL = ttl
 	if cache.setErr != nil {
@@ -569,9 +689,53 @@ func (cache *memoryCache) Set(_ context.Context, record sessiontoken.Record, ttl
 }
 
 func (cache *memoryCache) Delete(_ context.Context, tokenHash sessiontoken.TokenHash) error {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 	if cache.deleteErr != nil {
 		return cache.deleteErr
 	}
 	delete(cache.records, tokenHash)
 	return nil
+}
+
+func (cache *memoryCache) seed(record sessiontoken.Record) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.records[record.TokenHash] = record
+}
+
+func (cache *memoryCache) deleteError(err error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.deleteErr = err
+}
+
+func (cache *memoryCache) setError(err error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.setErr = err
+}
+
+func (cache *memoryCache) getError(err error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.getErr = err
+}
+
+func (cache *memoryCache) count() int {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return len(cache.records)
+}
+
+func (cache *memoryCache) setCount() int {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.setCalls
+}
+
+func (cache *memoryCache) ttl() time.Duration {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.lastTTL
 }

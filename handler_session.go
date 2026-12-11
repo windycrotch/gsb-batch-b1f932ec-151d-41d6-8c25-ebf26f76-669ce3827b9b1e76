@@ -49,6 +49,14 @@ func (handler *httpHandler) listSessions(response http.ResponseWriter, request *
 	writeJSON(response, http.StatusOK, sessionsResponse{Sessions: sessions})
 }
 
+// revocationComplete reports whether a revocation call reached a consistent
+// state. ErrCacheSync means the durable revocation is committed and the local
+// cache guard keeps the old credential unusable, so the request can still
+// succeed; only a failed durable write is an actual error.
+func revocationComplete(err error) bool {
+	return err == nil || errors.Is(err, sessiontoken.ErrCacheSync)
+}
+
 func (handler *httpHandler) revokeSession(response http.ResponseWriter, request *http.Request) {
 	current, ok := handler.requireSession(response, request, false)
 	if !ok {
@@ -68,7 +76,7 @@ func (handler *httpHandler) revokeSession(response http.ResponseWriter, request 
 			request.Context(), current.SubjectID, input.SessionID,
 		)
 	}
-	if err != nil {
+	if !revocationComplete(err) {
 		writeSessionError(response, err)
 		return
 	}
@@ -83,7 +91,7 @@ func (handler *httpHandler) revokeOtherSessions(response http.ResponseWriter, re
 	if !ok {
 		return
 	}
-	if err := handler.revokeAllSessions(request, current.SubjectID); err != nil {
+	if err := handler.revokeAllSessions(request, current.SubjectID); !revocationComplete(err) {
 		writeSessionError(response, err)
 		return
 	}
@@ -96,7 +104,7 @@ func (handler *httpHandler) revokeSessions(response http.ResponseWriter, request
 	if !ok {
 		return
 	}
-	if err := handler.revokeAllSessions(request, current.SubjectID); err != nil {
+	if err := handler.revokeAllSessions(request, current.SubjectID); !revocationComplete(err) {
 		writeSessionError(response, err)
 		return
 	}

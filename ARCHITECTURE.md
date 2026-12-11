@@ -56,6 +56,15 @@ one storage operation. Account-wide revocation then removes each affected
 session from the optional cache; durable success is preserved if cache cleanup
 needs retrying.
 
+Revocation, rotation, and cache invalidation converge on one state: once the
+durable write commits, no later resolution accepts the credential, whether the
+cache is available or not. When a cache delete fails, the manager records the
+credential in a bounded local revocation barrier for one cache TTL and, when it
+can, overwrites the entry with a revoked tombstone. Every resolve consults that
+barrier before trusting a cache hit. A failed delete therefore never rolls back
+the durable revocation and never re-authenticates the old credential; the route
+reports success, and only a failed durable write counts as a revocation error.
+
 ### JWT access and refresh tokens
 
 ```text
@@ -72,8 +81,11 @@ opaque refresh token
 
 After validating a JWT, Authlier checks the stored session so a revoked session
 cannot authenticate. Reusing an old refresh token revokes the session and its
-refresh tokens. The initial access session and refresh token are stored in one
-atomic adapter operation.
+refresh tokens. Exchange is single-use even under concurrency: exactly one
+concurrent rotation can succeed, and every other attempt on the same token
+reports reuse, inactive, or not-found, revokes the whole session, and leaves no
+usable credential behind. The initial access session and refresh token are
+stored in one atomic adapter operation.
 
 ## Passwords
 

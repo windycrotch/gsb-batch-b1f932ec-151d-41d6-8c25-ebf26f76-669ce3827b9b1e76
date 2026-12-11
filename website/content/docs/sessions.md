@@ -133,9 +133,34 @@ auth, err := authlier.New(authlier.Config{
 ```
 
 A cache miss or outage falls back to the configured database. Revocation is
-written to the database before cached state is removed. Bearer sessions do not
-use this cache; every access token is checked against its durable session so
-revocation remains observable.
+written to the database before cached state is removed. The database remains
+authoritative even when cache cleanup fails: the revoked credential is barred
+from cache hits for one cache TTL, so a stale entry can never re-authenticate a
+credential the database already rejects. The revocation route therefore still
+succeeds in that case; a failure to write the revocation itself is the only
+revocation error. Bearer sessions do not use this cache; every access token is
+checked against its durable session so revocation remains observable.
+
+## Verify the revocation and cache guarantees locally
+
+Run the repeatable local sample to check the behavior and timing objectives on
+one machine, with in-memory storage and cache and no external services:
+
+```bash
+go run ./examples/sessionconsistency
+```
+
+By default it drives 200 concurrent clients for 30 seconds and asserts that
+cached resolution stays within 5ms P95 and durable resolution within 20ms P95,
+that revoking every session rejects the old credential immediately and leaves no
+active session within one second, that a refresh-token exchange race succeeds at
+most once and invalidates the whole session, and that an unavailable cache never
+re-authenticates a durably revoked credential. Shorten the window for a quick
+check:
+
+```bash
+go run ./examples/sessionconsistency -duration=5s -concurrency=64
+```
 
 Continue with [Bearer tokens](/docs/bearer-tokens) when your application chooses
 access and refresh tokens instead of an HttpOnly cookie.

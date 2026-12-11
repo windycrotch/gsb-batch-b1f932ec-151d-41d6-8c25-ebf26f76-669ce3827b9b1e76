@@ -3,6 +3,7 @@ package refreshtoken_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -86,32 +87,48 @@ func TestConcurrentRefreshTokenReuseRevokesTheSession(t *testing.T) {
 		t.Fatalf("create refresh token: %v", err)
 	}
 
-	errorsFound := make(chan error, 2)
-	for range 2 {
+	// Thirty-two clients race on the same refresh token. Exactly one exchange
+	// may succeed; every other attempt must fail and must leave the session
+	// fully invalidated.
+	const attempts = 32
+	results := make(chan error, attempts)
+	var wait sync.WaitGroup
+	for range attempts {
+		wait.Add(1)
 		go func() {
+			defer wait.Done()
 			_, rotateErr := manager.Rotate(ctx, issued.Token)
-			errorsFound <- rotateErr
+			results <- rotateErr
 		}()
 	}
-	var successes, reuses int
-	for range 2 {
-		err := <-errorsFound
-		switch {
-		case err == nil:
+	wait.Wait()
+	close(results)
+	var successes int
+	for err := range results {
+		if err == nil {
 			successes++
-		case errors.Is(err, refreshtoken.ErrReuseDetected):
-			reuses++
-		default:
-			t.Fatalf("unexpected rotation result: %v", err)
+			continue
+		}
+		if !errors.Is(err, refreshtoken.ErrReuseDetected) &&
+			!errors.Is(err, refreshtoken.ErrInactive) &&
+			!errors.Is(err, refreshtoken.ErrNotFound) &&
+			!errors.Is(err, refreshtoken.ErrConflict) {
+			t.Errorf("unexpected rotation result: %v", err)
 		}
 	}
-	if successes != 1 || reuses != 1 {
-		t.Fatalf("rotation outcomes: successes=%d reuses=%d", successes, reuses)
+	if successes != 1 {
+		t.Fatalf("concurrent refresh exchanges: successes=%d, want exactly 1", successes)
+	}
+	if !store.sessionsRevoked[issued.Record.SessionID] {
+		t.Fatal("concurrent reuse did not revoke the durable session")
 	}
 	for _, record := range store.snapshot() {
 		if record.RevokedAt == nil {
 			t.Fatal("concurrent reuse left a session refresh token active")
 		}
+	}
+	if _, err := manager.Resolve(ctx, issued.Token); !errors.Is(err, refreshtoken.ErrInactive) {
+		t.Fatalf("resolve consumed token: got %v, want inactive", err)
 	}
 }
 
@@ -161,13 +178,15 @@ func (store *memoryStore) Rotate(
 	defer store.mu.Unlock()
 	current, exists := store.records[currentHash]
 	if !exists {
+		store.revokeSessionLocked(current.SessionID, rotatedAt)
 		return refreshtoken.ErrNotFound
 	}
 	if current.RotatedAt != nil {
-		store.revokeSession(current.SessionID, rotatedAt)
+		store.revokeSessionLocked(current.SessionID, rotatedAt)
 		return refreshtoken.ErrReuseDetected
 	}
 	if !current.ActiveAt(rotatedAt) {
+		store.revokeSessionLocked(current.SessionID, rotatedAt)
 		return refreshtoken.ErrInactive
 	}
 	if _, exists := store.records[replacement.TokenHash]; exists {
@@ -182,11 +201,14 @@ func (store *memoryStore) Rotate(
 func (store *memoryStore) RevokeSession(_ context.Context, sessionID string, revokedAt time.Time) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	store.revokeSession(sessionID, revokedAt)
+	store.revokeSessionLocked(sessionID, revokedAt)
 	return nil
 }
 
-func (store *memoryStore) revokeSession(sessionID string, revokedAt time.Time) {
+func (store *memoryStore) revokeSessionLocked(sessionID string, revokedAt time.Time) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
 	store.sessionsRevoked[sessionID] = true
 	for tokenHash, record := range store.records {
 		if record.SessionID == sessionID && record.RevokedAt == nil {

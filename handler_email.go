@@ -121,7 +121,7 @@ func (handler *httpHandler) resetPassword(response http.ResponseWriter, request 
 		return
 	}
 	if handler.auth.revokeSessionsOnPasswordReset {
-		if err := handler.revokeAllSessions(request, user.ID); err != nil {
+		if err := handler.revokeAllSessions(request, user.ID); !revocationComplete(err) {
 			writeError(response, http.StatusInternalServerError, "session_revocation_failed")
 			return
 		}

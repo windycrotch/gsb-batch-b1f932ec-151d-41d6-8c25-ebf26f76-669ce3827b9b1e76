@@ -74,9 +74,11 @@ Session: authlier.SessionConfig{
 },
 ```
 
-This cache works only with cookie sessions. The database remains authoritative. A cache miss or cache error falls back to
-the database, while revocation updates the database before removing cached
-state.
+This cache works only with cookie sessions. The database remains authoritative.
+A cache miss or cache error falls back to the database, and revocation updates
+the database before removing cached state. If the delete fails, the revocation
+still stands: the revoked credential is barred from cache hits for one cache
+TTL, so it cannot authenticate again even while the stale entry remains.
 
 ## Enable TOTP encryption
 

@@ -131,6 +131,16 @@ func (manager *Manager) Rotate(ctx context.Context, rawToken string) (Issued, er
 			if errors.Is(err, ErrConflict) {
 				continue
 			}
+			// At most one exchange of a given token may succeed. Once the
+			// durable store reports the token as consumed, revoked, expired, or
+			// missing, the whole session is invalidated so a concurrent loser
+			// can never leave a usable session behind. Revocation is idempotent,
+			// so this is safe even when the store already revoked the session.
+			if errors.Is(err, ErrReuseDetected) || errors.Is(err, ErrInactive) || errors.Is(err, ErrNotFound) {
+				if strings.TrimSpace(current.SessionID) != "" {
+					_ = manager.store.RevokeSession(ctx, current.SessionID, manager.now().UTC())
+				}
+			}
 			return Issued{}, fmt.Errorf("rotate refresh token: %w", err)
 		}
 		return replacement, nil

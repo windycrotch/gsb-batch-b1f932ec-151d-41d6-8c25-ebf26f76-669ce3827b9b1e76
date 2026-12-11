@@ -689,11 +689,12 @@ func (store *handlerSessionStore) Revoke(
 func (store *handlerSessionStore) RevokeAll(
 	_ context.Context,
 	subjectID string,
-	_ time.Time,
+	revokedAt time.Time,
 ) ([]sessiontoken.Record, error) {
 	if subjectID != store.record.SubjectID {
 		return nil, sessiontoken.ErrNotFound
 	}
 	store.revokedAll = true
+	store.record.RevokedAt = &revokedAt
 	return []sessiontoken.Record{store.record}, nil
 }

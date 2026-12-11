@@ -328,8 +328,9 @@ func (handler *httpHandler) signOut(response http.ResponseWriter, request *http.
 	}
 	cookie, err := request.Cookie(handler.cookie.Name)
 	if err == nil {
-		if err := handler.auth.sessions.Revoke(request.Context(), cookie.Value); err != nil &&
-			!errors.Is(err, sessiontoken.ErrNotFound) && !errors.Is(err, sessiontoken.ErrInvalidToken) {
+		if revokeErr := handler.auth.sessions.Revoke(request.Context(), cookie.Value); revokeErr != nil &&
+			!revocationComplete(revokeErr) &&
+			!errors.Is(revokeErr, sessiontoken.ErrNotFound) && !errors.Is(revokeErr, sessiontoken.ErrInvalidToken) {
 			writeError(response, http.StatusInternalServerError, "sign_out_failed")
 			return
 		}
