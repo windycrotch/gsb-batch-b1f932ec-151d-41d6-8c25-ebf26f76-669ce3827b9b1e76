@@ -14,13 +14,13 @@ import (
 	"github.com/database64128/ddns-go/provider"
 )
 
-const (
-	baseURL = "https://api.cloudflare.com/client/v4"
-)
+// DefaultBaseURL is the default Cloudflare API base URL.
+const DefaultBaseURL = "https://api.cloudflare.com/client/v4"
 
 // Client is a Cloudflare API client for managing DNS records.
 type Client struct {
 	client              *http.Client
+	baseURL             string
 	authorizationHeader string
 }
 
@@ -28,11 +28,21 @@ type Client struct {
 //
 // If client is nil, [http.DefaultClient] is used.
 func NewClient(client *http.Client, token string) *Client {
+	return NewClientWithBaseURL(client, DefaultBaseURL, token)
+}
+
+// NewClientWithBaseURL creates a new [Client] that talks to the Cloudflare API
+// at the given base URL. This is primarily useful for testing against a fake
+// API server.
+//
+// If client is nil, [http.DefaultClient] is used.
+func NewClientWithBaseURL(client *http.Client, baseURL, token string) *Client {
 	if client == nil {
 		client = http.DefaultClient
 	}
 	return &Client{
 		client:              client,
+		baseURL:             baseURL,
 		authorizationHeader: "Bearer " + token,
 	}
 }
@@ -40,28 +50,28 @@ func NewClient(client *http.Client, token string) *Client {
 // ListDNSRecords lists DNS records in a zone.
 func (c *Client) ListDNSRecords(ctx context.Context, zoneID string, req *ListDNSRecordsRequest) ([]DNSRecord, error) {
 	return clientDo[[]DNSRecord](c.client, c.authorizationHeader, func() (*http.Request, error) {
-		return req.NewRequest(ctx, zoneID)
+		return req.NewRequest(ctx, c.baseURL, zoneID)
 	})
 }
 
 // CreateDNSRecord creates a DNS record in a zone.
 func (c *Client) CreateDNSRecord(ctx context.Context, zoneID string, record *DNSRecord) (DNSRecord, error) {
 	return clientDo[DNSRecord](c.client, c.authorizationHeader, func() (*http.Request, error) {
-		return record.NewCreateRequest(ctx, zoneID)
+		return record.NewCreateRequest(ctx, c.baseURL, zoneID)
 	})
 }
 
 // UpdateDNSRecord updates a DNS record in a zone.
 func (c *Client) UpdateDNSRecord(ctx context.Context, zoneID, recordID string, req *UpdateDNSRecordRequest) (DNSRecord, error) {
 	return clientDo[DNSRecord](c.client, c.authorizationHeader, func() (*http.Request, error) {
-		return req.NewRequest(ctx, zoneID, recordID)
+		return req.NewRequest(ctx, c.baseURL, zoneID, recordID)
 	})
 }
 
 // DeleteDNSRecord deletes a DNS record in a zone.
 func (c *Client) DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error {
 	_, err := clientDo[DNSRecord](c.client, c.authorizationHeader, func() (*http.Request, error) {
-		return NewDeleteRequest(ctx, zoneID, recordID)
+		return NewDeleteRequest(ctx, c.baseURL, zoneID, recordID)
 	})
 	return err
 }
@@ -96,7 +106,7 @@ type ListDNSRecordsRequest struct {
 }
 
 // NewRequest creates a new request to list DNS records.
-func (r *ListDNSRecordsRequest) NewRequest(ctx context.Context, zoneID string) (*http.Request, error) {
+func (r *ListDNSRecordsRequest) NewRequest(ctx context.Context, baseURL, zoneID string) (*http.Request, error) {
 	values := url.Values{}
 	urlValuesSetStringIfNotEmpty(values, "name", r.Name)
 	urlValuesSetStringIfNotEmpty(values, "type", r.Type)
@@ -166,7 +176,7 @@ type UpdateDNSRecordRequest struct {
 }
 
 // NewRequest creates a new request to update a DNS record.
-func (r *UpdateDNSRecordRequest) NewRequest(ctx context.Context, zoneID, recordID string) (*http.Request, error) {
+func (r *UpdateDNSRecordRequest) NewRequest(ctx context.Context, baseURL, zoneID, recordID string) (*http.Request, error) {
 	url := fmt.Sprintf("%s/zones/%s/dns_records/%s", baseURL, zoneID, recordID)
 	return httpreq.NewJSONRequest(ctx, http.MethodPatch, url, r)
 }
@@ -193,13 +203,13 @@ type DNSRecord struct {
 }
 
 // NewCreateRequest creates a new request to create a DNS record.
-func (r *DNSRecord) NewCreateRequest(ctx context.Context, zoneID string) (*http.Request, error) {
+func (r *DNSRecord) NewCreateRequest(ctx context.Context, baseURL, zoneID string) (*http.Request, error) {
 	url := fmt.Sprintf("%s/zones/%s/dns_records", baseURL, zoneID)
 	return httpreq.NewJSONRequest(ctx, http.MethodPost, url, r)
 }
 
 // NewDeleteRequest creates a new request to delete a DNS record.
-func NewDeleteRequest(ctx context.Context, zoneID, recordID string) (*http.Request, error) {
+func NewDeleteRequest(ctx context.Context, baseURL, zoneID, recordID string) (*http.Request, error) {
 	url := fmt.Sprintf("%s/zones/%s/dns_records/%s", baseURL, zoneID, recordID)
 	return http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 }

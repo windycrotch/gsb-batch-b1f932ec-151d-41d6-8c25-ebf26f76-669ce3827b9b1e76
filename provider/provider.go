@@ -33,7 +33,23 @@ type RecordKeeper interface {
 	//
 	// When the API response indicates a failure, the returned error must wrap
 	// [ErrAPIResponseFailure].
+	//
+	// If ctx is canceled or otherwise becomes done while the sync is in
+	// progress, implementations should leave the managed records in a
+	// consistent state, either by completing the sync or by reverting
+	// partially applied writes before returning.
 	SyncRecords(ctx context.Context) error
+
+	// PendingWriteCount returns the number of write requests the next
+	// [RecordKeeper.SyncRecords] call would issue, assuming no source changes
+	// in between.
+	//
+	// Callers use this to avoid no-op syncs and to rate-limit write traffic.
+	PendingWriteCount() int
+
+	// LastSyncWriteCount returns the number of write requests issued by the
+	// most recent [RecordKeeper.SyncRecords] call.
+	LastSyncWriteCount() int
 }
 
 // BaseKeeperConfig contains universal configuration options for a record keeper.
