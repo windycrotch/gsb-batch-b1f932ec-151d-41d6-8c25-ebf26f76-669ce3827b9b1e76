@@ -856,6 +856,13 @@ func (v *validator) steps(path string, steps []any, scope stepScope) {
 			}
 		case "http.request":
 			require("url")
+			if n, ok := sm["timeout_seconds"].(float64); ok {
+				if n < 1 || n > 300 || n != float64(int(n)) {
+					v.errorf(p+".timeout_seconds", "must be a whole number of seconds between 1 and 300")
+				}
+			} else if sm["timeout_seconds"] != nil {
+				v.errorf(p+".timeout_seconds", "must be a whole number of seconds between 1 and 300")
+			}
 		case "email.send":
 			if len(asSlice(sm["to"])) == 0 {
 				v.errorf(p+".to", "email.send requires at least one recipient")

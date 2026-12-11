@@ -64,6 +64,7 @@ type testAPI struct {
 	t       *testing.T
 	handler http.Handler
 	dbPath  string
+	pools   *tenant.PoolManager
 }
 
 func newTestAPI(t *testing.T) *testAPI {
@@ -111,12 +112,19 @@ func newTestAPIServing(t *testing.T, projectJSON string, asDefault bool) *testAP
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { errLog.Close() })
+	// Close the pooled connections and error log before t.TempDir removes
+	// the data directory, otherwise the open WAL connection keeps the
+	// SQLite file locked on Windows and TempDir cleanup fails.
+	t.Cleanup(func() {
+		pools.CloseAll()
+		errLog.Close()
+	})
 
 	return &testAPI{
 		t:       t,
 		handler: NewRouter(tenant.NewCachedStore(store), pools, errLog, cfg, nil),
 		dbPath:  filepath.Join(p.DataDir(), p.TenantID()+".db"),
+		pools:   pools,
 	}
 }
 

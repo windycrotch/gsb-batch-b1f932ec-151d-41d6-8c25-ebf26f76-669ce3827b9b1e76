@@ -14,6 +14,9 @@ import (
 )
 
 func ExecuteEmailSend(ctx context.Context, step *tenant.FunctionStep, pCtx *PipelineContext, deps *StepDeps) (err error) {
+	if err := assertExternalEffectAllowed(ctx, "email.send", deps); err != nil {
+		return err
+	}
 	defer func() {
 		if err != nil {
 			logEmailSendFailure(deps, step, err)
@@ -128,6 +131,18 @@ func ExecuteEmailSend(ctx context.Context, step *tenant.FunctionStep, pCtx *Pipe
 	if err != nil {
 		return fmt.Errorf("email.send: smtp send failed: %w", err)
 	}
+
+	// The message is delivered (or the sandbox captured it); record it so
+	// a later failure can name the email that could not be unsent.
+	label := step.Assign
+	if label == "" {
+		label = "email.send"
+	}
+	recordExternalEffect(ctx, ExternalEffect{
+		Type:   "email.send",
+		Label:  label,
+		Target: "to:" + strings.Join(to, ","),
+	})
 
 	if step.Assign != "" {
 		result := map[string]any{

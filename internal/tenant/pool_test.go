@@ -16,6 +16,7 @@ import (
 func TestGetPool_IsolatesByDBName(t *testing.T) {
 	dir := t.TempDir()
 	pm := NewPoolManager(&config.Config{DataDir: dir})
+	t.Cleanup(pm.CloseAll)
 	ctx := context.Background()
 
 	cfgA := &TenantConfig{DBName: "tenant_a"} // Schema.TenantID is "" (zero value)
@@ -81,6 +82,7 @@ func TestGetPool_MigratesOldAuthSchema(t *testing.T) {
 	old.Close()
 
 	pm := NewPoolManager(&config.Config{DataDir: dir})
+	t.Cleanup(pm.CloseAll)
 	db, err := pm.GetPool(ctx, &TenantConfig{DBName: "shop", AuthEnabled: true})
 	if err != nil {
 		t.Fatal(err)

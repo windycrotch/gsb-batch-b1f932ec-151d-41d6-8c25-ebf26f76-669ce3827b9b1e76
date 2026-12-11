@@ -1,0 +1,75 @@
+{
+  "name": "recovery_demo",
+  "schema": {
+    "tables": [
+      {
+        "name": "orders",
+        "columns": [
+          { "name": "id", "type": "uuid", "primary": true },
+          { "name": "tag", "type": "varchar" },
+          { "name": "n", "type": "int" }
+        ]
+      }
+    ]
+  },
+  "functions": {
+    "place_order": {
+      "route": {
+        "path": "/fn/orders",
+        "method": "POST",
+        "input": {
+          "id":   { "type": "string", "required": true },
+          "fail": { "type": "boolean" }
+        }
+      },
+      "steps": [
+        {
+          "type": "http.request",
+          "method": "GET",
+          "url": "http://127.0.0.1:18090/upstream",
+          "timeout_seconds": 2,
+          "assign": "upstream"
+        },
+        {
+          "type": "db.insert",
+          "table": "orders",
+          "data": { "id": "{{request.id}}-1", "tag": "{{request.id}}", "n": 1 }
+        },
+        {
+          "type": "db.insert",
+          "table": "orders",
+          "data": { "id": "{{request.id}}-2", "tag": "{{request.id}}", "n": 2 }
+        },
+        {
+          "type": "db.insert",
+          "table": "orders",
+          "data": { "id": "{{request.id}}-3", "tag": "{{request.id}}", "n": 3 }
+        },
+        {
+          "type": "if",
+          "condition": "{{request.fail}} == true",
+          "then": [
+            { "type": "fail", "status_code": 500, "message": "forced failure after writes" }
+          ]
+        },
+        {
+          "type": "response",
+          "data": { "ok": true, "upstream_status": "{{upstream.__status}}" }
+        }
+      ]
+    },
+    "slow_call": {
+      "route": { "path": "/fn/slow", "method": "GET" },
+      "steps": [
+        {
+          "type": "http.request",
+          "method": "GET",
+          "url": "http://127.0.0.1:18090/slow",
+          "timeout_seconds": 1,
+          "assign": "upstream"
+        },
+        { "type": "response", "data": { "upstream": "{{upstream}}" } }
+      ]
+    }
+  }
+}

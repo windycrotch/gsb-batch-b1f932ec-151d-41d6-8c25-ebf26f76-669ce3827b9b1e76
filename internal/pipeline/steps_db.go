@@ -54,7 +54,7 @@ func ExecuteDBSelect(ctx context.Context, step *tenant.FunctionStep, pCtx *Pipel
 
 	sql, args := query.BuildSelect(table.Name, columns, whereSql, whereArgs, orderSQL, pageSQL, pageArgs)
 
-	rows, err := deps.DBPool.Query(ctx, sql, args...)
+	rows, err := QuerierForRead(ctx, deps).Query(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("db.select: query failed: %w", err)
 	}
@@ -97,7 +97,7 @@ func includeRelated(ctx context.Context, includes []tenant.StepInclude, table *t
 		reqs[i] = query.IncludeRequest{TableID: related.UUID, Select: inc.Columns}
 	}
 	allow := func(*tenant.SchemaTable) (string, []any, error) { return "", nil, nil }
-	return query.ResolveIncludes(ctx, deps.DBPool, table.UUID, rows, reqs, deps.Schema, deps.Timezone, allow)
+	return query.ResolveIncludes(ctx, QuerierForRead(ctx, deps), table.UUID, rows, reqs, deps.Schema, deps.Timezone, allow)
 }
 
 // ExecuteDBAggregate executes a db.aggregate step: count/sum/avg/min/max over
@@ -165,7 +165,7 @@ func ExecuteDBAggregate(ctx context.Context, step *tenant.FunctionStep, pCtx *Pi
 	sql += orderSQL + pageSQL
 	args = append(args, pageArgs...)
 
-	rows, err := deps.DBPool.Query(ctx, sql, args...)
+	rows, err := QuerierForRead(ctx, deps).Query(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("db.aggregate: query failed: %w", err)
 	}
@@ -317,7 +317,11 @@ func ExecuteDBInsert(ctx context.Context, step *tenant.FunctionStep, pCtx *Pipel
 	}
 
 	insertSQL, args := query.BuildInsert(table.Name, resolvedData)
-	results, err := tenant.WriteWithChanges(ctx, deps.DBPool, deps.Config, table.Name, tenant.OpInsert, func(q tenant.Querier) ([]map[string]any, error) {
+	writeQ, err := QuerierForWrite(ctx, deps)
+	if err != nil {
+		return fmt.Errorf("db.insert: %w", err)
+	}
+	results, err := tenant.WriteWithChanges(ctx, writeQ, deps.Config, table.Name, tenant.OpInsert, func(q tenant.Querier) ([]map[string]any, error) {
 		res, err := q.Exec(ctx, insertSQL, args...)
 		if err != nil {
 			return nil, fmt.Errorf("exec failed: %w", err)
@@ -367,7 +371,11 @@ func ExecuteDBUpdate(ctx context.Context, step *tenant.FunctionStep, pCtx *Pipel
 	}
 
 	updateSQL, args := query.BuildUpdate(table.Name, resolvedData, whereSql, whereArgs)
-	results, err := tenant.WriteWithChanges(ctx, deps.DBPool, deps.Config, table.Name, tenant.OpUpdate, func(q tenant.Querier) ([]map[string]any, error) {
+	writeQ, err := QuerierForWrite(ctx, deps)
+	if err != nil {
+		return fmt.Errorf("db.update: %w", err)
+	}
+	results, err := tenant.WriteWithChanges(ctx, writeQ, deps.Config, table.Name, tenant.OpUpdate, func(q tenant.Querier) ([]map[string]any, error) {
 		return query.QueryMaps(ctx, q, deps.Timezone, updateSQL+" RETURNING *", args...)
 	})
 	if err != nil {
@@ -403,9 +411,13 @@ func ExecuteDBDelete(ctx context.Context, step *tenant.FunctionStep, pCtx *Pipel
 
 	sql, args := query.BuildDelete(table.Name, whereSql, whereArgs)
 	var affected int64
+	writeQ, err := QuerierForWrite(ctx, deps)
+	if err != nil {
+		return fmt.Errorf("db.delete: %w", err)
+	}
 	if deps.Config.WantsChanges(table.Name, tenant.OpDelete) {
 		// Webhooks and realtime get the deleted rows: RETURNING reads exactly those.
-		deleted, err := tenant.WriteWithChanges(ctx, deps.DBPool, deps.Config, table.Name, tenant.OpDelete, func(q tenant.Querier) ([]map[string]any, error) {
+		deleted, err := tenant.WriteWithChanges(ctx, writeQ, deps.Config, table.Name, tenant.OpDelete, func(q tenant.Querier) ([]map[string]any, error) {
 			return query.QueryMaps(ctx, q, deps.Timezone, sql+" RETURNING *", args...)
 		})
 		if err != nil {
@@ -413,7 +425,7 @@ func ExecuteDBDelete(ctx context.Context, step *tenant.FunctionStep, pCtx *Pipel
 		}
 		affected = int64(len(deleted))
 	} else {
-		res, err := deps.DBPool.Exec(ctx, sql, args...)
+		res, err := writeQ.Exec(ctx, sql, args...)
 		if err != nil {
 			return fmt.Errorf("db.delete: query failed: %w", err)
 		}

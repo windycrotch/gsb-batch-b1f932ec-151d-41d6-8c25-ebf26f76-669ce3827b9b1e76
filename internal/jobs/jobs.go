@@ -69,10 +69,14 @@ func Run(ctx context.Context, cfg *tenant.TenantConfig, db *tenant.DB, j tenant.
 		FunctionName:      fn.Name,
 		Timezone:          loc,
 	}
-	err := pipeline.Execute(ctx, fn.Steps, pCtx, deps)
+	// A job run is the same recoverable execution unit as an HTTP request:
+	// all of its writes commit together or are rolled back together.
+	runUnitCtx := pipeline.WithUnit(ctx, db)
+	err := pipeline.Execute(runUnitCtx, fn.Steps, pCtx, deps)
 	if errors.Is(err, pipeline.ErrResponseSent) {
 		err = nil // a response step just ends the run
 	}
+	err = pipeline.UnitFrom(runUnitCtx).Finalize(runUnitCtx, err)
 	return err
 }
 

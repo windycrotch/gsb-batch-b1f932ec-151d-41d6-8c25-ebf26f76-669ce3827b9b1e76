@@ -69,6 +69,14 @@ var JobsEnqueued func(dbName string)
 // EnqueueJob queues function to run with args after delay. q may be a
 // transaction: the job then exists only if it commits.
 func EnqueueJob(ctx context.Context, q Querier, dbName, function string, args map[string]any, delay time.Duration, maxAttempts int) (string, error) {
+	return EnqueueJobWithID(ctx, q, dbName, uuid.NewString(), function, args, delay, maxAttempts)
+}
+
+// EnqueueJobWithID is EnqueueJob with a caller-chosen job id. It lets a
+// pipeline unit enqueue the row after its transaction commits while still
+// exposing the id to the steps (the enqueue itself is deferred, the id is
+// not).
+func EnqueueJobWithID(ctx context.Context, q Querier, dbName, id, function string, args map[string]any, delay time.Duration, maxAttempts int) (string, error) {
 	if maxAttempts <= 0 {
 		maxAttempts = DefaultJobAttempts
 	}
@@ -84,7 +92,6 @@ func EnqueueJob(ctx context.Context, q Querier, dbName, function string, args ma
 			return "", err
 		}
 	}
-	id := uuid.NewString()
 	now := time.Now()
 	_, err = q.Exec(ctx,
 		`INSERT INTO "_supacraft_jobs" ("id", "function", "args", "status", "run_at", "max_attempts", "created_at") VALUES (?, ?, ?, ?, ?, ?, ?)`,

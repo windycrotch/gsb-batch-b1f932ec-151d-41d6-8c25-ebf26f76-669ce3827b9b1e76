@@ -49,7 +49,11 @@ func TestRunCurrent_UsesLatestSteps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cm := NewCronManager(store, tenant.NewPoolManager(cfg))
+	pools := tenant.NewPoolManager(cfg)
+	// Release the cron manager's pooled connections so the data dir can be
+	// removed on Windows; the verification query below opens its own.
+	t.Cleanup(pools.CloseAll)
+	cm := NewCronManager(store, pools)
 	cm.reload(ctx)
 
 	apply("second")

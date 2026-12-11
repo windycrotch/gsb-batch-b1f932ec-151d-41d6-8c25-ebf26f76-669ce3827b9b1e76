@@ -60,8 +60,15 @@ func newCentralAPI(t *testing.T, secret string, central bool) (*httptest.Server,
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { errLog.Close() })
-	srv := httptest.NewServer(NewRouter(tenant.NewCachedStore(store), tenant.NewPoolManager(cfg), errLog, cfg, nil))
+	pools := tenant.NewPoolManager(cfg)
+	// Close pooled connections and the error log before TempDir removes the
+	// data dir, otherwise the open WAL connection keeps the file locked on
+	// Windows.
+	t.Cleanup(func() {
+		pools.CloseAll()
+		errLog.Close()
+	})
+	srv := httptest.NewServer(NewRouter(tenant.NewCachedStore(store), pools, errLog, cfg, nil))
 	t.Cleanup(srv.Close)
 	return srv, data
 }

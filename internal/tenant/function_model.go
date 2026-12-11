@@ -152,10 +152,11 @@ type FunctionStep struct {
 	MaxAttempts int `json:"max_attempts,omitempty"`
 
 	// http.request
-	URL         string    `json:"url,omitempty"`
-	HTTPMethod  string    `json:"method,omitempty"` // GET | POST | PUT | PATCH | DELETE
-	Headers     StringMap `json:"headers,omitempty"`
-	QueryParams StringMap `json:"query,omitempty"`
-	Body        StringMap `json:"body,omitempty"`
-	BodyRaw     string    `json:"body_raw,omitempty"` // raw templated request body (nested JSON ok); takes precedence over Body
+	URL            string    `json:"url,omitempty"`
+	HTTPMethod     string    `json:"method,omitempty"` // GET | POST | PUT | PATCH | DELETE
+	Headers        StringMap `json:"headers,omitempty"`
+	QueryParams    StringMap `json:"query,omitempty"`
+	Body           StringMap `json:"body,omitempty"`
+	BodyRaw        string    `json:"body_raw,omitempty"` // raw templated request body (nested JSON ok); takes precedence over Body
+	TimeoutSeconds int       `json:"timeout_seconds,omitempty"`
 }

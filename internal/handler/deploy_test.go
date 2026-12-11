@@ -29,8 +29,14 @@ func newEmptyCentral(t *testing.T) (*remote.Client, string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { errLog.Close() })
-	srv := httptest.NewServer(NewRouter(tenant.NewCachedStore(store), tenant.NewPoolManager(cfg), errLog, cfg, nil))
+	pools := tenant.NewPoolManager(cfg)
+	// Release pooled connections before TempDir removes the data dir so the
+	// SQLite file isn't held open on Windows.
+	t.Cleanup(func() {
+		pools.CloseAll()
+		errLog.Close()
+	})
+	srv := httptest.NewServer(NewRouter(tenant.NewCachedStore(store), pools, errLog, cfg, nil))
 	t.Cleanup(srv.Close)
 	c, err := remote.New(srv.URL, adminSecret)
 	if err != nil {

@@ -58,8 +58,9 @@ func (t *Tx) Exec(ctx context.Context, query string, args ...any) (sql.Result, e
 	return t.Tx.ExecContext(ctx, query, args...)
 }
 
-// Begin starts a transaction. Each tenant pool has a single connection, so
-// nothing else can use the database until the transaction ends.
+// Begin starts a transaction. The transaction reserves one pool
+// connection for its whole lifetime; other requests use their own
+// connections and SQLite WAL + busy_timeout serialize the writes.
 func (d *DB) Begin(ctx context.Context) (*Tx, error) {
 	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -78,12 +79,23 @@ type poolEntry struct {
 func (e *poolEntry) touch() { e.lastAccessed.Store(time.Now().UnixNano()) }
 
 // PoolManager maintains one *DB per physical database file, keyed by db_name.
-// Each tenant's data lives in {DataDir}/{dbName}.db. SQLite serializes writers so
-// MaxOpenConns is capped at 1 to avoid SQLITE_BUSY noise.
+// Each tenant's data lives in {DataDir}/{dbName}.db.
+//
+// The pool keeps up to MaxOpenConns connections. WAL mode allows concurrent
+// readers alongside one writer; concurrent writers queue on SQLite's
+// busy_timeout (5s in the DSN) instead of failing with SQLITE_BUSY. Requests
+// that have not written yet take no write lock at all, so read-heavy or
+// HTTP-first pipelines run fully in parallel.
 type PoolManager struct {
 	pools   sync.Map
 	dataDir string
 }
+
+// MaxOpenConns is the per-tenant connection ceiling. One request uses at
+// most one connection (its whole execution is a single transaction), so
+// this is also the number of concurrent requests a tenant can serve before
+// requests queue for a connection.
+const MaxOpenConns = 32
 
 func NewPoolManager(cfg *config.Config) *PoolManager {
 	return &PoolManager{dataDir: cfg.DataDir}
@@ -119,8 +131,8 @@ func (pm *PoolManager) GetPool(ctx context.Context, cfg *TenantConfig) (*DB, err
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(1)
-	sqlDB.SetMaxIdleConns(1)
+	sqlDB.SetMaxOpenConns(MaxOpenConns)
+	sqlDB.SetMaxIdleConns(MaxOpenConns)
 	sqlDB.SetConnMaxIdleTime(30 * time.Minute)
 
 	if err := sqlDB.PingContext(ctx); err != nil {
@@ -168,6 +180,16 @@ func (pm *PoolManager) Drop(dbName string) {
 			slog.Warn("tenant pool: close failed", "db", dbName, "err", err)
 		}
 	}
+}
+
+// CloseAll closes every pooled database. Used at shutdown and in tests so
+// the underlying files are released (on Windows an open WAL connection
+// keeps the .db file locked).
+func (pm *PoolManager) CloseAll() {
+	pm.pools.Range(func(key, value any) bool {
+		pm.Drop(key.(string))
+		return true
+	})
 }
 
 // StartEvictor closes pools that have been idle longer than 30 minutes.

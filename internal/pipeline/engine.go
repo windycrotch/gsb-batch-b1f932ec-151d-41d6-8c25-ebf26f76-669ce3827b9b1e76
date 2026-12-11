@@ -47,7 +47,7 @@ type StepDeps struct {
 func Execute(ctx context.Context, steps []tenant.FunctionStep, pCtx *PipelineContext, deps *StepDeps) error {
 	for i, step := range steps {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("pipeline timed out at step %d", i)
+			return classifyContextError(ctx, i, step.Type)
 		}
 
 		err := executeStep(ctx, &step, pCtx, deps)
@@ -55,15 +55,77 @@ func Execute(ctx context.Context, steps []tenant.FunctionStep, pCtx *PipelineCon
 			return ErrResponseSent
 		}
 		if err != nil {
+			// A context that ended while a step ran must surface as the
+			// typed timeout/cancelation, not as the step's own text.
+			if ctxErr := ctx.Err(); ctxErr != nil && !IsTimeout(err) && !IsCanceled(err) {
+				return classifyContextError(ctx, i, step.Type)
+			}
 			return fmt.Errorf("step %d (%s) failed: %w", i, step.Type, err)
 		}
 	}
 	return nil
 }
 
+// classifyContextError turns a dead/canceled request context into the
+// pipeline's typed error.
+func classifyContextError(ctx context.Context, i int, stepType string) error {
+	label := stepType
+	if label == "" {
+		label = "(start)"
+	}
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return &StepTimeoutError{
+			Step:       fmt.Sprintf("%d %s", i, label),
+			ContextDdl: true,
+		}
+	case context.Canceled:
+		return &CanceledError{Cause: context.Canceled}
+	default:
+		return fmt.Errorf("pipeline stopped at step %d", i)
+	}
+}
+
+// QuerierForRead returns the Querier a read step should use. Inside an
+// explicit transaction step that is deps.DBPool (already the
+// transaction). Otherwise a request unit decides: its open transaction
+// when one exists (so the step sees the request's own writes), else the
+// pool (read-only work takes no lock).
+func QuerierForRead(ctx context.Context, deps *StepDeps) tenant.Querier {
+	if deps.InTransaction {
+		return deps.DBPool
+	}
+	if u := UnitFrom(ctx); u != nil {
+		return u.ReadQuerier()
+	}
+	return deps.DBPool
+}
+
+// QuerierForWrite returns the Querier a write step must use. A failed
+// BEGIN is returned rather than papered over: writing through the pool
+// would bypass the unit and could commit independently, producing exactly
+// the partial writes the unit exists to prevent.
+func QuerierForWrite(ctx context.Context, deps *StepDeps) (tenant.Querier, error) {
+	if deps.InTransaction {
+		return deps.DBPool, nil
+	}
+	if u := UnitFrom(ctx); u != nil {
+		return u.WriteQuerier(ctx)
+	}
+	return deps.DBPool, nil
+}
+
 func executeStep(ctx context.Context, step *tenant.FunctionStep, pCtx *PipelineContext, deps *StepDeps) error {
 	if deps.InTransaction && !StepAllowedInTransaction(step.Type) {
 		return fmt.Errorf("%s is not allowed inside a transaction; move it after the transaction step", step.Type)
+	}
+	// Once the request transaction is open, effects outside the database
+	// can no longer be rolled back. The response step is the one
+	// exception: it commits before writing anything.
+	if stepsForbiddenInTx[step.Type] && step.Type != "response" {
+		if err := assertExternalEffectAllowed(ctx, step.Type, deps); err != nil {
+			return err
+		}
 	}
 	switch step.Type {
 	case "db.select":

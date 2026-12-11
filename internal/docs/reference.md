@@ -464,8 +464,18 @@ Max 1000 iterations.
 - All database steps inside run atomically: if any step fails (including `fail`), every write inside is rolled back. A `try` inside can catch a failure; only that try's writes are undone then
 - Variables assigned inside stay available after the transaction
 - `http.request`, `email.send` and `response` are not allowed inside (they can't be rolled back); put them after the transaction
-- The database is locked for the duration, so keep transactions short
 - Nested transactions (also through `function.call`) join the outer one
+
+### request execution unit (automatic)
+Every call to a function endpoint is itself one recoverable execution unit:
+
+- All database writes of the request run in a single SQLite transaction, even ones written outside an explicit `transaction` step. If a later step fails, **every** write of the request is rolled back — the failed request leaves no new rows, no job rows and no change-log rows.
+- The transaction starts lazily on the first write, so read-only and HTTP-first requests take no database lock and run concurrently.
+- A `transaction` step inside a request becomes a SAVEPOINT inside that transaction (same atomicity guarantees); a `try` likewise undoes only its own body's writes.
+- Because only database work can be rolled back, `http.request` and `email.send` remain forbidden *inside an explicit `transaction` step*. Outside one they may appear anywhere: if one has already completed when a later step fails, the database writes still roll back and the response carries `"code": "partial_effects"` with an explicit `partial_effects` list naming each completed external call. The `response` step commits first, so a success response is only sent after the commit succeeds.
+- If the rollback itself fails, the response is **not** an ordinary error: it returns HTTP 500 with `"code": "rollback_failed"` and `"partial_writes": true`, warning explicitly that some writes may be durable. A commit failure returns `"code": "commit_failed"` with the same warning.
+- Retrying a failed request with the same input is safe: nothing from the failed attempt remains.
+- A request whose client disconnects (or that is shut down mid-run) is rolled back and cannot write any more rows; the response carries `"code": "request_canceled"`.
 
 ### fail
 ```json
@@ -598,6 +608,8 @@ Runs a `PRIVATE` function later, in the background, without making the request w
 }
 ```
 `url` must be `http` or `https`. Link-local addresses (including the `169.254.169.254` cloud metadata service) are never reachable. When the URL's host comes from a template (`"https://{{request.host}}/..."`), loopback and private networks are refused too, so request data can't aim the server at your internal network. A fixed host in the URL may be anything, including `localhost`.
+
+`timeout_seconds` (1–300, default 5) bounds the whole call, including reading the response body; the request's total deadline always bounds it further. A timeout ends the step with HTTP 504 and `"code": "step_timeout"` — the step's variable is never set, so a half-received response cannot reach later steps. A step that already ran after a database write would be un-rollback-able, so such a function is rejected at configuration/execution time; put the call before any write.
 
 The response is stored under `assign`: a JSON object response as itself plus `__status` (so `{{charge.id}}`, `{{charge.__status}}`); any other body (array, text) under `__body` next to `__status`.
 

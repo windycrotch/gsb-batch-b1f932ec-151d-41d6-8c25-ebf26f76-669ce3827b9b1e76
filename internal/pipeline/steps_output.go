@@ -39,6 +39,16 @@ func ExecuteResponse(ctx context.Context, step *tenant.FunctionStep, pCtx *Pipel
 		return ErrResponseSent
 	}
 
+	// Top-level response: the database work must be durable before the
+	// caller is told it succeeded. Commit the request unit first; a
+	// commit failure is surfaced explicitly instead of sending a success
+	// reply on top of an unknown database state.
+	if u := UnitFrom(ctx); u != nil && u.HasTx() {
+		if err := u.Commit(ctx); err != nil {
+			return &RollbackError{Cause: err, Err: err, Phase: "commit"}
+		}
+	}
+
 	// Top-level: write HTTP response
 	deps.ResponseWriter.Header().Set("Content-Type", "application/json")
 	deps.ResponseWriter.WriteHeader(statusCode)

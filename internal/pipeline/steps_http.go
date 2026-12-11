@@ -4,22 +4,69 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/attisvalentin/supacraft/internal/tenant"
 )
 
-const maxHTTPResponseBody = 10 * 1024 * 1024 // 10 MB
+const (
+	maxHTTPResponseBody = 10 * 1024 * 1024 // 10 MB
+
+	// DefaultHTTPTimeout bounds a single http.request step when the step
+	// does not set timeout_seconds. The request's overall deadline
+	// always bounds it further.
+	DefaultHTTPTimeout = 5 * time.Second
+	// MinHTTPTimeout / MaxHTTPTimeout bound the timeout_seconds field.
+	MinHTTPTimeout = 1 * time.Second
+	MaxHTTPTimeout = 300 * time.Second
+)
 
 var validHTTPMethods = map[string]bool{
 	"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true,
 }
 
+// stepTimeout resolves the timeout of one http.request step: the
+// configured value clamped to [MinHTTPTimeout, MaxHTTPTimeout], or
+// DefaultHTTPTimeout, and never longer than the request's remaining
+// budget. Returns 0 if the request budget has already run out.
+func stepTimeout(ctx context.Context, step *tenant.FunctionStep) time.Duration {
+	d := DefaultHTTPTimeout
+	if step.TimeoutSeconds > 0 {
+		d = time.Duration(step.TimeoutSeconds) * time.Second
+		if d < MinHTTPTimeout {
+			d = MinHTTPTimeout
+		}
+		if d > MaxHTTPTimeout {
+			d = MaxHTTPTimeout
+		}
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0
+		}
+		if remaining < d {
+			d = remaining
+		}
+	}
+	return d
+}
+
 func ExecuteHTTPRequest(ctx context.Context, step *tenant.FunctionStep, pCtx *PipelineContext, deps *StepDeps) error {
+	if err := assertExternalEffectAllowed(ctx, "http.request", deps); err != nil {
+		return err
+	}
+	stepLabel := step.Assign
+	if stepLabel == "" {
+		stepLabel = "(no assign)"
+	}
+
 	// 1. Validate and normalize method
 	method := strings.ToUpper(strings.TrimSpace(step.HTTPMethod))
 	if method == "" {
@@ -125,8 +172,18 @@ func ExecuteHTTPRequest(ctx context.Context, step *tenant.FunctionStep, pCtx *Pi
 		}
 	}
 
-	// 5. Create request with pipeline context (for timeout propagation)
-	req, err := http.NewRequestWithContext(ctx, method, finalURL, bodyReader)
+	// 5. Bound the call by both the step timeout and the request's total
+	// deadline. A step never outlives the request, and a stuck upstream is
+	// cut at the step timeout instead of the (much longer) default.
+	timeout := stepTimeout(ctx, step)
+	if timeout <= 0 {
+		return &StepTimeoutError{Step: stepLabel, ContextDdl: true, ElapsedMS: elapsedMS(ctx)}
+	}
+	httpCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	startedAt := time.Now()
+
+	req, err := http.NewRequestWithContext(httpCtx, method, finalURL, bodyReader)
 	if err != nil {
 		return fmt.Errorf("http.request: failed to create request: %w", err)
 	}
@@ -137,27 +194,34 @@ func ExecuteHTTPRequest(ctx context.Context, step *tenant.FunctionStep, pCtx *Pi
 	}
 
 	// 7. Execute
-	stepLabel := step.Assign
-	if stepLabel == "" {
-		stepLabel = "(no assign)"
-	}
 	resp, err := ClientFor(ctx, step.URL).Do(req)
 	if err != nil {
-		return fmt.Errorf("http.request step failed: %s: %w", stepLabel, err)
+		return classifyHTTPError(ctx, httpCtx, stepLabel, timeout, startedAt, err)
 	}
 	defer resp.Body.Close()
 
-	// 8. Read response body with size limit
+	// 8. Read response body with size limit. The read is covered by the
+	// same timeout: an upstream that sends headers then stalls the body
+	// must not hang the request either.
 	limitedReader := io.LimitReader(resp.Body, maxHTTPResponseBody+1)
 	data, err := io.ReadAll(limitedReader)
 	if err != nil {
-		return fmt.Errorf("http.request step failed: %s: reading response: %w", stepLabel, err)
+		return classifyHTTPError(ctx, httpCtx, stepLabel, timeout, startedAt,
+			fmt.Errorf("reading response: %w", err))
 	}
 	if int64(len(data)) > maxHTTPResponseBody {
 		return fmt.Errorf("http.request: response body exceeds 10MB limit")
 	}
 
-	// 9. Parse response
+	// 9. Parse response — only reached when the full response arrived in
+	// time, so nothing partial is ever written to the context. The call
+	// is now complete, so record it as an external effect even when the
+	// result isn't assigned to a variable.
+	recordExternalEffect(ctx, ExternalEffect{
+		Type:   "http.request",
+		Label:  stepLabel,
+		Target: method + " " + finalURL,
+	})
 	if step.Assign == "" {
 		return nil
 	}
@@ -196,6 +260,42 @@ func ExecuteHTTPRequest(ctx context.Context, step *tenant.FunctionStep, pCtx *Pi
 
 	pCtx.Set(step.Assign, stored)
 	return nil
+}
+
+// classifyHTTPError turns transport errors into the typed timeout when the
+// context expired, distinguishing the step's own timeout from the request's
+// overall deadline. Other transport errors keep their message.
+func classifyHTTPError(reqCtx, httpCtx context.Context, stepLabel string, timeout time.Duration, startedAt time.Time, err error) error {
+	// Request-level deadline/cancelation wins: the whole request is ending.
+	if reqCtx.Err() == context.DeadlineExceeded {
+		return &StepTimeoutError{
+			Step: stepLabel, ContextDdl: true,
+			ElapsedMS: time.Since(startedAt).Milliseconds(),
+		}
+	}
+	if reqCtx.Err() == context.Canceled {
+		return &CanceledError{Cause: context.Canceled}
+	}
+	if errors.Is(httpCtx.Err(), context.DeadlineExceeded) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return &StepTimeoutError{
+			Step:      stepLabel,
+			TimeoutMS: timeout.Milliseconds(),
+			ElapsedMS: time.Since(startedAt).Milliseconds(),
+		}
+	}
+	if errors.Is(httpCtx.Err(), context.Canceled) ||
+		errors.Is(err, context.Canceled) {
+		return &CanceledError{Cause: context.Canceled}
+	}
+	return fmt.Errorf("http.request step failed: %s: %w", stepLabel, err)
+}
+
+func elapsedMS(ctx context.Context) int64 {
+	if u := UnitFrom(ctx); u != nil {
+		return u.Elapsed().Milliseconds()
+	}
+	return 0
 }
 
 // resolveStringValue resolves a potentially-templated string to a plain string.

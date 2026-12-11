@@ -2,6 +2,7 @@ package cronjob
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -196,10 +197,17 @@ func (cm *CronManager) runJob(tenantID, jobID string, job *tenant.Cronjob, cfg *
 		// ResponseWriter: nil → response step captures instead of writing HTTP
 	}
 
-	err = pipeline.Execute(ctx, job.Steps, pCtx, deps)
+	// A cron run is a recoverable execution unit like any other pipeline
+	// execution: its database writes commit atomically or roll back.
+	unitCtx := pipeline.WithUnit(ctx, pool)
+	err = pipeline.Execute(unitCtx, job.Steps, pCtx, deps)
+	if errors.Is(err, pipeline.ErrResponseSent) {
+		err = nil
+	}
+	err = pipeline.UnitFrom(unitCtx).Finalize(unitCtx, err)
 	duration := time.Since(start)
 
-	if err != nil && err != pipeline.ErrResponseSent {
+	if err != nil {
 		slog.Error("cronjob: failed", "tenantID", tenantID, "jobID", jobID, "name", job.Name, "duration", duration, "err", err)
 		return
 	}

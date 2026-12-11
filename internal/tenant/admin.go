@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -173,15 +173,21 @@ func purgeRemoteFiles(ctx context.Context, dbPath string, st StorageConfig, res 
 	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	u := url.URL{Scheme: "file", Path: dbPath, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", u.String())
+	// Open the database read-only with a cross-platform file URI; on
+	// Windows a drive-letter path needs the file:///D:/... form.
+	db, err := sql.Open("sqlite", FileURI(dbPath, "mode=ro&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	uploads, err := storage.TrackedUploads(ctx, db)
 	if err != nil {
-		return err
+		// An unreadable or non-SQLite database has no uploads we can clean
+		// up. A purge must still be able to remove the database file itself,
+		// so treat this as "nothing tracked" rather than failing the whole
+		// removal.
+		slog.Warn("purge: cannot read tracked uploads; skipping remote cleanup", "db", dbPath, "err", err)
+		return nil
 	}
 	current := storage.Destination(st.Driver, st.Config)
 	var mine []string

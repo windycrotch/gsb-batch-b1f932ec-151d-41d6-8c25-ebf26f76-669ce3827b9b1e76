@@ -149,22 +149,36 @@ func HandleFunction(pool *tenant.PoolManager) http.HandlerFunc {
 			Timezone:          loc,
 		}
 
-		// Execute with timeout
-		execCtx, cancel := context.WithTimeout(r.Context(), pipeline.DefaultTimeout)
+		// Every request is one recoverable execution unit: all its writes
+		// share a transaction that commits only when the whole function
+		// succeeds, and rolls back (with an explicit warning) otherwise.
+		execCtx, cancel := context.WithTimeout(
+			pipeline.WithUnit(r.Context(), dbPool), pipeline.DefaultTimeout)
 		defer cancel()
 
 		err = pipeline.Execute(execCtx, matchedFunc.Steps, pCtx, deps)
 		if errors.Is(err, pipeline.ErrResponseSent) {
-			return // Response already written by the response step
+			// The response step already committed the unit before writing.
+			return
 		}
-		var fail *pipeline.FailError
-		if errors.As(err, &fail) {
+		// Close the unit: commit on success, rollback on failure, turning
+		// a failed rollback into an explicit "data may be partial" error.
+		err = pipeline.UnitFrom(execCtx).Finalize(execCtx, err)
+		// Classified failures (partial effects, timeouts, rollback
+		// failures) take precedence over the bare fail-step response so
+		// the caller always learns the true state of its request.
+		if code, body, ok := classifyPipelineError(r, err); ok {
+			writeJSON(w, code, body)
+			return
+		}
+		var varFail *pipeline.FailError
+		if errors.As(err, &varFail) {
 			out := map[string]any{}
-			for k, v := range fail.Data {
+			for k, v := range varFail.Data {
 				out[k] = v
 			}
-			out["error"] = fail.Message
-			writeJSON(w, fail.Status, out)
+			out["error"] = varFail.Message
+			writeJSON(w, varFail.Status, out)
 			return
 		}
 		if err != nil {
@@ -175,6 +189,72 @@ func HandleFunction(pool *tenant.PoolManager) http.HandlerFunc {
 		// No response step was executed
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// classifyPipelineError maps the pipeline's typed failure classes onto
+// stable HTTP responses. The second return is false for ordinary
+// internal errors, which keep the generic 500 path.
+func classifyPipelineError(r *http.Request, err error) (int, map[string]any, bool) {
+	var rb *pipeline.RollbackError
+	if errors.As(err, &rb) {
+		// The request may have left partial writes: say so explicitly and
+		// log the full detail; never present this as a clean failure.
+		logError(r, http.StatusInternalServerError, fmt.Sprintf("pipeline cleanup failure: %v", err))
+		if rb.Phase == "commit" {
+			return http.StatusInternalServerError, map[string]any{
+				"error":          "request could not be committed; some database writes may be partially applied",
+				"code":           pipeline.CodeCommitFailed,
+				"partial_writes": true,
+			}, true
+		}
+		return http.StatusInternalServerError, map[string]any{
+			"error":          "request failed and the rollback also failed; some database writes may be partially applied",
+			"code":           pipeline.CodeRollbackFailed,
+			"partial_writes": true,
+		}, true
+	}
+	var pe *pipeline.PartialEffectsError
+	if errors.As(err, &pe) {
+		logError(r, http.StatusInternalServerError, fmt.Sprintf("pipeline partial effects: %v", err))
+		// Preserve the underlying failure's status when it is a fail step.
+		status := http.StatusInternalServerError
+		var fail *pipeline.FailError
+		if errors.As(err, &fail) {
+			status = fail.Status
+		}
+		body := map[string]any{
+			"error":                "request failed; database writes were rolled back, but some external effects already completed",
+			"code":                 pipeline.CodePartialEffects,
+			"partial_effects":      pe.Effects,
+			"database_rolled_back": true,
+		}
+		if fail != nil {
+			body["error"] = fail.Message
+			for k, v := range fail.Data {
+				body[k] = v
+			}
+		}
+		return status, body, true
+	}
+	var to *pipeline.StepTimeoutError
+	if errors.As(err, &to) {
+		logError(r, http.StatusGatewayTimeout, err.Error())
+		return http.StatusGatewayTimeout, map[string]any{
+			"error": to.Error(),
+			"code":  pipeline.CodeStepTimeout,
+		}, true
+	}
+	var canceled *pipeline.CanceledError
+	if errors.As(err, &canceled) {
+		// Client went away; the unit has been rolled back. The response
+		// is best-effort since nobody may be reading it.
+		logError(r, 499, err.Error())
+		return 499, map[string]any{
+			"error": "request canceled; any database writes were rolled back",
+			"code":  pipeline.CodeRequestCanceled,
+		}, true
+	}
+	return 0, nil, false
 }
 
 // allQueryParams returns the query string as a map; repeated keys become arrays.

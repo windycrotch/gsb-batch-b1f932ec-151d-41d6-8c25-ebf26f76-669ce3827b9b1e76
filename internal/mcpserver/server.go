@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -596,8 +597,16 @@ func (s *server) queryDB(ctx context.Context, query string) (*mcp.CallToolResult
 	if err != nil {
 		return nil, nil, err
 	}
-	dsn := "file:" + filepath.Join(p.DataDir(), p.TenantID()+".db") + "?mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)"
-	db, err := sql.Open("sqlite", dsn)
+	// Build a cross-platform file URI (file:///D:/... on Windows) so
+	// SQLite can open a drive-letter database read-only; a hand-built
+	// "file:"+path yields an invalid uri authority for a drive letter.
+	dbSlash := filepath.ToSlash(filepath.Join(p.DataDir(), p.TenantID()+".db"))
+	if filepath.IsAbs(filepath.Join(p.DataDir(), p.TenantID()+".db")) && !strings.HasPrefix(dbSlash, "/") {
+		dbSlash = "/" + dbSlash
+	}
+	dbURI := url.URL{Scheme: "file", Path: dbSlash}
+	dbURI.RawQuery = "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dbURI.String())
 	if err != nil {
 		return nil, nil, err
 	}
