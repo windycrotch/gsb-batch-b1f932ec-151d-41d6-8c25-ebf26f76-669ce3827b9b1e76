@@ -10,19 +10,19 @@ import (
 
 // IsVipAccount 报告当前账号是否为 VIP。
 func (n *Netease) IsVipAccount() (bool, error) {
-	if n.isVipCache != nil {
-		return *n.isVipCache, nil
+	n.isVipMu.Lock()
+	cachedVip := n.isVipCache
+	n.isVipMu.Unlock()
+	if cachedVip != nil {
+		return *cachedVip, nil
 	}
 
 	if n.cookie == "" {
-		isVip := false
-		n.isVipCache = &isVip
-		return false, nil
+		return n.rememberVipStatus(false), nil
 	}
 
 	if cached, ok := n.getCachedVIPStatus(); ok {
-		n.isVipCache = &cached
-		return cached, nil
+		return n.rememberVipStatus(cached), nil
 	}
 
 	reqData := map[string]interface{}{
@@ -58,7 +58,13 @@ func (n *Netease) IsVipAccount() (bool, error) {
 	}
 
 	isVip := resp.Code == 200 && resp.Profile.VipType != 0
-	n.isVipCache = &isVip
 	n.setCachedVIPStatus(isVip)
-	return isVip, nil
+	return n.rememberVipStatus(isVip), nil
+}
+
+func (n *Netease) rememberVipStatus(isVip bool) bool {
+	n.isVipMu.Lock()
+	n.isVipCache = &isVip
+	n.isVipMu.Unlock()
+	return isVip
 }

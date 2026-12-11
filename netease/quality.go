@@ -1,14 +1,20 @@
 package netease
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/guohuiyuan/music-lib/model"
 )
 
 const neteaseQualityProbeSongID = "496869422"
-const neteaseQualityProbeKeyword = "周杰伦"
+
+// neteaseQualityProbeUpstreamBudget caps how many upstream requests a single
+// account-probe run may issue.  Concurrent callers share one run, so a burst of
+// fifty requests still costs at most this many calls.
+const neteaseQualityProbeUpstreamBudget = 12
 
 type neteaseQualityCandidate struct {
 	option model.AudioQualityOption
@@ -38,71 +44,260 @@ func ListQualityOptions() []model.AudioQualityOption {
 
 // AvailableQualityOptions 用当前账号探测网易云的播放接口。实际权益以返回的
 // 音频流为准，而不是只看单独的 VIP 标记。
+//
+// 同一个账号（Cookie + 当前接口地址）的并发探测会被合并成一次上游探测：所有
+// 调用方拿到同一份结果，不会出现有的请求看到高档位、有的看不到的情况。探测
+// 结果带有效期，过期后重新探测；失败结果和空结果都绝不写入缓存，因此取消或
+// 上游报错之后的下一次请求可以重新探测。
 func (n *Netease) AvailableQualityOptions() ([]model.AudioQualityOption, error) {
-	if n.availableQualityCache != nil {
-		return append([]model.AudioQualityOption(nil), n.availableQualityCache...), nil
+	key := n.accountQualityCacheKey()
+
+	// Fast path: cache hits should not pay for the flight lock.  The acquire
+	// call re-checks under its lock, so a concurrent leader cannot be missed.
+	if options, ok := accountQualityLookup(key); ok {
+		return options, nil
 	}
 
-	fixedProbeSong := &model.Song{
-		Source: "netease",
-		ID:     neteaseQualityProbeSongID,
+	ticket := acquireQualityFlight(key)
+	if ticket.hasCached {
+		return copyQualityOptions(ticket.cached), nil
 	}
-	options, firstErr := n.probeNeteaseQualityLadder([]*model.Song{fixedProbeSong})
-	if len(options) == 0 {
-		probeSongs := make([]*model.Song, 0, 5)
-		probeSongs = append(probeSongs, fixedProbeSong)
-		seenSongIDs := map[string]struct{}{neteaseQualityProbeSongID: {}}
-		if songs, err := n.Search(neteaseQualityProbeKeyword); err == nil {
-			for i := range songs {
-				if i >= 4 {
-					break
-				}
-				if _, exists := seenSongIDs[songs[i].ID]; exists {
-					continue
-				}
-				if songs[i].Source == "" {
-					songs[i].Source = "netease"
-				}
-				seenSongIDs[songs[i].ID] = struct{}{}
-				probeSongs = append(probeSongs, &songs[i])
-			}
+	if !ticket.leader {
+		<-ticket.flight.done
+		if options, ok := accountQualityLookup(key); ok {
+			return options, nil
 		}
-		options, searchErr := n.probeNeteaseQualityLadder(probeSongs)
-		if firstErr == nil {
-			firstErr = searchErr
+		if ticket.flight.err != nil {
+			return nil, ticket.flight.err
 		}
-		if len(options) > 0 {
-			n.availableQualityCache = append([]model.AudioQualityOption(nil), options...)
-			return append([]model.AudioQualityOption(nil), options...), nil
+		return copyQualityOptions(ticket.flight.options), nil
+	}
+
+	options, err := n.probeAccountQuality()
+	releaseQualityFlight(key, ticket.flight, options, err)
+	if err != nil {
+		return nil, err
+	}
+	return copyQualityOptions(options), nil
+}
+
+// probeAccountQuality performs one bounded probe of the account's entitlement
+// ladder.  The tier order in neteaseQualityCandidates is a capability ladder:
+// a success at a tier implies the lower tiers are usable, so the highest tier
+// that genuinely resolves determines the whole list.
+//
+// The probe runs in two bounded rounds:
+//
+//  1. every tier is probed concurrently against the unencrypted public
+//     endpoint (one request per tier), which keeps latency at one upstream
+//     round-trip;
+//  2. the remaining budget is spent on EAPI retries for the tiers public could
+//     not resolve.  EAPI is the endpoint that resolves the client-gated top
+//     tiers, so retries target the very top tier plus the tiers just below
+//     the best public result; when nothing resolved on public they target the
+//     representative tier of each family so a public outage cannot hide a
+//     basic entitlement.
+//
+// Both rounds are issued concurrently, so the probe costs at most two upstream
+// round-trips.  The shared budget caps the total upstream traffic at
+// neteaseQualityProbeUpstreamBudget calls per probe run.  Because ladder
+// inference only adds lower tiers below a tier that actually resolved, an
+// incomplete probe can only under-report entitlement, never over-report it.
+func (n *Netease) probeAccountQuality() ([]model.AudioQualityOption, error) {
+	songID := neteaseQualityProbeSongID
+	budget := &neteaseProbeBudget{remaining: neteaseQualityProbeUpstreamBudget}
+
+	results := n.probeLadderWithResolver(songID, n.getPublicDownloadURL, budget)
+	topIndex := -1
+	for index, result := range results {
+		if result.ok {
+			topIndex = index
+			break
 		}
 	}
-	if len(options) > 0 {
-		n.availableQualityCache = append([]model.AudioQualityOption(nil), options...)
-		return append([]model.AudioQualityOption(nil), options...), nil
+
+	// Spend the remaining budget on EAPI retries, issued concurrently so the
+	// whole probe stays at two upstream round-trips.
+	retryOrder := make([]int, 0, len(neteaseQualityCandidates))
+	if topIndex < 0 {
+		// Nothing resolved on public.  Retry the representative tiers of the
+		// distinct families (standard, high, lossless) so a broken public
+		// endpoint cannot hide a basic entitlement, while the ladder
+		// inference still fills in every lower tier below whatever resolves.
+		retryOrder = append(retryOrder, 8, 6, 5)
+	} else {
+		// EAPI is what resolves the client-gated top tiers.  Probe the true
+		// highest tier first (unless public already proved it), then walk down
+		// from just below the public result: that covers both "account has the
+		// very top tier" and the common VIP tiers (lossless / Hi-Res) within a
+		// bounded budget.  A failed probe only under-reports, never
+		// over-reports.
+		if topIndex > 0 {
+			retryOrder = append(retryOrder, 0)
+		}
+		for index := topIndex - 1; index >= 1; index-- {
+			retryOrder = append(retryOrder, index)
+		}
 	}
-	if firstErr != nil {
-		return nil, firstErr
+	if allowed := budget.left(); allowed < len(retryOrder) {
+		retryOrder = retryOrder[:allowed]
 	}
-	n.availableQualityCache = []model.AudioQualityOption{}
+	retryResults := n.probeTiersWithResolver(songID, retryOrder, n.getEAPIDownloadURL, budget)
+	for offset, index := range retryOrder {
+		result := retryResults[offset]
+		results[index].responded = results[index].responded || result.responded
+		if result.err != nil && results[index].err == nil {
+			results[index].err = result.err
+		}
+		if result.ok && (topIndex < 0 || index < topIndex) {
+			results[index].ok = true
+			topIndex = index
+		}
+	}
+
+	if topIndex >= 0 {
+		return neteaseQualityLadderFrom(topIndex), nil
+	}
+
+	var firstErr error
+	responded := false
+	for _, result := range results {
+		if result.responded {
+			responded = true
+		}
+		if result.err != nil && firstErr == nil {
+			firstErr = result.err
+		}
+	}
+	if firstErr != nil && !responded {
+		// Every resolver failed at the transport level: the upstream is
+		// unreachable rather than the account lacking entitlement.  Surface
+		// the error so it is never mistaken for an empty entitlement set.
+		return nil, fmt.Errorf("netease quality probe failed: %w", firstErr)
+	}
+	// The upstream answered but nothing on the ladder is usable for this
+	// account.  This is a legitimate empty result; it is NOT cached, so the
+	// account is probed again on the next request.
 	return []model.AudioQualityOption{}, nil
 }
 
-func (n *Netease) probeNeteaseQualityLadder(
-	probeSongs []*model.Song,
-) ([]model.AudioQualityOption, error) {
-	var firstErr error
-	for candidateIndex, candidate := range neteaseQualityCandidates {
-		for _, song := range probeSongs {
-			_, err := n.GetDownloadURLWithQuality(song, string(candidate.option.Value))
-			if err == nil {
-				return neteaseQualityLadderFrom(candidateIndex), nil
-			}
-			if firstErr == nil {
-				firstErr = err
-			}
-		}
+type neteaseProbeBudget struct {
+	mu        sync.Mutex
+	remaining int
+}
+
+func (b *neteaseProbeBudget) take() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.remaining <= 0 {
+		return false
 	}
-	return nil, firstErr
+	b.remaining--
+	return true
+}
+
+func (b *neteaseProbeBudget) left() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.remaining
+}
+
+type neteaseQualityResolver func(string, string) (string, string, int, string, error)
+
+type neteaseQualityProbeResult struct {
+	ok        bool
+	responded bool
+	err       error
+}
+
+// probeLadderWithResolver probes every tier concurrently against a single
+// resolver.
+func (n *Netease) probeLadderWithResolver(
+	songID string,
+	resolver neteaseQualityResolver,
+	budget *neteaseProbeBudget,
+) []neteaseQualityProbeResult {
+	indices := make([]int, 0, len(neteaseQualityCandidates))
+	for index := range neteaseQualityCandidates {
+		indices = append(indices, index)
+	}
+	return n.probeTiersWithResolver(songID, indices, resolver, budget)
+}
+
+// probeTiersWithResolver probes the given ladder indices concurrently against
+// a single resolver.
+func (n *Netease) probeTiersWithResolver(
+	songID string,
+	indices []int,
+	resolver neteaseQualityResolver,
+	budget *neteaseProbeBudget,
+) []neteaseQualityProbeResult {
+	results := make([]neteaseQualityProbeResult, len(indices))
+	var wg sync.WaitGroup
+	for offset, index := range indices {
+		wg.Add(1)
+		go func(offset int, index int) {
+			defer wg.Done()
+			results[offset] = n.probeQualityLevel(
+				songID,
+				neteaseQualityCandidates[index].levels[0],
+				[]neteaseQualityResolver{resolver},
+				budget,
+			)
+		}(offset, index)
+	}
+	wg.Wait()
+	return results
+}
+
+// probeQualityLevel resolves one tier with the given resolvers in order and
+// returns success only when a produced stream really meets that tier.  The
+// responded flag separates "the upstream answered no" from "the upstream is
+// down": a no-stream answer still counts as responded, an error does not.
+// Successful resolutions warm the shared download cache so a later user
+// request for the same probe song does not hit the upstream again.
+func (n *Netease) probeQualityLevel(
+	songID string,
+	level string,
+	resolvers []neteaseQualityResolver,
+	budget *neteaseProbeBudget,
+) neteaseQualityProbeResult {
+	result := neteaseQualityProbeResult{}
+	requested, valid := neteaseQualityForLevel(level)
+	if !valid {
+		return result
+	}
+	for _, resolve := range resolvers {
+		if !budget.take() {
+			return result
+		}
+		url, ext, bitrate, reportedLevel, resolveErr := resolve(songID, level)
+		if resolveErr != nil {
+			if errors.Is(resolveErr, errNeteaseNoStream) {
+				// The endpoint answered; the song simply has no stream at
+				// this tier.  That is an entitlement answer, not an outage.
+				result.responded = true
+			}
+			if result.err == nil {
+				result.err = resolveErr
+			}
+			continue
+		}
+		result.responded = true
+		if strings.TrimSpace(url) == "" {
+			continue
+		}
+		if !neteaseStreamSatisfies(bitrate, ext, reportedLevel, requested) {
+			if result.err == nil {
+				result.err = fmt.Errorf("netease returned a stream below %s", requested)
+			}
+			continue
+		}
+		n.setCachedDownloadURL(songID, level, url, ext)
+		result.ok = true
+		return result
+	}
+	return result
 }
 
 // neteaseQualityLadderFrom 返回探测成功的档位及其全部更低档位。账号权益是一个
@@ -217,32 +412,139 @@ func neteaseAudioQuality(bitrate int, ext string, level string) model.AudioQuali
 	}
 }
 
-func neteaseQualityAtLeast(actual model.AudioQuality, requested model.AudioQuality) bool {
-	rank := func(quality model.AudioQuality) int {
-		switch quality {
-		case model.AudioQualityMaster:
-			return 9
-		case model.AudioQualitySpatial:
-			return 8
-		case model.AudioQualityVivid:
-			return 7
-		case model.AudioQualityAtmos:
-			return 6
-		case model.AudioQualityHiRes:
-			return 5
-		case model.AudioQualityLossless:
-			return 4
-		case model.AudioQualityHigh:
-			return 3
-		case model.AudioQualityHigher:
-			return 2
-		case model.AudioQualityStandard:
-			return 1
+// neteaseMeasuredQuality derives the tier purely from what the stream reports
+// about itself, ignoring any level label the upstream echoes back.  The bool is
+// false when there is nothing to measure.
+func neteaseMeasuredQuality(bitrate int, ext string) (model.AudioQuality, bool) {
+	ext = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(ext, ".")))
+	if bitrate <= 0 {
+		return "", false
+	}
+	if bitrate < 1000 {
+		// Some endpoints report kbps instead of bps.
+		bitrate *= 1000
+	}
+	switch ext {
+	case "flac", "wav":
+		switch {
+		case bitrate >= 2_000_000:
+			return model.AudioQualityMaster, true
+		case bitrate >= 1_000_000:
+			return model.AudioQualityHiRes, true
 		default:
-			return 0
+			return model.AudioQualityLossless, true
+		}
+	case "mp3", "m4a", "aac", "ogg":
+		switch {
+		case bitrate >= 280_000:
+			return model.AudioQualityHigh, true
+		case bitrate >= 160_000:
+			return model.AudioQualityHigher, true
+		case bitrate >= 96_000:
+			return model.AudioQualityStandard, true
+		default:
+			return model.AudioQualityLow, true
 		}
 	}
-	return rank(actual) >= rank(requested) && rank(requested) > 0
+	switch {
+	case bitrate >= 700_000:
+		return model.AudioQualityLossless, true
+	case bitrate >= 280_000:
+		return model.AudioQualityHigh, true
+	case bitrate >= 160_000:
+		return model.AudioQualityHigher, true
+	case bitrate >= 96_000:
+		return model.AudioQualityStandard, true
+	default:
+		return model.AudioQualityLow, true
+	}
+}
+
+// neteaseStreamSatisfies reports whether a resolved stream really reaches the
+// requested tier.  Measured bitrate/format is authoritative: a 128 kbps mp3
+// labelled "exhigh" is still a 128 kbps stream.  The upstream level label can
+// only vouch for the lossless family, where bitrate alone cannot tell a
+// lossless stream apart from a Hi-Res or immersive one; even then the stream
+// must clear a sanity floor for the requested tier.
+func neteaseStreamSatisfies(
+	bitrate int,
+	ext string,
+	reportedLevel string,
+	requested model.AudioQuality,
+) bool {
+	requestedRank := neteaseQualityRank(requested)
+	if requestedRank <= 0 {
+		return false
+	}
+
+	measured, hasMeasured := neteaseMeasuredQuality(bitrate, ext)
+	measuredRank := neteaseQualityRank(measured)
+
+	claimed, hasClaimed := neteaseQualityForLevel(reportedLevel)
+	claimedRank := 0
+	if hasClaimed {
+		claimedRank = neteaseQualityRank(claimed)
+	}
+
+	if hasMeasured && measuredRank >= requestedRank {
+		return true
+	}
+	if !hasMeasured {
+		// Nothing to measure; the reported level is the only signal.
+		return hasClaimed && claimedRank >= requestedRank
+	}
+	if !hasClaimed || claimedRank < requestedRank {
+		return false
+	}
+	return measuredRank >= neteaseQualitySanityFloorRank(requested)
+}
+
+func neteaseQualitySanityFloorRank(quality model.AudioQuality) int {
+	switch quality {
+	case model.AudioQualityMaster,
+		model.AudioQualitySpatial,
+		model.AudioQualityAtmos,
+		model.AudioQualityHiRes,
+		model.AudioQualityLossless:
+		// Bitrate cannot separate the lossless family from one another, so
+		// require the stream to at least measure as lossless (flac/wav).
+		return neteaseQualityRank(model.AudioQualityLossless)
+	case model.AudioQualityVivid:
+		// Vivid is an mp3 320k encoding.
+		return neteaseQualityRank(model.AudioQualityHigh)
+	default:
+		return neteaseQualityRank(quality)
+	}
+}
+
+func neteaseQualityRank(quality model.AudioQuality) int {
+	switch quality {
+	case model.AudioQualityMaster:
+		return 9
+	case model.AudioQualitySpatial:
+		return 8
+	case model.AudioQualityVivid:
+		return 7
+	case model.AudioQualityAtmos:
+		return 6
+	case model.AudioQualityHiRes:
+		return 5
+	case model.AudioQualityLossless:
+		return 4
+	case model.AudioQualityHigh:
+		return 3
+	case model.AudioQualityHigher:
+		return 2
+	case model.AudioQualityStandard:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func neteaseQualityAtLeast(actual model.AudioQuality, requested model.AudioQuality) bool {
+	requestedRank := neteaseQualityRank(requested)
+	return neteaseQualityRank(actual) >= requestedRank && requestedRank > 0
 }
 
 func neteaseQualityError(quality string) error {

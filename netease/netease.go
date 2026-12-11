@@ -38,9 +38,9 @@ var (
 )
 
 type Netease struct {
-	cookie                string
-	isVipCache            *bool
-	availableQualityCache []model.AudioQualityOption
+	cookie     string
+	isVipCache *bool
+	isVipMu    sync.Mutex
 }
 
 type neteaseLinkKind string
@@ -61,29 +61,44 @@ var (
 	errNeteaseSongNotFound     = errors.New("netease song not found")
 )
 
-type cachedDownloadURL struct {
-	url       string
-	ext       string
-	expiresAt time.Time
-}
-
 type cachedVIPStatus struct {
 	isVip     bool
 	expiresAt time.Time
 }
-
-var downloadURLCache = struct {
-	sync.Mutex
-	items map[string]cachedDownloadURL
-}{items: make(map[string]cachedDownloadURL)}
 
 var vipStatusCache = struct {
 	sync.Mutex
 	items map[string]cachedVIPStatus
 }{items: make(map[string]cachedVIPStatus)}
 
-const downloadURLCacheTTL = 10 * time.Minute
-const vipStatusCacheTTL = 10 * time.Minute
+const (
+	vipStatusCacheTTL        = 10 * time.Minute
+	vipStatusCacheMaxEntries = 1024
+)
+
+func purgeExpiredVIPCache(now time.Time) {
+	for key, item := range vipStatusCache.items {
+		if now.After(item.expiresAt) {
+			delete(vipStatusCache.items, key)
+		}
+	}
+}
+
+func evictOldestVIPCache() bool {
+	oldestKey := ""
+	var oldestExpiry time.Time
+	for key, item := range vipStatusCache.items {
+		if oldestKey == "" || item.expiresAt.Before(oldestExpiry) {
+			oldestKey = key
+			oldestExpiry = item.expiresAt
+		}
+	}
+	if oldestKey == "" {
+		return false
+	}
+	delete(vipStatusCache.items, oldestKey)
+	return true
+}
 
 // New 创建网易云客户端。Cookie 会保留调用方的登录字段，并在缺失时补上高档
 // 音质需要的 PC 客户端标识；调用方传入的 os/appver 不会被覆盖。
@@ -118,6 +133,15 @@ func (n *Netease) setCachedVIPStatus(isVip bool) {
 
 	vipStatusCache.Lock()
 	defer vipStatusCache.Unlock()
+
+	purgeExpiredVIPCache(time.Now())
+	if _, exists := vipStatusCache.items[key]; !exists {
+		for len(vipStatusCache.items) >= vipStatusCacheMaxEntries {
+			if !evictOldestVIPCache() {
+				break
+			}
+		}
+	}
 	vipStatusCache.items[key] = cachedVIPStatus{
 		isVip:     isVip,
 		expiresAt: time.Now().Add(vipStatusCacheTTL),
@@ -572,43 +596,6 @@ func isDigits(value string) bool {
 	return true
 }
 
-func (n *Netease) downloadURLCacheKey(songID string, levels string) string {
-	return songID + ":" + levels + ":" + utils.MD5(n.cookie)
-}
-
-func (n *Netease) getCachedDownloadURL(songID string, levels string) (cachedDownloadURL, bool) {
-	key := n.downloadURLCacheKey(songID, levels)
-	now := time.Now()
-
-	downloadURLCache.Lock()
-	defer downloadURLCache.Unlock()
-
-	item, ok := downloadURLCache.items[key]
-	if !ok {
-		return cachedDownloadURL{}, false
-	}
-	if now.After(item.expiresAt) {
-		delete(downloadURLCache.items, key)
-		return cachedDownloadURL{}, false
-	}
-	return item, true
-}
-
-func (n *Netease) setCachedDownloadURL(songID string, levels string, url string, ext string) {
-	if strings.TrimSpace(url) == "" {
-		return
-	}
-	key := n.downloadURLCacheKey(songID, levels)
-
-	downloadURLCache.Lock()
-	defer downloadURLCache.Unlock()
-	downloadURLCache.items[key] = cachedDownloadURL{
-		url:       url,
-		ext:       ext,
-		expiresAt: time.Now().Add(downloadURLCacheTTL),
-	}
-}
-
 func preferredDownloadLevels(s *model.Song) []string {
 	if s != nil && s.Extra != nil {
 		level := strings.ToLower(strings.TrimSpace(s.Extra["netease_level"]))
@@ -690,7 +677,7 @@ func (n *Netease) getEAPIDownloadURL(songID string, quality string) (string, str
 		return "", "", 0, "", fmt.Errorf("eapi json parse error: %w", err)
 	}
 	if len(resp.Data) == 0 || resp.Data[0].URL == "" {
-		return "", "", 0, "", errors.New("eapi download url not found")
+		return "", "", 0, "", errNeteaseNoStream
 	}
 	item := resp.Data[0]
 	actualLevel := strings.ToLower(strings.TrimSpace(item.Level))
