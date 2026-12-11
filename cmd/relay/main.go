@@ -273,13 +273,20 @@ func main() {
 
 // workerDeliveryConfig maps environment-backed configuration onto
 // the delivery worker.
+//
+// The lease must outlive the 10s request timeout so a healthy in-flight
+// attempt is never reclaimed while its worker is still writing. It is kept
+// short enough (15s) that a hard-killed worker's processing rows are
+// expired and reclaimed well inside the 30s crash-recovery acceptance
+// window. Stale writers are additionally fenced by their lease token, so
+// lease expiry can never overwrite a newer lease's result.
 func workerDeliveryConfig(cfg config.Config) delivery.Config {
 	return delivery.Config{
 		Logger:         slog.Default(),
 		Concurrency:    cfg.WorkerConcurrency,
 		RequestTimeout: 10 * time.Second,
 		PollInterval:   time.Duration(cfg.WorkerPollSeconds) * time.Second,
-		LeaseDuration:  30 * time.Second,
+		LeaseDuration:  15 * time.Second,
 	}
 }
 

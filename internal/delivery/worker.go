@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -99,6 +100,24 @@ func NewWorker(
 		logger = slog.Default()
 	}
 
+	// The default transport keeps only two idle connections per host.
+	// A worker pool can fan out hundreds of requests a second to the same
+	// receiver (many endpoint records may share one downstream host), so
+	// size the pool for the configured concurrency and reuse loopback
+	// connections instead of paying TCP/TLS setup on every delivery.
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
 	return &Worker{
 		events:      events,
 		endpoints:   endpointsCollection,
@@ -109,7 +128,8 @@ func NewWorker(
 		logger:      logger,
 		rateLimiter: newRateLimiter(),
 		client: &http.Client{
-			Timeout: cfg.RequestTimeout,
+			Timeout:   cfg.RequestTimeout,
+			Transport: transport,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -164,6 +184,21 @@ func (w *Worker) workerLoop(ctx context.Context) {
 		err := w.processOne(ctx)
 		if w.recordPollOutcome(err, ctx.Err(), time.Now().UTC()) {
 			w.logger.Error("delivery worker processing failed", "error_type", fmt.Sprintf("%T", err))
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		// A nil error means one delivery was claimed, sent and its
+		// outcome persisted (success or reschedule). Keep draining
+		// immediately instead of waiting out the poll interval per
+		// item: throughput and tail latency must be bounded by
+		// Concurrency and per-delivery cost, not by PollInterval.
+		// PollInterval still paces idle re-polls (no claimable work),
+		// rate-limit deferral returns and error backoff below.
+		if err == nil {
+			continue
 		}
 
 		select {

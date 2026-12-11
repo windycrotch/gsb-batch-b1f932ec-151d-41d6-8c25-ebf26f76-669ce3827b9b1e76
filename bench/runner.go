@@ -144,7 +144,7 @@ type mongoStats struct {
 const (
 	productionPollInterval   = 2 * time.Second
 	productionRequestTimeout = 10 * time.Second
-	productionLeaseDuration  = 30 * time.Second
+	productionLeaseDuration  = 15 * time.Second
 )
 
 // benchmarkPollInterval overrides production polling with a faster
