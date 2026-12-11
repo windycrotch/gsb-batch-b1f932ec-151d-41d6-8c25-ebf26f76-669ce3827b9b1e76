@@ -141,6 +141,34 @@ payload once, up to 50 events per call. Both actions write a `WEBHOOK_REDELIVERE
 entry to the activity log with the endpoint, both delivery IDs and the acting admin
 (user or `admin-api-key`).
 
+### Redelivery lifecycle and concurrency guarantees
+
+Each delivery row carries a durable `status`: `queued` → `in_flight` →
+`scheduled` (waiting on a backoff) → `succeeded` or `dead`. A redelivery is
+written to the database as `queued` **before** any HTTP work begins, which makes
+the guarantees below hold even across process restarts:
+
+- **Single attempt in flight.** For a given endpoint and event payload there is at
+  most one active (`queued`, `in_flight` or `scheduled`) delivery at any moment. A
+  partial unique index enforces this in the database, so repeated or concurrent
+  clicks — including from two processes — can never produce two equivalent
+  deliveries. A request that finds an equivalent attempt already active creates
+  nothing; the single redelivery returns `409 Conflict` and the bulk call simply
+  counts fewer queued events. The `queued` number in the response always equals
+  the rows actually inserted, and an audit entry is written for exactly those rows.
+- **Bulk cap.** One *retry all failed* call queues at most 50 events; failures past
+  that limit stay untouched and are not queued.
+- **Disabled or deleted endpoints.** Redelivery requests against an inactive
+  (`is_active = false`) or soft-deleted endpoint are rejected (`409 Conflict` /
+  `404 Not Found`). An attempt already in flight when the endpoint is disabled is
+  allowed to finish, but a failed one is retired as a dead letter and never
+  schedules another retry.
+- **Shutdown.** On `SIGINT`/`SIGTERM` the service stops accepting new redeliveries
+  (`503 Service Unavailable` while draining) and cancels in-flight HTTP calls. Any
+  attempt that cannot finish within the 5-second drain window is moved back to
+  `queued`, so it is picked up by the retry worker after the restart. No delivery
+  record is lost and no event ever has two in-flight rows.
+
 
 ## Choosing between webhooks and polling
 

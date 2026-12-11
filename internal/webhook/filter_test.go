@@ -153,9 +153,10 @@ func TestDeliveryFilterApplySQL(t *testing.T) {
 	to := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 
 	tests := []struct {
-		name  string
-		fltr  DeliveryFilter
-		wants []string
+		name     string
+		fltr     DeliveryFilter
+		wants    []string
+		wantVars []interface{}
 	}{
 		{
 			name:  "scope only",
@@ -170,17 +171,20 @@ func TestDeliveryFilterApplySQL(t *testing.T) {
 		{
 			name:  "success",
 			fltr:  DeliveryFilter{EndpointID: &endpointID, Status: DeliveryStatusSuccess},
-			wants: []string{"success = $2"},
+			wants: []string{"status = $2"},
 		},
 		{
-			name:  "failed means dead letter or no retry scheduled",
-			fltr:  DeliveryFilter{EndpointID: &endpointID, Status: DeliveryStatusFailed},
-			wants: []string{"success = $2 AND (dead_letter = $3 OR next_retry_at IS NULL)"},
+			name: "failed means the dead terminal state only",
+			fltr: DeliveryFilter{EndpointID: &endpointID, Status: DeliveryStatusFailed},
+			// Queued/in-flight/scheduled rows are still active and must not match.
+			wants:    []string{"status = $2"},
+			wantVars: []interface{}{models.DeliveryStateDead},
 		},
 		{
-			name:  "pending means retry scheduled and not dead lettered",
-			fltr:  DeliveryFilter{EndpointID: &endpointID, Status: DeliveryStatusPending},
-			wants: []string{"success = $2 AND dead_letter = $3 AND next_retry_at IS NOT NULL"},
+			name:     "pending covers queued, in-flight and scheduled rows",
+			fltr:     DeliveryFilter{EndpointID: &endpointID, Status: DeliveryStatusPending},
+			wants:    []string{"status IN"},
+			wantVars: []interface{}{models.DeliveryStateQueued, models.DeliveryStateInFlight, models.DeliveryStateScheduled},
 		},
 		{
 			name:  "dead letter",
@@ -210,6 +214,21 @@ func TestDeliveryFilterApplySQL(t *testing.T) {
 					t.Errorf("generated SQL %q does not contain %q", sql, want)
 				}
 			}
+			for _, wantVar := range tt.wantVars {
+				if !containsVar(stmt.Vars, wantVar) {
+					t.Errorf("bound vars %v do not contain %v", stmt.Vars, wantVar)
+				}
+			}
 		})
 	}
+}
+
+// containsVar reports whether the statement's bound variables include want.
+func containsVar(vars []interface{}, want interface{}) bool {
+	for _, v := range vars {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }

@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gjovanovicst/auth_api/pkg/models"
@@ -27,10 +28,19 @@ const (
 	secretPrefix     = "whsec_"
 
 	// redeliverBatchLimit caps how many terminal failures one "retry all" call
-	// inspects, and how many attempts it may queue. Both are deliberately small:
-	// a bulk redelivery is an operator action, not a replay engine.
+	// inspects. Both are deliberately small: a bulk redelivery is an operator
+	// action, not a replay engine.
 	redeliverBatchLimit = 200
+	// maxBulkRedeliveries is the hard cap on attempts a single bulk call queues.
+	// Everything past it stays terminal and is simply not queued.
 	maxBulkRedeliveries = 50
+
+	// shutdownDrain is how long Shutdown waits for in-flight HTTP attempts to
+	// finish. Anything still running after this is requeued to a worker-claimable
+	// state, so the requirement "settled or retryable within 5 seconds" holds.
+	shutdownDrain = 5 * time.Second
+	// workerBatch is how many due rows one worker tick claims.
+	workerBatch = 100
 
 	// auditEventRedelivered is the activity log event type written for every
 	// manual redelivery, so operators can trace who replayed what.
@@ -46,35 +56,159 @@ var (
 	ErrEndpointNotFound = errors.New("webhook endpoint not found")
 	// ErrEndpointInactive means the endpoint was deleted or switched off.
 	ErrEndpointInactive = errors.New("webhook endpoint is inactive")
+	// ErrServiceStopped means a redelivery was requested while the service is
+	// draining on shutdown and no longer accepts new work.
+	ErrServiceStopped = errors.New("webhook service is shutting down")
 )
+
+// flight represents one in-progress enqueue for a (endpoint, payload) key.
+// Concurrent redelivery requests that arrive while the leader is enqueuing block
+// on done and are then reported as duplicates, so an entire click-burst coalesces
+// into a single database insert regardless of how its goroutines are scheduled.
+type flight struct {
+	done chan struct{}
+}
+
+// coalescer serializes concurrent requests for the same key: the first caller
+// (the leader) runs the work, every concurrent caller (a joiner) waits for it and
+// receives joinErr instead of doing the work itself.
+type coalescer struct {
+	mu      sync.Mutex
+	flights map[string]*flight
+}
+
+func newCoalescer() *coalescer {
+	return &coalescer{flights: make(map[string]*flight)}
+}
+
+// do runs leader when the caller wins the key, otherwise waits for the in-progress
+// leader and returns joinErr. A leader's own error is returned unchanged.
+func (c *coalescer) do(key string, joinErr error, leader func() error) error {
+	c.mu.Lock()
+	if f, ok := c.flights[key]; ok {
+		c.mu.Unlock()
+		<-f.done
+		return joinErr
+	}
+	f := &flight{done: make(chan struct{})}
+	c.flights[key] = f
+	c.mu.Unlock()
+
+	err := leader()
+
+	c.mu.Lock()
+	delete(c.flights, key)
+	c.mu.Unlock()
+	close(f.done)
+	return err
+}
 
 // Service manages webhook endpoint registration, event dispatching, HMAC signing,
 // and the background retry worker.
 type Service struct {
-	repo     *Repository
-	cipher   *Cipher
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	repo   deliveryStore
+	cipher *Cipher
+
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	stopped   atomic.Bool
+	wg        sync.WaitGroup
+	workerRun chan struct{} // kicked to make the worker poll immediately
+
+	// coalesce collapses concurrent redelivery/dispatch requests for the same
+	// (endpoint, payload) so a click-burst performs exactly one durable insert.
+	coalesce *coalescer
+
+	// inFlight maps a running delivery's key to its cancel func so Shutdown can
+	// interrupt in-flight HTTP calls. Ownership is per delivery goroutine; the
+	// authoritative no-duplicate guarantee is the database unique index.
+	inFlight sync.Map // map[string]context.CancelFunc
+
+	// lifecycle makes goroutine registration mutually exclusive with shutdown.
+	// dispatch holds RLock across its stopped-check and wg.Add, while Shutdown
+	// takes the write lock before wg.Wait, so an Add can never land after Wait
+	// has begun (the classic WaitGroup misuse race).
+	lifecycle sync.RWMutex
 }
 
 // NewService creates a new webhook service and starts the background retry worker.
 // secretCipher may be nil when WEBHOOK_SECRET_ENCRYPTION_KEY is not configured; the
 // service then refuses to create or sign endpoints (see EnsureKeyMaterial).
 func NewService(repo *Repository, secretCipher *Cipher) *Service {
-	s := &Service{
-		repo:   repo,
-		cipher: secretCipher,
-		stopCh: make(chan struct{}),
-	}
+	s := newService(repo, secretCipher)
 	go s.retryWorker()
 	return s
 }
 
-// Shutdown signals the background retry worker to stop.
+// newService builds a Service without starting the worker, which lets tests drive
+// the worker loop deterministically.
+func newService(repo deliveryStore, secretCipher *Cipher) *Service {
+	return &Service{
+		repo:      repo,
+		cipher:    secretCipher,
+		stopCh:    make(chan struct{}),
+		workerRun: make(chan struct{}, 1),
+		coalesce:  newCoalescer(),
+	}
+}
+
+// Shutdown stops accepting new redeliveries, cancels in-flight HTTP attempts,
+// waits up to shutdownDrain for them to settle, and requeues anything still
+// running so the next process's worker picks it up. It is safe to call twice.
 func (s *Service) Shutdown() {
 	s.stopOnce.Do(func() {
+		// Take the write lock before flipping the flag: any dispatch still
+		// registering a goroutine finishes its wg.Add first. Once this lock is
+		// held, no new goroutine can register, so wg.Wait below is complete.
+		s.lifecycle.Lock()
+		s.stopped.Store(true)
 		close(s.stopCh)
+
+		// Stop every running HTTP attempt at the transport layer so the drain
+		// window is spent finishing persistence, not waiting on slow receivers.
+		s.inFlight.Range(func(_, value any) bool {
+			if cancel, ok := value.(context.CancelFunc); ok && cancel != nil {
+				cancel()
+			}
+			return true
+		})
+
+		done := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+		drained := true
+		select {
+		case <-done:
+		case <-time.After(shutdownDrain):
+			drained = false
+			log.Printf("[webhook] shutdown drain exceeded %s; requeuing unfinished attempts", shutdownDrain)
+		}
+		// Release the write lock before touching the database: an attempt that is
+		// still finishing (drained == false) must be able to run its completion
+		// path, and no new goroutine can register now that stopped is set.
+		s.lifecycle.Unlock()
+
+		if !drained {
+			// Anything still in flight after the drain is made retryable in the
+			// DB. Rows that finished normally already left in_flight, so this only
+			// touches genuinely interrupted attempts — no record is ever lost.
+			if n, err := s.repo.RequeueInFlight(); err != nil {
+				log.Printf("[webhook] failed to requeue in-flight deliveries on shutdown: %v", err)
+			} else if n > 0 {
+				log.Printf("[webhook] requeued %d in-flight delivery attempt(s) for the next start", n)
+			}
+		}
 	})
+}
+
+// accept checks that a new redelivery may still be enqueued.
+func (s *Service) accept() error {
+	if s.stopped.Load() {
+		return ErrServiceStopped
+	}
+	return nil
 }
 
 // ============================================================================
@@ -132,23 +266,13 @@ func (s *Service) GetEndpoint(id uuid.UUID) (*models.WebhookEndpoint, error) {
 
 // ListEndpointsByApp returns paginated endpoints for an application.
 func (s *Service) ListEndpointsByApp(appID uuid.UUID, page, pageSize int) ([]models.WebhookEndpoint, int64, error) {
-	if page < 1 {
-		page = 1
-	}
-	if pageSize < 1 || pageSize > 100 {
-		pageSize = 20
-	}
+	page, pageSize = normalizePage(page, pageSize)
 	return s.repo.ListEndpointsByApp(appID, page, pageSize)
 }
 
 // ListAllEndpoints returns paginated endpoints across all apps (admin use).
 func (s *Service) ListAllEndpoints(page, pageSize int) ([]models.WebhookEndpoint, int64, error) {
-	if page < 1 {
-		page = 1
-	}
-	if pageSize < 1 || pageSize > 100 {
-		pageSize = 20
-	}
+	page, pageSize = normalizePage(page, pageSize)
 	return s.repo.ListAllEndpoints(page, pageSize)
 }
 
@@ -289,7 +413,7 @@ func normalizePage(page, pageSize int) (int, int) {
 // ============================================================================
 
 // QueuedDelivery is the result of a manual redelivery: the source attempt that
-// was replayed and the fresh attempt that was queued for it.
+// was replayed and the fresh, persisted attempt that was queued for it.
 type QueuedDelivery struct {
 	Source  models.WebhookDelivery
 	Attempt models.WebhookDelivery
@@ -297,10 +421,16 @@ type QueuedDelivery struct {
 
 // Redeliver re-sends the stored payload of a delivery as a new attempt.
 //
-// The new attempt starts a fresh retry budget (attempt number 1) so a manual
-// replay is not immediately dead-lettered by the budget the original attempt
-// already spent. The source row is left untouched; the audit trail records both.
+// The new attempt is persisted in the queued state before any HTTP work starts,
+// starts a fresh retry budget (attempt number 1) and is deduplicated on
+// (endpoint, payload): if an equivalent attempt is already active the call
+// returns ErrDuplicateActiveDelivery without writing a second row or audit
+// entry. The source row is left untouched; the audit trail records both IDs.
 func (s *Service) Redeliver(deliveryID uuid.UUID, actor string) (*QueuedDelivery, error) {
+	if err := s.accept(); err != nil {
+		return nil, err
+	}
+
 	source, err := s.repo.GetDeliveryByID(deliveryID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -309,22 +439,15 @@ func (s *Service) Redeliver(deliveryID uuid.UUID, actor string) (*QueuedDelivery
 		return nil, err
 	}
 
-	ep, err := s.repo.GetEndpointByID(source.EndpointID)
-	if err != nil || ep == nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrEndpointNotFound
-		}
+	ep, err := s.activeEndpoint(source.EndpointID)
+	if err != nil {
 		return nil, err
-	}
-	if ep.DeletedAt != nil || !ep.IsActive {
-		return nil, ErrEndpointInactive
 	}
 
 	attempt := newAttempt(*source)
-	go s.deliver(*ep, &attempt, []byte(attempt.Payload))
-
-	s.auditRedelivery(*ep, *source, attempt, actor, false)
-
+	if err := s.enqueue(ep, &attempt, *source, actor, false); err != nil {
+		return nil, err
+	}
 	return &QueuedDelivery{Source: *source, Attempt: attempt}, nil
 }
 
@@ -332,16 +455,19 @@ func (s *Service) Redeliver(deliveryID uuid.UUID, actor string) (*QueuedDelivery
 // last attempt failed permanently. Attempts of the same event share a payload, so
 // only the newest failure per payload is replayed — otherwise one broken event
 // with five attempts would produce five deliveries.
+//
+// At most maxBulkRedeliveries attempts are queued; the rest are inspected but not
+// enqueued. The returned count is the number of rows actually inserted, and an
+// audit entry is written for exactly those rows. Duplicate clicks collapse:
+// payloads that already have an active attempt contribute nothing.
 func (s *Service) RedeliverAllFailed(endpointID uuid.UUID, actor string) (int, error) {
-	ep, err := s.repo.GetEndpointByID(endpointID)
-	if err != nil || ep == nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return 0, ErrEndpointNotFound
-		}
+	if err := s.accept(); err != nil {
 		return 0, err
 	}
-	if ep.DeletedAt != nil || !ep.IsActive {
-		return 0, ErrEndpointInactive
+
+	ep, err := s.activeEndpoint(endpointID)
+	if err != nil {
+		return 0, err
 	}
 
 	failures, err := s.repo.ListTerminalFailures(endpointID, redeliverBatchLimit)
@@ -351,25 +477,85 @@ func (s *Service) RedeliverAllFailed(endpointID uuid.UUID, actor string) (int, e
 
 	seen := make(map[string]struct{}, len(failures))
 	queued := 0
-	for _, source := range failures {
+	for i := range failures {
 		if queued >= maxBulkRedeliveries {
 			break
 		}
+		source := failures[i]
 		if _, duplicate := seen[source.Payload]; duplicate {
 			continue
 		}
 		seen[source.Payload] = struct{}{}
 
 		attempt := newAttempt(source)
-		go s.deliver(*ep, &attempt, []byte(attempt.Payload))
-		s.auditRedelivery(*ep, source, attempt, actor, true)
+		// enqueue returns ErrDuplicateActiveDelivery when an equivalent attempt
+		// is already active. That is an expected, benign outcome of a repeated
+		// click: skip it without counting it and without writing an audit row.
+		if err := s.enqueue(ep, &attempt, source, actor, true); err != nil {
+			if errors.Is(err, ErrDuplicateActiveDelivery) {
+				continue
+			}
+			return queued, err
+		}
 		queued++
 	}
 
 	return queued, nil
 }
 
-// newAttempt builds the delivery row for a manual replay.
+// activeEndpoint loads an endpoint and enforces the redelivery precondition: it
+// must exist, not be soft-deleted and still be active.
+func (s *Service) activeEndpoint(endpointID uuid.UUID) (*models.WebhookEndpoint, error) {
+	ep, err := s.repo.GetEndpointByID(endpointID)
+	if err != nil || ep == nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrEndpointNotFound
+		}
+		return nil, err
+	}
+	if ep.DeletedAt != nil || !ep.IsActive {
+		return nil, ErrEndpointInactive
+	}
+	return ep, nil
+}
+
+// enqueue persists one queued attempt, writes its audit entry only when the row
+// was really created, and hands it to an immediate dispatch. All concurrency
+// guarantees funnel through here.
+func (s *Service) enqueue(ep *models.WebhookEndpoint, attempt *models.WebhookDelivery, source models.WebhookDelivery, actor string, bulk bool) error {
+	// Re-check at the moment of enqueue: a shutdown may have started while a bulk
+	// loop was iterating. Such a request must not create new rows.
+	if err := s.accept(); err != nil {
+		return err
+	}
+
+	attempt.DedupKey = payloadDedupKey(attempt.Payload)
+	attempt.Status = models.DeliveryStateQueued
+	key := inFlightKey(attempt.EndpointID, attempt.DedupKey)
+
+	// Blocking coalesce: the first concurrent request for this key performs the
+	// durable insert; every other request in the same click-burst waits and is
+	// reported as a duplicate rather than racing the insert. The database unique
+	// index remains the authoritative, cross-process backstop inside the leader.
+	return s.coalesce.do(key, ErrDuplicateActiveDelivery, func() error {
+		if err := s.accept(); err != nil {
+			return err
+		}
+		if err := s.repo.InsertQueuedDelivery(attempt); err != nil {
+			return err // incl. ErrDuplicateActiveDelivery from another process
+		}
+
+		// The row exists durably before we do anything else, so a crash here only
+		// delays the attempt — the worker claims the queued row on the next tick.
+		s.auditRedelivery(*ep, source, *attempt, actor, bulk)
+		s.dispatch(ep, *attempt)
+		return nil
+	})
+}
+
+// newAttempt builds the delivery row for a manual replay. It is a fresh row with
+// a fresh retry budget, so a replay is not immediately dead-lettered by the
+// budget the original attempt already spent.
 func newAttempt(source models.WebhookDelivery) models.WebhookDelivery {
 	return models.WebhookDelivery{
 		ID:         uuid.New(),
@@ -378,11 +564,72 @@ func newAttempt(source models.WebhookDelivery) models.WebhookDelivery {
 		EventType:  source.EventType,
 		Payload:    source.Payload,
 		Attempt:    1,
+		DedupKey:   payloadDedupKey(source.Payload),
+		Status:     models.DeliveryStateQueued,
 	}
 }
 
-// auditRedelivery records a WEBHOOK_REDELIVERED activity log entry. Audit failures
-// never fail the redelivery itself: the attempt is already queued at that point.
+// payloadDedupKey returns the stable sha256 hex identity of a payload within an
+// endpoint. Hashing keeps the unique index fixed-size regardless of payload size.
+func payloadDedupKey(payload string) string {
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// inFlightKey scopes a payload identity to one endpoint.
+func inFlightKey(endpointID uuid.UUID, dedupKey string) string {
+	return endpointID.String() + ":" + dedupKey
+}
+
+// dispatch runs a queued/due row in its own goroutine. Duplicate prevention is
+// handled upstream — the blocking coalescer for manual requests and the
+// conditional ClaimDelivery (backed by the unique index) at the persistence
+// layer — so this function only registers the goroutine for cancellation, claims
+// the row, and runs it. A lost claim leaves the row active for the worker.
+func (s *Service) dispatch(ep *models.WebhookEndpoint, d models.WebhookDelivery) {
+	key := inFlightKey(d.EndpointID, d.DedupKey)
+
+	// RLock blocks while Shutdown holds the write lock, so the whole registration
+	// (stopped-check + wg.Add) either completes before shutdown starts or is
+	// rejected. It is released before the HTTP work runs.
+	s.lifecycle.RLock()
+	if s.stopped.Load() {
+		s.lifecycle.RUnlock()
+		return // row stays queued; the next process's worker claims it
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, loaded := s.inFlight.LoadOrStore(key, cancel); loaded {
+		// A goroutine for this key is already running in this process. The DB
+		// claim below would fail anyway; avoid spawning a redundant goroutine.
+		s.lifecycle.RUnlock()
+		cancel()
+		return
+	}
+
+	s.wg.Add(1)
+	s.lifecycle.RUnlock()
+
+	go func() {
+		defer s.wg.Done()
+		defer cancel()
+		defer s.inFlight.Delete(key)
+		s.runDelivery(ctx, *ep, d)
+	}()
+}
+
+// kickWorker wakes the poller so a newly queued/requeued row is claimed promptly
+// instead of waiting up to retryWorkerPoll.
+func (s *Service) kickWorker() {
+	select {
+	case s.workerRun <- struct{}{}:
+	default:
+	}
+}
+
+// auditRedelivery records a WEBHOOK_REDELIVERED activity log entry. It is called
+// strictly after a queued row has been inserted, so audit entries and real
+// attempts stay 1:1. Audit failures never fail the redelivery itself.
 func (s *Service) auditRedelivery(ep models.WebhookEndpoint, source, attempt models.WebhookDelivery, actor string, bulk bool) {
 	if actor == "" {
 		actor = "unknown"
@@ -467,24 +714,91 @@ func (s *Service) Dispatch(appID uuid.UUID, eventType string, data interface{}) 
 
 	for i := range endpoints {
 		ep := endpoints[i] // copy for goroutine
-		go func() {
-			d := &models.WebhookDelivery{
-				ID:         uuid.New(),
-				EndpointID: ep.ID,
-				AppID:      appID,
-				EventType:  eventType,
-				Payload:    string(payloadBytes),
-				Attempt:    1,
+		payloadText := string(payloadBytes)
+		d := &models.WebhookDelivery{
+			ID:         uuid.New(),
+			EndpointID: ep.ID,
+			AppID:      appID,
+			EventType:  eventType,
+			Payload:    payloadText,
+			Attempt:    1,
+			DedupKey:   payloadDedupKey(payloadText),
+			Status:     models.DeliveryStateQueued,
+		}
+		key := inFlightKey(ep.ID, d.DedupKey)
+
+		// Coalesce concurrent event dispatches and manual redeliveries of the same
+		// event. The leader persists durably (the unique index is the cross-process
+		// backstop); joiners are skipped without creating a duplicate row.
+		err := s.coalesce.do(key, ErrDuplicateActiveDelivery, func() error {
+			if err := s.repo.InsertQueuedDelivery(d); err != nil {
+				return err
 			}
-			s.deliver(ep, d, payloadBytes)
-		}()
+			s.dispatch(&ep, *d)
+			return nil
+		})
+		if err != nil && !errors.Is(err, ErrDuplicateActiveDelivery) {
+			log.Printf("[webhook] failed to persist dispatch for endpoint %s: %v", ep.ID, err)
+		}
+	}
+}
+
+// runDelivery claims a queued/due row, performs one HTTP attempt and persists the
+// outcome. It returns the resulting lifecycle state, which dispatch uses to decide
+// whether to keep the single-flight slot across a backoff. The claim is
+// conditional in the database, so even if the registry missed a duplicate (e.g.
+// across processes), only one goroutine proceeds.
+func (s *Service) runDelivery(ctx context.Context, ep models.WebhookEndpoint, queued models.WebhookDelivery) string {
+	// Re-read the endpoint right before the attempt. A disable or soft-delete
+	// between queue time and run time must stop this delivery: in-flight work is
+	// allowed to finish only when it was already underway, and no further retry
+	// may be scheduled afterwards.
+	current, err := s.repo.GetEndpointByID(ep.ID)
+	if err != nil || current == nil || current.DeletedAt != nil || !current.IsActive {
+		s.abandonInactive(queued)
+		return models.DeliveryStateDead
+	}
+	ep = *current
+
+	// Authoritative single-flight check at the persistence layer. If another
+	// worker already claimed this row, there is nothing for us to do.
+	claimed, err := s.repo.ClaimDelivery(queued.ID)
+	if err != nil {
+		log.Printf("[webhook] failed to claim delivery %s: %v", queued.ID, err)
+		return queued.Status
+	}
+	if !claimed {
+		// Another goroutine owns the row (or it reached a terminal state); keep the
+		// caller from deleting a slot it does not own.
+		return queued.Status
+	}
+
+	d := queued
+	s.deliver(ctx, ep, &d)
+	return d.Status
+}
+
+// abandonInactive retires a row whose endpoint is now inactive or deleted. It
+// becomes a dead letter with no further retries, rather than being silently
+// dropped. The row may still be queued or already in_flight, so the update is
+// conditional on either active state.
+func (s *Service) abandonInactive(d models.WebhookDelivery) {
+	d.Success = false
+	d.DeadLetter = true
+	d.NextRetryAt = nil
+	d.Status = models.DeliveryStateDead
+	d.ErrorMessage = "endpoint became inactive before the attempt ran"
+	d.UpdatedAt = time.Now().UTC()
+	if err := s.repo.AbandonDelivery(&d); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		log.Printf("[webhook] failed to retire delivery %s for inactive endpoint: %v", d.ID, err)
 	}
 }
 
 // deliver performs the actual HTTP POST and persists the delivery record.
 // A failure schedules the next attempt according to the endpoint's retry policy,
-// or marks the delivery as dead-letter when no attempt remains.
-func (s *Service) deliver(ep models.WebhookEndpoint, d *models.WebhookDelivery, payloadBytes []byte) {
+// or marks the delivery as dead-letter when no attempt remains. It returns the
+// resulting lifecycle state.
+func (s *Service) deliver(ctx context.Context, ep models.WebhookEndpoint, d *models.WebhookDelivery) string {
 	log.Printf("[webhook] delivering endpoint=%s url=%s attempt=%d", ep.ID, ep.URL, d.Attempt)
 
 	secret, secretErr := s.endpointSecret(ep)
@@ -493,22 +807,22 @@ func (s *Service) deliver(ep models.WebhookEndpoint, d *models.WebhookDelivery, 
 		// the same failure. Record it as a dead letter and stop.
 		d.ErrorMessage = fmt.Sprintf("cannot sign payload: %v", secretErr)
 		d.DeadLetter = true
-		s.persistDelivery(d, ep)
+		d.NextRetryAt = nil
+		state := s.finish(ep, d)
 		log.Printf("[webhook] refusing to deliver endpoint=%s: %v", ep.ID, secretErr)
-		return
+		return state
 	}
-	sig := signPayload(secret, payloadBytes)
+	sig := signPayload(secret, []byte(d.Payload))
 
 	policy := endpointPolicy(ep)
-	ctx, cancel := context.WithTimeout(context.Background(), policy.Timeout())
+	reqCtx, cancel := context.WithTimeout(ctx, policy.Timeout())
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.URL, bytes.NewReader(payloadBytes))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ep.URL, bytes.NewReader([]byte(d.Payload)))
 	if err != nil {
 		d.ErrorMessage = fmt.Sprintf("failed to build request: %v", err)
 		applyRetryPolicy(d, policy)
-		s.persistDelivery(d, ep)
-		return
+		return s.finish(ep, d)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Webhook-Signature", "sha256="+sig)
@@ -523,8 +837,7 @@ func (s *Service) deliver(ep models.WebhookEndpoint, d *models.WebhookDelivery, 
 	if err != nil {
 		d.ErrorMessage = fmt.Sprintf("delivery error: %v", err)
 		applyRetryPolicy(d, policy)
-		s.persistDelivery(d, ep)
-		return
+		return s.finish(ep, d)
 	}
 	defer resp.Body.Close()
 
@@ -537,69 +850,118 @@ func (s *Service) deliver(ep models.WebhookEndpoint, d *models.WebhookDelivery, 
 		applyRetryPolicy(d, policy)
 	}
 
-	s.persistDelivery(d, ep)
+	return s.finish(ep, d)
 }
 
-// persistDelivery stores the attempt and logs the outcome.
-func (s *Service) persistDelivery(d *models.WebhookDelivery, ep models.WebhookEndpoint) {
-	if err := s.repo.CreateDelivery(d); err != nil {
-		log.Printf("[webhook] failed to persist delivery record for endpoint %s (attempt %d, success=%v): %v", ep.ID, d.Attempt, d.Success, err)
-		return
+// finish persists the attempt outcome and returns the resulting lifecycle state.
+// If shutdown requeued the row while the HTTP call was in flight
+// (CompleteDelivery reports no rows), the requeued copy is authoritative and this
+// late result is discarded rather than resurrecting a duplicate in-flight
+// delivery; it reports queued so dispatch releases its slot without clobbering it.
+func (s *Service) finish(ep models.WebhookEndpoint, d *models.WebhookDelivery) string {
+	// The endpoint may have been disabled or soft-deleted while this attempt was
+	// in flight. The in-flight attempt is still allowed to finish, but a failed one
+	// must not schedule a subsequent retry: retire it as a dead letter instead.
+	if !d.Success && d.NextRetryAt != nil {
+		if cur, err := s.repo.GetEndpointByID(ep.ID); err != nil || cur == nil || cur.DeletedAt != nil || !cur.IsActive {
+			d.NextRetryAt = nil
+			d.DeadLetter = true
+		}
 	}
-	log.Printf("[webhook] saved delivery %s for endpoint %s (attempt %d, status=%d, success=%v, dead_letter=%v)",
-		d.ID, ep.ID, d.Attempt, d.StatusCode, d.Success, d.DeadLetter)
+
+	// Compute the target lifecycle state here so every store (PostgreSQL or the
+	// in-memory test double) applies the same transitions.
+	switch {
+	case d.Success:
+		d.Status = models.DeliveryStateSucceeded
+	case d.NextRetryAt != nil:
+		d.Status = models.DeliveryStateScheduled
+	default:
+		d.Status = models.DeliveryStateDead
+		d.DeadLetter = true
+	}
+
+	if err := s.repo.CompleteDelivery(d); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Printf("[webhook] delivery %s was requeued during shutdown; discarding late result", d.ID)
+			return models.DeliveryStateQueued
+		}
+		log.Printf("[webhook] failed to persist delivery record for endpoint %s (attempt %d): %v", ep.ID, d.Attempt, err)
+		return models.DeliveryStateQueued
+	}
+	log.Printf("[webhook] saved delivery %s for endpoint %s (attempt %d, status=%d, success=%v, state=%s)",
+		d.ID, ep.ID, d.Attempt, d.StatusCode, d.Success, d.Status)
+
+	// A scheduled retry should be picked up promptly by the worker.
+	if d.Status == models.DeliveryStateScheduled {
+		s.kickWorker()
+	}
+	return d.Status
 }
 
 // ============================================================================
 // Background retry worker
 // ============================================================================
 
-// retryWorker polls the DB every 30s for deliveries that need retrying.
+// RecoverInterrupted requeues rows left in_flight by a previous process. It must
+// run once at startup, before the worker starts, so no event is ever lost to a
+// hard crash.
+func (s *Service) RecoverInterrupted() error {
+	n, err := s.repo.RequeueInFlight()
+	if err != nil {
+		return fmt.Errorf("recover interrupted webhook deliveries: %w", err)
+	}
+	if n > 0 {
+		log.Printf("[webhook] recovered %d delivery attempt(s) interrupted by a previous shutdown", n)
+		s.kickWorker()
+	}
+	return nil
+}
+
+// retryWorker polls the DB for due rows and also reacts to explicit kicks.
 func (s *Service) retryWorker() {
 	ticker := time.NewTicker(retryWorkerPoll)
 	defer ticker.Stop()
+
+	// Poll once shortly after start so a backlog does not wait a full interval.
+	s.kickWorker()
+
 	for {
 		select {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
 			s.processRetries()
+		case <-s.workerRun:
+			s.processRetries()
 		}
 	}
 }
 
 func (s *Service) processRetries() {
-	pending, err := s.repo.GetPendingRetries(time.Now().UTC(), 100)
-	if err != nil {
-		log.Printf("[webhook] retry worker: failed to fetch pending retries: %v", err)
+	if s.stopped.Load() {
 		return
 	}
 
-	for _, d := range pending {
+	due, err := s.repo.ListDueDeliveries(time.Now().UTC(), workerBatch)
+	if err != nil {
+		log.Printf("[webhook] retry worker: failed to list due deliveries: %v", err)
+		return
+	}
+
+	for i := range due {
+		d := due[i]
 		ep, err := s.repo.GetEndpointByID(d.EndpointID)
 		if err != nil || ep == nil || ep.DeletedAt != nil || !ep.IsActive {
-			// Endpoint gone or disabled — clear retry so we don't poll it again
-			if clearErr := s.repo.ClearRetrySchedule(d.ID); clearErr != nil {
-				log.Printf("[webhook] retry worker: failed to clear retry for delivery %s: %v", d.ID, clearErr)
-			}
+			// Endpoint gone or disabled while the row was queued/scheduled: retire
+			// it without sending and never schedule a further retry.
+			s.abandonInactive(d)
 			continue
 		}
-
-		// Clear the old retry schedule before re-attempting
-		if clearErr := s.repo.ClearRetrySchedule(d.ID); clearErr != nil {
-			log.Printf("[webhook] retry worker: failed to clear retry schedule for delivery %s: %v", d.ID, clearErr)
-		}
-
-		payloadBytes := []byte(d.Payload)
-		next := &models.WebhookDelivery{
-			ID:         uuid.New(),
-			EndpointID: d.EndpointID,
-			AppID:      d.AppID,
-			EventType:  d.EventType,
-			Payload:    d.Payload,
-			Attempt:    d.Attempt + 1,
-		}
-		go s.deliver(*ep, next, payloadBytes)
+		// dispatch registers the goroutine for shutdown cancellation, and
+		// runDelivery's conditional ClaimDelivery is the authoritative no-duplicate
+		// check, so a row another goroutine is already running becomes a no-op.
+		s.dispatch(ep, d)
 	}
 }
 

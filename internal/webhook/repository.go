@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"errors"
 	"time"
 
 	"github.com/gjovanovicst/auth_api/pkg/models"
@@ -146,9 +147,115 @@ func (r *Repository) SetEndpointSecret(id uuid.UUID, encrypted []byte, keyVersio
 // Delivery operations
 // ============================================================================
 
-// CreateDelivery persists a delivery record.
-func (r *Repository) CreateDelivery(d *models.WebhookDelivery) error {
-	return r.db.Create(d).Error
+// InsertQueuedDelivery persists a new row in the queued state. A violation of
+// the partial unique index on (endpoint_id, dedup_key) is translated into
+// ErrDuplicateActiveDelivery so callers can collapse concurrent redelivery
+// requests into a no-op instead of surfacing a 500.
+func (r *Repository) InsertQueuedDelivery(d *models.WebhookDelivery) error {
+	d.Status = models.DeliveryStateQueued
+	if err := r.db.Create(d).Error; err != nil {
+		if isDuplicateKeyError(err) {
+			return ErrDuplicateActiveDelivery
+		}
+		return err
+	}
+	return nil
+}
+
+// ListDueDeliveries returns the active rows that are ready to run without
+// changing their state. Ownership is transferred later, per row, through
+// ClaimDelivery — keeping the read and the claim separate means a slow poll
+// never holds rows hostage and two workers cannot double-run a delivery.
+func (r *Repository) ListDueDeliveries(now time.Time, limit int) ([]models.WebhookDelivery, error) {
+	var due []models.WebhookDelivery
+	err := r.db.
+		Where("status = ? OR (status = ? AND next_retry_at IS NOT NULL AND next_retry_at <= ?)",
+			models.DeliveryStateQueued, models.DeliveryStateScheduled, now).
+		Order("created_at ASC").
+		Limit(limit).
+		Find(&due).Error
+	if err != nil {
+		return nil, err
+	}
+	return due, nil
+}
+
+// ClaimDelivery atomically claims one specific row. The conditional UPDATE only
+// matches a row still in an active state, so a second claimant (another process,
+// the worker, or a repeated immediate dispatch) gets RowsAffected == 0.
+func (r *Repository) ClaimDelivery(id uuid.UUID) (bool, error) {
+	res := r.db.Model(&models.WebhookDelivery{}).
+		Where("id = ? AND status IN ?", id, []string{models.DeliveryStateQueued, models.DeliveryStateScheduled}).
+		Updates(map[string]interface{}{
+			"status":     models.DeliveryStateInFlight,
+			"updated_at": time.Now().UTC(),
+		})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
+// CompleteDelivery writes the HTTP outcome of an in-flight row. The target
+// lifecycle state is computed by the service and passed in on d.Status; this
+// method only persists it, conditionally on the row still being in_flight. If
+// shutdown already requeued the row, RowsAffected is zero and the late
+// completion is discarded so the requeued copy stays authoritative.
+func (r *Repository) CompleteDelivery(d *models.WebhookDelivery) error {
+	d.UpdatedAt = time.Now().UTC()
+
+	res := r.db.Model(&models.WebhookDelivery{}).
+		Where("id = ? AND status = ?", d.ID, models.DeliveryStateInFlight).
+		Select("status", "status_code", "response_body", "latency_ms", "success",
+			"error_message", "next_retry_at", "dead_letter", "attempt", "updated_at").
+		Updates(d)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		// The row was requeued by shutdown while the HTTP call was still running.
+		// Nothing to persist: the requeued row carries the next legitimate attempt.
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+// RequeueInFlight returns every in-flight row to a worker-claimable state. It
+// runs at startup (to recover rows a previous process left behind) and at the
+// end of shutdown (to recover attempts that did not finish in the drain window).
+func (r *Repository) RequeueInFlight() (int64, error) {
+	now := time.Now().UTC()
+	res := r.db.Model(&models.WebhookDelivery{}).
+		Where("status = ?", models.DeliveryStateInFlight).
+		Updates(map[string]interface{}{
+			"status":        models.DeliveryStateQueued,
+			"next_retry_at": nil,
+			"updated_at":    now,
+		})
+	return res.RowsAffected, res.Error
+}
+
+// AbandonDelivery retires an active row to the dead state. The WHERE clause
+// accepts both queued and in_flight rows so a queued attempt whose endpoint went
+// inactive can be retired without claiming it first.
+func (r *Repository) AbandonDelivery(d *models.WebhookDelivery) error {
+	d.UpdatedAt = time.Now().UTC()
+	d.Status = models.DeliveryStateDead
+	d.DeadLetter = true
+	d.Success = false
+	d.NextRetryAt = nil
+
+	res := r.db.Model(&models.WebhookDelivery{}).
+		Where("id = ? AND status IN ?", d.ID, []string{models.DeliveryStateQueued, models.DeliveryStateInFlight}).
+		Select("status", "success", "dead_letter", "next_retry_at", "error_message", "updated_at").
+		Updates(d)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // GetDeliveryByID returns a single delivery attempt by primary key.
@@ -179,13 +286,14 @@ func (r *Repository) ListDeliveries(filter DeliveryFilter, page, pageSize int) (
 	return deliveries, total, nil
 }
 
-// ListTerminalFailures returns failed attempts that will not run again: dead letters
-// and failures that never got a retry scheduled. Results are newest first so the
-// caller can keep the latest payload for each event.
+// ListTerminalFailures returns failed attempts that will not run again: rows in
+// the dead state. Results are newest first so the caller can keep the latest
+// payload for each event. Active rows (queued/in_flight/scheduled) are excluded,
+// so a redelivery that is already pending never gets enqueued twice.
 func (r *Repository) ListTerminalFailures(endpointID uuid.UUID, limit int) ([]models.WebhookDelivery, error) {
 	var deliveries []models.WebhookDelivery
 	if err := r.db.
-		Where("endpoint_id = ? AND success = ? AND (dead_letter = ? OR next_retry_at IS NULL)", endpointID, false, true).
+		Where("endpoint_id = ? AND status = ?", endpointID, models.DeliveryStateDead).
 		Order("created_at DESC").
 		Limit(limit).
 		Find(&deliveries).Error; err != nil {
@@ -198,7 +306,7 @@ func (r *Repository) ListTerminalFailures(endpointID uuid.UUID, limit int) ([]mo
 func (r *Repository) CountTerminalFailures(endpointID uuid.UUID) (int64, error) {
 	var total int64
 	err := r.db.Model(&models.WebhookDelivery{}).
-		Where("endpoint_id = ? AND success = ? AND (dead_letter = ? OR next_retry_at IS NULL)", endpointID, false, true).
+		Where("endpoint_id = ? AND status = ?", endpointID, models.DeliveryStateDead).
 		Count(&total).Error
 	return total, err
 }
@@ -208,21 +316,20 @@ func (r *Repository) CreateActivityLog(entry *models.ActivityLog) error {
 	return r.db.Create(entry).Error
 }
 
-// GetPendingRetries returns all delivery records where next_retry_at <= now and success = false.
-// Used by the background retry worker.
-func (r *Repository) GetPendingRetries(now time.Time, limit int) ([]models.WebhookDelivery, error) {
-	var deliveries []models.WebhookDelivery
-	if err := r.db.
-		Where("success = false AND next_retry_at IS NOT NULL AND next_retry_at <= ?", now).
-		Order("next_retry_at ASC").
-		Limit(limit).
-		Find(&deliveries).Error; err != nil {
-		return nil, err
+// isDuplicateKeyError reports whether err is a PostgreSQL unique-violation
+// (SQLSTATE 23505), including the wrapped driver error GORM returns.
+func isDuplicateKeyError(err error) bool {
+	if err == nil {
+		return false
 	}
-	return deliveries, nil
-}
-
-// ClearRetrySchedule nullifies next_retry_at (used after all retries exhausted or on success).
-func (r *Repository) ClearRetrySchedule(id uuid.UUID) error {
-	return r.db.Model(&models.WebhookDelivery{}).Where("id = ?", id).Update("next_retry_at", nil).Error
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "23505" {
+		return true
+	}
+	// Fallback for driver versions that do not expose the typed error through As.
+	msg := err.Error()
+	return contains(msg, "23505") || contains(msg, "duplicate key")
 }

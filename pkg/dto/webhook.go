@@ -60,11 +60,15 @@ type ToggleWebhookRequest struct {
 
 // WebhookDeliveryResponse is the response for a single delivery attempt.
 type WebhookDeliveryResponse struct {
-	ID           string  `json:"id" example:"550e8400-e29b-41d4-a716-446655440000"`
-	EndpointID   string  `json:"endpoint_id" example:"550e8400-e29b-41d4-a716-446655440000"`
-	AppID        string  `json:"app_id" example:"00000000-0000-0000-0000-000000000001"`
-	EventType    string  `json:"event_type" example:"user.registered"`
-	Attempt      int     `json:"attempt" example:"1"`
+	ID         string `json:"id" example:"550e8400-e29b-41d4-a716-446655440000"`
+	EndpointID string `json:"endpoint_id" example:"550e8400-e29b-41d4-a716-446655440000"`
+	AppID      string `json:"app_id" example:"00000000-0000-0000-0000-000000000001"`
+	EventType  string `json:"event_type" example:"user.registered"`
+	Attempt    int    `json:"attempt" example:"1"`
+	// Status is the durable scheduling state: queued, in_flight, scheduled,
+	// succeeded or dead. A redelivery is persisted as queued before it runs, so it
+	// survives a restart and can be deduplicated across concurrent requests.
+	Status       string  `json:"status" example:"queued"`
 	StatusCode   int     `json:"status_code" example:"200"`
 	ResponseBody string  `json:"response_body" example:"ok"`
 	LatencyMs    int64   `json:"latency_ms" example:"120"`

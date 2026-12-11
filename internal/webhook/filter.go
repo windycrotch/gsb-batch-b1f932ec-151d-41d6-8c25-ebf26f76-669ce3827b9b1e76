@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gjovanovicst/auth_api/pkg/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -130,11 +131,17 @@ func (f DeliveryFilter) apply(q *gorm.DB) *gorm.DB {
 
 	switch f.Status {
 	case DeliveryStatusSuccess:
-		q = q.Where("success = ?", true)
+		q = q.Where("status = ?", models.DeliveryStateSucceeded)
 	case DeliveryStatusFailed:
-		q = q.Where("success = ? AND (dead_letter = ? OR next_retry_at IS NULL)", false, true)
+		// A permanently failed attempt lives in the dead state. Queued, in-flight
+		// and scheduled rows are still active, so they never appear as failures.
+		q = q.Where("status = ?", models.DeliveryStateDead)
 	case DeliveryStatusPending:
-		q = q.Where("success = ? AND dead_letter = ? AND next_retry_at IS NOT NULL", false, false)
+		q = q.Where("status IN ?", []string{
+			models.DeliveryStateQueued,
+			models.DeliveryStateInFlight,
+			models.DeliveryStateScheduled,
+		})
 	case DeliveryStatusDeadLetter:
 		q = q.Where("dead_letter = ?", true)
 	}

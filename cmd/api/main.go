@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -189,6 +193,10 @@ func main() {
 		log.Fatalf("[webhook] failed to encrypt legacy webhook secrets: %v", err)
 	} else if migrated > 0 {
 		log.Printf("[webhook] encrypted %d legacy webhook secret(s)", migrated)
+	}
+	// Requeue attempts a previous process left in flight before they can be lost.
+	if err := webhookService.RecoverInterrupted(); err != nil {
+		log.Printf("[webhook] startup recovery warning: %v", err)
 	}
 	webhookHandler := webhook.NewHandler(webhookService)
 
@@ -986,10 +994,39 @@ func main() {
 	expiryService.Start()
 	defer expiryService.Stop()
 
-	// Start the server
+	// Start the server with signal-aware graceful shutdown. On SIGINT/SIGTERM the
+	// HTTP server stops accepting new requests first, then the deferred
+	// webhookService.Shutdown() drains in-flight deliveries and requeues anything
+	// that cannot finish, so queued redeliveries survive the restart.
 	port := viper.GetString("PORT")
 	log.Printf("Server starting on port %s", port)
-	if err := r.Run(fmt.Sprintf(":%s", port)); err != nil {
+
+	srv := &http.Server{
+		Addr:    fmt.Sprintf(":%s", port),
+		Handler: r,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			serverErr <- err
+		}
+	}()
+
+	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	select {
+	case err := <-serverErr:
 		log.Fatalf("Server failed to start: %v", err)
+	case <-signalCtx.Done():
+		log.Println("Shutdown signal received, draining in-flight work...")
+		// Give the HTTP layer a bounded window to finish in-flight API requests;
+		// the webhook service's own 5s drain runs afterwards via the deferred call.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("HTTP server shutdown error: %v", err)
+		}
 	}
 }

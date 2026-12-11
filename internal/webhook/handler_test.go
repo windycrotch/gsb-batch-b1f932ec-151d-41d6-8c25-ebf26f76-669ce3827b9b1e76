@@ -94,6 +94,8 @@ func TestRedeliverErrorMapping(t *testing.T) {
 		{"unknown delivery is a 404", ErrDeliveryNotFound, http.StatusNotFound},
 		{"deleted endpoint is a 404", ErrEndpointNotFound, http.StatusNotFound},
 		{"inactive endpoint is a 409", ErrEndpointInactive, http.StatusConflict},
+		{"duplicate active delivery is a 409", ErrDuplicateActiveDelivery, http.StatusConflict},
+		{"service shutting down is a 503", ErrServiceStopped, http.StatusServiceUnavailable},
 	}
 
 	for _, tt := range tests {

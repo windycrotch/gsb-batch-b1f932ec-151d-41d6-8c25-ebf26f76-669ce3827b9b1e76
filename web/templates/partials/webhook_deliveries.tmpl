@@ -95,6 +95,10 @@
                         <span class="badge bg-success bg-opacity-10 text-success"><i class="bi bi-check-circle me-1"></i>Success</span>
                         {{else if .DeadLetter}}
                         <span class="badge bg-danger bg-opacity-10 text-danger"><i class="bi bi-envelope-x me-1"></i>Dead letter</span>
+                        {{else if eq .Status "in_flight"}}
+                        <span class="badge bg-info bg-opacity-10 text-info"><i class="bi bi-send me-1"></i>In flight</span>
+                        {{else if eq .Status "queued"}}
+                        <span class="badge bg-secondary bg-opacity-10 text-secondary"><i class="bi bi-hourglass-split me-1"></i>Queued</span>
                         {{else if .NextRetryAt}}
                         <span class="badge bg-warning bg-opacity-10 text-warning"><i class="bi bi-clock-history me-1"></i>Pending</span>
                         {{else}}

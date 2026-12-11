@@ -63,6 +63,7 @@ func toDeliveryResponse(d models.WebhookDelivery) dto.WebhookDeliveryResponse {
 		AppID:        d.AppID.String(),
 		EventType:    d.EventType,
 		Attempt:      d.Attempt,
+		Status:       d.Status,
 		StatusCode:   d.StatusCode,
 		ResponseBody: d.ResponseBody,
 		LatencyMs:    d.LatencyMs,
@@ -113,6 +114,15 @@ func writeRedeliverError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, dto.ErrorResponse{Error: err.Error()})
 	case errors.Is(err, ErrEndpointInactive):
 		c.JSON(http.StatusConflict, dto.ErrorResponse{Error: err.Error()})
+	case errors.Is(err, ErrDuplicateActiveDelivery):
+		// An equivalent attempt is already queued or running. This is the
+		// single-flight contract, not a failure: tell the caller nothing new was
+		// queued rather than reporting a server error.
+		c.JSON(http.StatusConflict, dto.ErrorResponse{Error: "an equivalent delivery is already in progress"})
+	case errors.Is(err, ErrServiceStopped):
+		// 503 tells the operator the request was not queued because the process is
+		// draining; retrying after the new process is up is safe and idempotent.
+		c.JSON(http.StatusServiceUnavailable, dto.ErrorResponse{Error: err.Error()})
 	default:
 		c.JSON(http.StatusInternalServerError, dto.ErrorResponse{Error: "Failed to queue redelivery"})
 	}

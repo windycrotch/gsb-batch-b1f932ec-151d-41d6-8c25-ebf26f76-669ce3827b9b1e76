@@ -6725,6 +6725,10 @@ func redeliverErrorMessage(err error) string {
 		return "Webhook endpoint no longer exists."
 	case errors.Is(err, webhook.ErrEndpointInactive):
 		return "Webhook endpoint is inactive or deleted; activate it before redelivering."
+	case errors.Is(err, webhook.ErrDuplicateActiveDelivery):
+		return "An equivalent delivery is already queued or in progress; no duplicate was created."
+	case errors.Is(err, webhook.ErrServiceStopped):
+		return "The service is shutting down and is not accepting new redeliveries; try again after it restarts."
 	default:
 		return "Failed to queue redelivery. Check the API logs for details."
 	}
