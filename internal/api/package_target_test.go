@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -34,8 +35,19 @@ func TestPackageTargetPathIsNeverTrustedWithTheCallersDirectory(t *testing.T) {
 		ScanTimeout:        30 * time.Second,
 	})
 
-	body := `{"target": {"kind": "package", "ecosystem": "not-a-real-ecosystem", "package": "whatever", "path": "` + victim + `"}}`
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/scans", strings.NewReader(body))
+	// Encode the body with json.Marshal so the caller's absolute temp path
+	// (backslashes on Windows) is properly escaped instead of producing
+	// invalid JSON via string concatenation.
+	bodyBytes, err := json.Marshal(map[string]any{
+		"target": map[string]any{
+			"kind": "package", "ecosystem": "not-a-real-ecosystem",
+			"package": "whatever", "path": victim,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/scans", bytes.NewReader(bodyBytes))
 	req.Header.Set("Authorization", "Bearer sekret")
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)

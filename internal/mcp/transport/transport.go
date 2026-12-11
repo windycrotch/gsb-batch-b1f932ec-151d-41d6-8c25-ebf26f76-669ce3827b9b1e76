@@ -388,6 +388,10 @@ func (t *stdioGroupTransport) Connect(ctx context.Context) (mcp.Connection, erro
 		killProcessGroup(t.inner.Command)
 		return nil, err
 	}
+	// Bind the started root to its platform process-tree reaper before any
+	// analyzer or probe talks to the target, so helpers the server starts
+	// are tracked from the earliest moment.
+	attachProcessGroup(t.inner.Command)
 	return &stdioGroupConn{Connection: conn, cmd: t.inner.Command}, nil
 }
 
@@ -397,10 +401,12 @@ type stdioGroupConn struct {
 	once sync.Once
 }
 
-// Close closes the session the SDK's way (stdin, then SIGTERM, then SIGKILL to the target
-// process), then kills the rest of its process group
+// Close reaps the target's process tree and then closes the SDK session
+// (pipes and process wait). The tree kill runs first while the root process
+// is still available for a platform tree walk; on Unix the process-group
+// SIGKILL and on Windows the job object plus taskkill /T end the target and
+// every helper it started, so none outlives the scan or a shutdown.
 func (c *stdioGroupConn) Close() error {
-	err := c.Connection.Close()
 	c.once.Do(func() { killProcessGroup(c.cmd) })
-	return err
+	return c.Connection.Close()
 }

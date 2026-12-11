@@ -98,13 +98,23 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 
-	logger.Info("shutting down")
-	srv.Shutdown(context.Background())
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	logger.Info("shutting down: cancelling in-flight scans and releasing resources")
+	// Drain the scan lifecycle first: Shutdown cancels every scan context,
+	// waits for the run goroutines to persist terminal records and run
+	// their scratch/connection/subprocess cleanups. The budget bounds a
+	// misbehaving analyzer; after it expires the HTTP shutdown below still
+	// runs and process exit reclaims whatever remains.
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelShutdown()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("scan drain did not finish within the shutdown budget", "error", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(ctx); err != nil {
 		log.Fatalf("shutdown: %v", err)
 	}
+	logger.Info("shutdown complete")
 }
 
 // apiOptions centralizes production option construction so tests exercise the same path

@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,6 +49,11 @@ const (
 	// are (up to the generous per-list caps in internal/mcp/discovery), so maxRecords alone
 	// does not bound total memory
 	defaultMaxStoredBytes = 256 << 20
+	// defaultCancelAwait is how long the cancel endpoint waits for the scan
+	// goroutine to reach its terminal record. Well above the time a
+	// context-aware analyzer needs to unwind; the endpoint returns 202 with
+	// cancel_requested when a misbehaving analyzer outlives it.
+	defaultCancelAwait = 10 * time.Second
 )
 
 // defaultAllowedTargetKinds is what a deployment gets with no explicit
@@ -142,6 +148,12 @@ type Options struct {
 	// Defaults to defaultMaxStoredBytes.
 	MaxStoredBytes int64
 
+	// CancelAwaitTimeout bounds how long POST /v1/scans/{id}/cancel waits
+	// for the scan goroutine to persist its terminal CANCELLED record after
+	// delivering the cancellation. Defaults to defaultCancelAwait. The
+	// cancellation itself is delivered immediately regardless.
+	CancelAwaitTimeout time.Duration
+
 	// Logger receives detail that must not go back to an API caller - for
 	// example the underlying filesystem error behind a redacted "target
 	// could not be read" response. Defaults to a discard logger.
@@ -158,6 +170,7 @@ type Server struct {
 	maxBodyBytes int64
 	maxInFlight  int
 	scanTimeout  time.Duration
+	cancelAwait  time.Duration
 
 	allowedTargetKinds map[model.TargetKind]bool
 	allowedHosts       map[string]bool
@@ -169,6 +182,27 @@ type Server struct {
 	sem      chan struct{}
 	inFlight atomic.Int64
 	shutdown atomic.Bool
+
+	// rootCtx is cancelled by Shutdown, which cancels every in-flight scan
+	// context derived from it. rootCancel releases its resources.
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+
+	// scanWG tracks every run goroutine so Shutdown can wait for their
+	// terminal records and cleanups.
+	scanWG sync.WaitGroup
+
+	// admit serializes submission admission against Shutdown: handleSubmit
+	// holds admit.RLock while it registers the scan's WaitGroup entry and
+	// cancel func; Shutdown takes admit.Lock before flipping the shutdown
+	// flag and cancelling the root context, so it can never drain an empty
+	// worker set while a submission is still being registered.
+	admit sync.RWMutex
+
+	// cancelMu guards cancels, which maps a record id to its per-scan
+	// context cancel func. Entries are deleted when the run goroutine exits.
+	cancelMu sync.Mutex
+	cancels  map[string]context.CancelFunc
 }
 
 // NewServer builds a Server around an already-configured *scanner.Scanner; its Preparer and
@@ -191,6 +225,10 @@ func NewServer(sc *scanner.Scanner, opts Options) (*Server, error) {
 	scanTimeout := opts.ScanTimeout
 	if scanTimeout <= 0 {
 		scanTimeout = 10 * time.Minute
+	}
+	cancelAwait := opts.CancelAwaitTimeout
+	if cancelAwait <= 0 {
+		cancelAwait = defaultCancelAwait
 	}
 	retention := opts.RecordRetention
 	if retention <= 0 {
@@ -243,6 +281,7 @@ func NewServer(sc *scanner.Scanner, opts Options) (*Server, error) {
 		origins[strings.TrimSuffix(o, "/")] = true
 	}
 
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Server{
 		scanner:            sc,
 		pol:                opts.Policy,
@@ -251,6 +290,7 @@ func NewServer(sc *scanner.Scanner, opts Options) (*Server, error) {
 		maxBodyBytes:       maxBody,
 		maxInFlight:        maxInFlight,
 		scanTimeout:        scanTimeout,
+		cancelAwait:        cancelAwait,
 		allowedTargetKinds: allowedSet,
 		allowedHosts:       hosts,
 		allowedOrigins:     origins,
@@ -258,6 +298,9 @@ func NewServer(sc *scanner.Scanner, opts Options) (*Server, error) {
 		baseDir:            opts.BaseDir,
 		logger:             logger,
 		sem:                make(chan struct{}, maxConcurrent),
+		rootCtx:            rootCtx,
+		rootCancel:         rootCancel,
+		cancels:            map[string]context.CancelFunc{},
 	}, nil
 }
 
@@ -267,6 +310,9 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/scans", s.refuseBrowsers(s.requireAuth(requireJSON(http.HandlerFunc(s.handleSubmit)))))
 	mux.Handle("GET /v1/scans/{id}", s.refuseBrowsers(s.requireAuth(http.HandlerFunc(s.handleGet))))
+	// The cancel action carries no body, so it is not wrapped in requireJSON;
+	// authentication and the browser/Host/origin defenses still apply.
+	mux.Handle("POST /v1/scans/{id}/cancel", s.refuseBrowsers(s.requireAuth(http.HandlerFunc(s.handleCancel))))
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	return mux
@@ -343,10 +389,74 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-// Shutdown marks the server not-ready. It does not cancel scans already
-// running; callers still shut those down via the context passed to
-// Handler's own server (e.g. http.Server.Shutdown at the transport level).
-func (s *Server) Shutdown(context.Context) error {
+// Shutdown marks the server not-ready, cancels every scan still pending or
+// running (their per-scan contexts derive from rootCtx), and waits for the
+// run goroutines to persist their terminal records and run their resource
+// cleanups (scratch directories, preparer connections and subprocess trees).
+// It returns nil once every scan has reached a terminal record, or ctx.Err()
+// when the caller's deadline expires first; scans are context-aware and
+// normally unwind within the analyzer timeout granularity.
+//
+// The HTTP listener itself is shut down separately by the caller via
+// http.Server.Shutdown; this method owns the scan lifecycle.
+func (s *Server) Shutdown(ctx context.Context) error {
+	// Exclusive admission lock: wait for any submit handler that is still
+	// registering its scan, then block new admissions from passing the
+	// shutdown check below.
+	s.admit.Lock()
 	s.shutdown.Store(true)
-	return nil
+	s.rootCancel()
+	s.admit.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.scanWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CancelScan delivers cancellation to the scan record id. It returns the
+// record's status at call time and false when no record with that id exists
+// (including one already evicted). Cancelling an already-terminal scan is a
+// safe no-op that reports its terminal status. The run goroutine persists a
+// terminal CANCELLED record with whatever partial results it produced.
+func (s *Server) CancelScan(id string) (recordStatus, bool) {
+	rec, ok := s.store.get(id)
+	if !ok {
+		return "", false
+	}
+	s.cancelMu.Lock()
+	cancel := s.cancels[id]
+	s.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return rec.Status, true
+}
+
+// waitTerminal polls the store until id reaches a terminal lifecycle status
+// or ctx expires. A missing record (evicted) yields ok=false.
+func (s *Server) waitTerminal(ctx context.Context, id string) (record, bool) {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		rec, ok := s.store.get(id)
+		if !ok {
+			return record{}, false
+		}
+		if terminalStatus(rec.Status) {
+			return rec, true
+		}
+		select {
+		case <-ctx.Done():
+			return record{}, false
+		case <-ticker.C:
+		}
+	}
 }

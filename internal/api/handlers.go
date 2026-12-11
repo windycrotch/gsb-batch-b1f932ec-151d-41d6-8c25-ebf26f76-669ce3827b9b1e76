@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -100,6 +101,14 @@ type submitResponse struct {
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	// Hold the admission read-lock until the scan goroutine is registered
+	// with the WaitGroup and its cancel func. Shutdown takes the write lock
+	// before cancelling the root context and waiting on the WaitGroup, so
+	// a submission cannot be registered after the drain started and then
+	// be killed without a terminal record.
+	s.admit.RLock()
+	defer s.admit.RUnlock()
+
 	if s.shutdown.Load() {
 		writeError(w, http.StatusServiceUnavailable, "server is shutting down")
 		return
@@ -209,18 +218,52 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		reportedPath = ""
 	}
 
+	// The scan context is a child of the server root so Shutdown cancels
+	// every live scan, and it has the deployment scan timeout as its own
+	// deadline. The cancel func is registered before the record becomes
+	// visible to pollers so a cancel arriving immediately can always find it.
+	scanCtx, cancelScan := context.WithTimeout(s.rootCtx, s.scanTimeout)
+	s.cancelMu.Lock()
+	s.cancels[id] = cancelScan
+	s.cancelMu.Unlock()
+
 	rec := &record{ID: id, Status: statusPending, CreatedAt: time.Now().UTC()}
 	s.store.put(rec)
 
-	go s.run(id, target, sopts, pol, scratch, reportedPath)
+	s.scanWG.Add(1)
+	go func() {
+		defer s.scanWG.Done()
+		s.run(id, scanCtx, cancelScan, target, sopts, pol, scratch, reportedPath)
+	}()
 
 	writeJSON(w, http.StatusAccepted, submitResponse{ID: id, Status: string(statusPending)})
 }
 
+// cancellationMessage explains a terminal CANCELLED record. It uses only
+// static text and the context error, never request or target content.
+func cancellationMessage(ctx context.Context, shuttingDown bool) string {
+	switch {
+	case shuttingDown:
+		return "scan stopped because the server is shutting down; partial analyzer results were retained"
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return "scan stopped because its time budget expired; partial analyzer results were retained"
+	default:
+		return "scan cancelled before all required analyzers finished; partial analyzer results were retained"
+	}
+}
+
 // run executes the scan and stores its result. Its scratch directory is removed on every exit,
-// including failures that happen before target preparation completes.
-func (s *Server) run(id string, target model.Target, sopts scanner.Options, pol policy.Policy, scratch, reportedPath string) {
+// including failures that happen before target preparation completes. The context is owned by
+// the submission (cancelled by POST .../cancel or by Server.Shutdown); the cancel func and the
+// registry entry are released here.
+func (s *Server) run(id string, ctx context.Context, cancel context.CancelFunc, target model.Target, sopts scanner.Options, pol policy.Policy, scratch, reportedPath string) {
 	defer s.inFlight.Add(-1)
+	defer cancel()
+	defer func() {
+		s.cancelMu.Lock()
+		delete(s.cancels, id)
+		s.cancelMu.Unlock()
+	}()
 	if scratch != "" {
 		defer os.RemoveAll(scratch)
 	}
@@ -238,13 +281,33 @@ func (s *Server) run(id string, target model.Target, sopts scanner.Options, pol 
 		}
 	}()
 
-	s.sem <- struct{}{}
+	// Acquire a concurrency slot while still listening for cancellation: a
+	// scan cancelled while queued behind the concurrency cap must reach a
+	// terminal record immediately instead of waiting for a long scan. The
+	// re-check after acquisition closes the race where cancellation and a
+	// freed slot become ready in the same select: a cancelled scan never
+	// enters the scanner (and therefore never acquires preparation
+	// resources) merely because the select happened to pick the slot.
+	select {
+	case s.sem <- struct{}{}:
+	case <-ctx.Done():
+		s.store.update(id, func(r *record) {
+			r.Status = statusCancelled
+			r.Message = cancellationMessage(ctx, s.shutdown.Load())
+		})
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		<-s.sem
+		s.store.update(id, func(r *record) {
+			r.Status = statusCancelled
+			r.Message = cancellationMessage(ctx, s.shutdown.Load())
+		})
+		return
+	}
 	defer func() { <-s.sem }()
 
 	s.store.update(id, func(r *record) { r.Status = statusRunning })
-
-	ctx, cancel := context.WithTimeout(context.Background(), s.scanTimeout)
-	defer cancel()
 
 	res, err := s.scanner.Scan(ctx, target, sopts)
 	if err != nil {
@@ -275,8 +338,22 @@ func (s *Server) run(id string, target model.Target, sopts scanner.Options, pol 
 			"the captured snapshot was dropped from this stored result: it was larger than this deployment keeps (%d bytes); findings and coverage are unaffected", ceiling))
 		size = resultSize(res)
 	}
+
+	// A cancelled/stopped context makes the submission terminal CANCELLED
+	// unless the scanner already produced a fully COMPLETED result (the
+	// cancel raced the finish line, in which case the complete answer is
+	// the honest record). In the cancellation case Scanner.Scan still
+	// returns every analyzer's output: cut-off analyzers are PARTIAL with
+	// explicit coverage limits and the aggregate verdict is UNKNOWN, so
+	// the partial work is preserved and never reads as safe.
+	cancelled := ctx.Err() != nil && res != nil && res.Status != model.StatusCompleted
 	s.store.update(id, func(r *record) {
-		r.Status = statusDone
+		if cancelled {
+			r.Status = statusCancelled
+			r.Message = cancellationMessage(ctx, s.shutdown.Load())
+		} else {
+			r.Status = statusDone
+		}
 		r.Result = res
 		r.Decision = &decision
 		r.Bytes = size
@@ -300,12 +377,58 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no scan with that id")
 		return
 	}
-	resp := getResponse{ID: rec.ID, Status: string(rec.Status), Message: rec.Message, Result: rec.Result, CreatedAt: rec.CreatedAt}
+	writeJSON(w, http.StatusOK, s.scanGetResponse(rec))
+}
+
+// scanGetResponse builds the poll/envelope response from a stored record.
+// The record's Result pointer is published only after the run goroutine has
+// finished mutating it, so reading it here without the store lock is safe.
+func (s *Server) scanGetResponse(rec record) getResponse {
+	resp := getResponse{
+		ID:        rec.ID,
+		Status:    string(rec.Status),
+		Message:   rec.Message,
+		Result:    rec.Result,
+		CreatedAt: rec.CreatedAt,
+	}
 	if rec.Decision != nil {
 		resp.Pass = &rec.Decision.Pass
 		resp.ExitCode = &rec.Decision.ExitCode
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp
+}
+
+// handleCancel cancels one submitted scan. The cancellation is delivered
+// immediately; the handler then waits briefly for the run goroutine to persist
+// its terminal CANCELLED record (and run its cleanups) and returns that
+// record, so a cancel response never claims a state the store does not yet
+// have. If the scan cannot unwind within the await budget (an analyzer that
+// ignores cancellation), it returns 202 with cancel_requested and the
+// caller can keep polling GET until the record reaches its terminal state.
+func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.CancelScan(id); !ok {
+		writeError(w, http.StatusNotFound, "no scan with that id")
+		return
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), s.cancelAwait)
+	defer cancel()
+	rec, ok := s.waitTerminal(waitCtx, id)
+	if !ok {
+		current, exists := s.store.get(id)
+		if !exists {
+			writeError(w, http.StatusNotFound, "no scan with that id")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"id":               id,
+			"status":           string(current.Status),
+			"cancel_requested": true,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.scanGetResponse(rec))
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {

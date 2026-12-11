@@ -17,6 +17,10 @@ func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
+// attachProcessGroup is the post-start hook. On Unix the group was configured
+// before Start via Setpgid, so there is nothing to bind here.
+func attachProcessGroup(*exec.Cmd) {}
+
 // killProcessGroup kills every process left in the target's group. The target process itself
 // has already been waited for by then; an empty group is not an error.
 func killProcessGroup(cmd *exec.Cmd) {

@@ -238,7 +238,17 @@ func (s *Scanner) Scan(ctx context.Context, target model.Target, opts Options) (
 	applyBaseline(results, opts.Baseline, model.FingerprintScope(target))
 	res.Analyzers = results
 
-	return finish(), nil
+	out := finish()
+	if ctx.Err() != nil {
+		// Aggregate rebuilt Warnings from analyzer outcomes; append the
+		// scan-level stop reason afterwards so a cancelled report states
+		// plainly that the retained analyzer results are partial. The
+		// status/verdict were already decided fail-closed from the
+		// cut-off analyzer results and their coverage limits.
+		out.Warnings = append(out.Warnings,
+			"scan stopped before all required analysis finished; the retained analyzer results are partial and the verdict is UNKNOWN")
+	}
+	return out, nil
 }
 
 // resolve splits the selection into the analyzers that apply to this target kind and the
@@ -267,13 +277,56 @@ func (s *Scanner) run(ctx context.Context, as []analyzer.Analyzer, target model.
 		wg.Add(1)
 		go func(i int, a analyzer.Analyzer) {
 			defer wg.Done()
-			sem <- struct{}{}
+			// A scan already stopped before this goroutine got scheduled is
+			// accounted for as partial without touching a slot.
+			if ctx.Err() != nil {
+				out[i] = canceledBeforeStart(a.Name())
+				return
+			}
+			// The slot acquire is cancellable: when the scan is cancelled while
+			// this analyzer is still queued behind the concurrency cap, record
+			// an explicit PARTIAL result instead of blocking until a slot
+			// frees. Every selected analyzer stays represented in out, so
+			// assignRequired and Aggregate can gate on it.
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				out[i] = canceledBeforeStart(a.Name())
+				return
+			}
+			// Cancellation can race the slot becoming ready: if the context
+			// is already done, release the slot and record the before-started
+			// gap without running the analyzer. runOne also downgrades anything
+			// already executing when the deadline/cancel lands.
+			if ctx.Err() != nil {
+				<-sem
+				out[i] = canceledBeforeStart(a.Name())
+				return
+			}
 			defer func() { <-sem }()
 			out[i] = s.runOne(ctx, a, target, ac, opts.AnalyzerTimeout)
 		}(i, a)
 	}
 	wg.Wait()
 	return out
+}
+
+// canceledBeforeStart builds the result for an analyzer that never started
+// because the scan context was cancelled before it reached a concurrency
+// slot. It is PARTIAL with an explicit coverage limit, so a required analyzer
+// in this state forces PARTIAL/UNKNOWN instead of vanishing from the report.
+func canceledBeforeStart(name string) model.AnalyzerResult {
+	now := time.Now().UTC()
+	return model.AnalyzerResult{
+		Analyzer: name,
+		Status:   model.AnalyzerPartial,
+		Warnings: []string{"scan stopped before this analyzer started"},
+		Coverage: model.Coverage{
+			LimitsHit: []string{"the scan was stopped (cancellation or overall time budget) before this analyzer started; its analysis did not run"},
+		},
+		StartedAt:  now,
+		FinishedAt: now,
+	}
 }
 
 // runOne isolates a single analyzer: it gets its own timeout, its own logger,

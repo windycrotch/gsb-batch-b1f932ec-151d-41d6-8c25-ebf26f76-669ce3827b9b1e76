@@ -16,11 +16,29 @@ const (
 	statusPending recordStatus = "PENDING"
 	statusRunning recordStatus = "RUNNING"
 	statusDone    recordStatus = "DONE"
+	// statusCancelled is a terminal submission state: the scan's context was
+	// cancelled by an explicit cancel request or by server shutdown before the
+	// scan finished. The stored Result, when present, holds the partial
+	// analyzer outputs; its own Status is PARTIAL/ERROR and its verdict is
+	// UNKNOWN, so cancellation never reads as a clean completed scan.
+	statusCancelled recordStatus = "CANCELLED"
 	// statusError means the scan could not even be attempted (an invalid
 	// target, a scanner-level rejection) - distinct from a *result* whose
 	// own Status field is ERROR, which is still a completed submission
 	statusError recordStatus = "ERROR"
 )
+
+// terminalStatus reports whether a record status is a final lifecycle state.
+// Every terminal record is eligible for retention eviction and every poll
+// loop can stop waiting on it.
+func terminalStatus(s recordStatus) bool {
+	switch s {
+	case statusDone, statusError, statusCancelled:
+		return true
+	default:
+		return false
+	}
+}
 
 // record is everything the store keeps about one submission. Nothing on
 // this type is ever populated from the request's own headers: only the

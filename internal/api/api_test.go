@@ -581,10 +581,16 @@ func TestStaticPathMustStayWithinBaseDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(outside, "snap.json"), []byte(snapshot), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(base, "link")); err != nil {
-		t.Fatal(err)
-	}
-	if resp := post("link/snap.json"); resp.StatusCode != http.StatusBadRequest {
+	linkPath := filepath.Join(base, "link")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		if isSymlinkPrivilegeError(err) {
+			// The host cannot create symlinks; the lexical containment checks
+			// above and the contained-path check below still cover the API.
+			t.Logf("symlink-outside-base case skipped: %v", err)
+		} else {
+			t.Fatal(err)
+		}
+	} else if resp := post("link/snap.json"); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("path through a symlink out of the base: status = %d, want 400", resp.StatusCode)
 	}
 

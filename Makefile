@@ -3,7 +3,7 @@ API_BIN := mcp-scanner-api
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.scanVersion=$(VERSION)
 
-.PHONY: all build build-yara check-version test test-yara race vet fmt fmt-check lint vuln vuln-dist fuzz cover check clean dist release-notes sync-rules
+.PHONY: all build build-yara check-version test test-yara race vet fmt fmt-check lint vuln vuln-dist fuzz cover check clean dist release-notes sync-rules acceptance acceptance-quick
 
 all: check build
 
@@ -41,6 +41,17 @@ TESTPAR ?= 2
 
 test:
 	go test -p $(TESTPAR) ./...
+
+# Acceptance harness with reproducible fake analyzers/targets: lifecycle
+# fail-closed, coverage gaps, concurrency isolation/order, cancel/shutdown
+# terminalization and resource release, plus the 500-file/10-analyzer/20-scan
+# budget and 50-run byte determinism. Use ARGS to pass harness flags, e.g.
+# `make acceptance ARGS='-quick'` or `QUICK=1 scripts/run-acceptance.sh`.
+acceptance:
+	go run ./cmd/scan-acceptance $(ARGS)
+
+acceptance-quick:
+	go run ./cmd/scan-acceptance -quick
 
 race:
 	go test -race -p $(TESTPAR) ./...

@@ -28,6 +28,7 @@ warning at startup. `/healthz` and `/readyz` are not checked.
 |---|---|---|
 | `POST` | `/v1/scans` | submit a scan, returns `202` with an id |
 | `GET` | `/v1/scans/{id}` | poll for the result |
+| `POST` | `/v1/scans/{id}/cancel` | cancel a pending or running scan; waits for the terminal record |
 | `GET` | `/healthz` | liveness, never authenticated |
 | `GET` | `/readyz` | readiness, never authenticated |
 
@@ -66,6 +67,36 @@ The response is an envelope with `id`, request `status`, `created_at`, and an
 optional failure `message`. Once complete, it also has `result`, `pass`, and
 `exit_code`. Its `result` field uses the same versioned document the CLI writes
 with `--format json`; see [the result schema](result-schema.md).
+
+The submission `status` lifecycle is:
+
+| Status | Meaning |
+|---|---|
+| `PENDING` | accepted, waiting for a concurrency slot |
+| `RUNNING` | the scanner is running |
+| `DONE` | the scan ran to completion and a `result` is stored (the result's own `status` may still be `PARTIAL`/`ERROR`/`SKIPPED`, with `verdict` `UNKNOWN`; read `result.status`, not just the envelope status) |
+| `CANCELLED` | cancelled by `POST .../cancel` or by server shutdown before completion; the stored `result` keeps every analyzer's partial output, cut-off analyzers are `PARTIAL` with coverage limits, and the policy decision is fail-closed (`pass: false`, `exit_code: 3` by default) |
+| `ERROR` | the submission could not be run (invalid options such as an unknown analyzer name); `message` says why |
+
+A cancel or shutdown never leaves a record in `PENDING`/`RUNNING`: the run
+goroutine persists a terminal record before its scratch directories,
+connections and subprocess trees are released.
+
+Cancel a scan:
+
+```sh
+curl -X POST localhost:8080/v1/scans/scan_1f3c.../cancel \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+The endpoint delivers cancellation to the scan's context and waits up to the
+server's cancel-await budget for the run goroutine to persist its terminal
+`CANCELLED` record and run its cleanups, then returns the same envelope `GET`
+would. If an analyzer ignores cancellation long enough to outlive that budget,
+the endpoint returns `202` with `cancel_requested: true`; keep polling `GET`,
+which still reaches `CANCELLED` when the analyzer unwinds. Cancelling an
+already-terminal scan is a safe no-op that returns its terminal status; an
+unknown or evicted id returns `404`.
 
 ## Configuration
 
@@ -139,10 +170,17 @@ token to parties that should not read each other's scans.
 
 ## Shutdown
 
-On `SIGINT` or `SIGTERM`, the server marks itself not ready and immediately
-starts HTTP shutdown, which waits up to 15 seconds for handlers. Clients are
-not guaranteed time to observe a `503` from `/readyz`. Accepted scans are not
-cancelled or awaited, and stdio children can outlive the API process.
+On `SIGINT` or `SIGTERM`, the server marks itself not ready (`/readyz` returns
+`503`, new submissions get `503`), cancels the root scan context so every
+pending and running scan unwinds, and waits for the scan goroutines to persist
+their terminal `CANCELLED` records and finish their cleanups - temporary
+package/source directories are removed, MCP connections are closed, and stdio
+target process trees (including helpers the target spawned) are reaped via
+process groups on Unix and job objects plus a tree kill on Windows. The drain
+is bounded by the shutdown grace period; the HTTP listener then shuts down.
+Records are in memory, so a process killed outside the graceful path still
+loses them, but a normal signal leaves every accepted scan in a recognizable
+terminal state with its partial results retained.
 
 ## Reaching private addresses
 
@@ -191,3 +229,19 @@ not callers.
 
 HTTP status does not represent the scan verdict. A completed scan with a
 critical finding still returns `200`; read the result body.
+
+## Verifying the lifecycle
+
+`scripts/run-acceptance.sh` (or `make acceptance`) builds
+`cmd/scan-acceptance`, a harness that drives the real `Scanner.Scan` and the
+real HTTP handler with locally generated fake source trees and fake analyzers
+(exercising real coverage, cancellation and cleanup paths - not fixed
+conclusions). It repeatedly checks fail-closed behavior for required-analyzer
+timeout/crash, explicit coverage gaps for truncation and limits, isolation and
+stable ordering across 20 concurrent scans of one target, cancel/shutdown
+terminalization with partial-result and resource-release assertions, and the
+500-file / 10-analyzer / 20-concurrent budget (P95 <= 8s, peak RSS <= 512MiB,
+50 consecutive byte-identical results). `QUICK=1` runs a small smoke subset;
+`RUNS=3` repeats the whole suite. The Go tests `internal/api/lifecycle_test.go`,
+`pkg/scanner/cancellation_test.go` and `internal/mcp/transport/procgroup_windows_test.go`
+cover the same contracts in the normal `go test` gate.
