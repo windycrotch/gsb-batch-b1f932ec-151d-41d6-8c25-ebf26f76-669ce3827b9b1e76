@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/kossiitkgp/kwoc-backend/v2/server"
 	"github.com/kossiitkgp/kwoc-backend/v2/utils"
@@ -17,6 +20,11 @@ import (
 	"github.com/rs/zerolog/log"
 	"gorm.io/plugin/prometheus"
 )
+
+// shutdownTimeout bounds how long the server waits for in-flight requests to
+// finish after receiving a termination signal. The process must exit within
+// five seconds.
+const shutdownTimeout = 5 * time.Second
 
 // main function
 //
@@ -42,9 +50,9 @@ func main() {
 	dotenv_err := godotenv.Load(*envFile)
 
 	if dotenv_err != nil {
-		log.Warn().Msgf("Failed to load environment variables from %s.", *envFile)
+		log.Warn().Msgf("Failed to load environment variables from %s", *envFile)
 	} else {
-		log.Info().Msgf("Successfully loaded environment variables from %s.", *envFile)
+		log.Info().Msgf("Successfully loaded environment variables from %s", *envFile)
 	}
 
 	db, db_err := utils.GetDB()
@@ -89,18 +97,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Handling INTERRUPT signal for cleanup in a new goroutine.
-	// This is not necessary, but good for log keeping
-	c := make(chan os.Signal, 1)
-	defer close(c)
-
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-c
-		cleanup()
-		os.Exit(1)
-	}()
-
 	corsObj := cors.New(cors.Options{
 		AllowedOrigins:   []string{os.Getenv("ORIGINS_ALLOWED")},
 		AllowCredentials: true,
@@ -108,17 +104,52 @@ func main() {
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE"},
 	})
 
-	log.Info().Msg("Starting server on port : " + port)
-	err = http.ListenAndServe(
-		":"+port,
-		corsObj.Handler(router),
-	)
-
-	if err != nil {
-		log.Fatal().Err(err).Msg("Error starting the server.")
+	// http.Server with explicit timeouts. Shutdown is driven through the
+	// server's Shutdown method below rather than os.Exit, so the listener stops
+	// accepting new connections while in-flight requests are allowed to finish.
+	httpServer := &http.Server{
+		Addr:              ":" + port,
+		Handler:           corsObj.Handler(router),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
-}
 
-func cleanup() {
-	log.Info().Msg("Received SIGINT, Shutting down server")
+	// Intercept SIGINT (Ctrl-C) and SIGTERM (container orchestrator stop).
+	// A buffered channel of size 1 is required by signal.Notify.
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+
+	// Run the listener in a goroutine so the main goroutine can wait on the
+	// termination signal.
+	serverErrChan := make(chan error, 1)
+	go func() {
+		log.Info().Msg("Starting server on port : " + port)
+		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			serverErrChan <- serveErr
+		}
+		close(serverErrChan)
+	}()
+
+	select {
+	case serveErr := <-serverErrChan:
+		if serveErr != nil {
+			log.Fatal().Err(serveErr).Msg("Error starting the server.")
+		}
+	case sig := <-sigChan:
+		log.Info().Msgf("Received %s, shutting down server", sig)
+
+		// Stop accepting new requests immediately and wait for in-flight
+		// requests to complete, bounded by the five-second deadline.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+
+		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
+			log.Err(shutdownErr).Msg("Graceful shutdown timed out; forcing exit.")
+		}
+
+		if sqlDB, poolErr := db.DB(); poolErr == nil {
+			_ = sqlDB.Close()
+		}
+
+		log.Info().Msg("Server shut down cleanly.")
+	}
 }

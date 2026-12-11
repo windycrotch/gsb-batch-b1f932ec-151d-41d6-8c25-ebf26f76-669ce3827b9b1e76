@@ -33,8 +33,10 @@ func FetchUnapprovedProjects(w http.ResponseWriter, r *http.Request) {
 		Table("projects").
 		Preload("Mentor").
 		Preload("SecondaryMentor").
-		Where("project_status = ?", false).
-		Select("id", "name", "description", "tags", "repo_link", "comm_channel", "readme_link", "mentor_id", "secondary_mentor_id").
+		// Anything not approved is still in review (pending or rejected) and
+		// therefore only visible to admins.
+		Where("state <> ? OR project_status = ?", models.ProjectStateApproved, false).
+		Select(projectPublicColumns).
 		Find(&projects)
 
 	if tx.Error != nil {

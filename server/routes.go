@@ -167,6 +167,13 @@ func getRoutes(app *middleware.App) []Route {
 			false,
 		},
 		{
+			"Reject Project",
+			"POST",
+			"/project/{id}/reject/",
+			middleware.WithLogin(middleware.WrapApp(app, controllers.RejectProject)),
+			false,
+		},
+		{
 			"Fetch All Students Stats",
 			"GET",
 			"/stats/students/",

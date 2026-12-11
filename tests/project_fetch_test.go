@@ -45,16 +45,24 @@ func generateTestProjects(numProjects int, randomizeProjectStatus bool, defaultP
 			projectStatus = defaultProjectStatus
 		}
 
+		// Keep the review state consistent with the boolean flag.
+		projectState := models.ProjectStatePending
+		if projectStatus {
+			projectState = models.ProjectStateApproved
+		}
+
 		projects = append(
 			projects,
 			models.Project{
-				Name:          fmt.Sprintf("YANGJF-%d", rand.Int()),
-				Description:   fmt.Sprintf("Yet another next-gen javascript framework v%d.1", rand.Int()),
-				Tags:          fmt.Sprintf("next-gen, javascript, framework, %dth iteration", rand.Int()),
-				RepoLink:      "https://xkcd.com/927/",
+				Name:        fmt.Sprintf("YANGJF-%d", rand.Int()),
+				Description: fmt.Sprintf("Yet another next-gen javascript framework v%d.1", rand.Int()),
+				Tags:        fmt.Sprintf("next-gen, javascript, framework, %dth iteration", rand.Int()),
+				// RepoLink must be unique per live row (partial unique index).
+				RepoLink:      fmt.Sprintf("https://xkcd.com/927/%d/%d", rand.Int(), i),
 				CommChannel:   fmt.Sprintf("https://link%d", rand.Int()),
 				ReadmeLink:    fmt.Sprintf("https://readme%d", rand.Int()),
 				ProjectStatus: projectStatus,
+				State:         projectState,
 				StatusRemark:  fmt.Sprintf("Status remark %d", rand.Int()),
 
 				// Stats
@@ -166,8 +174,8 @@ func TestFetchProjDetailsDNE(t *testing.T) {
 	req.Header.Add("Bearer", testJwt)
 	res := executeRequest(req, db)
 
-	expectStatusCodeToBe(t, res, http.StatusBadRequest)
-	expectResponseJSONBodyToBe(t, res, utils.HTTPMessage{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("Project with id `%d` does not exist.", testProjId)})
+	expectStatusCodeToBe(t, res, http.StatusNotFound)
+	expectResponseJSONBodyToBe(t, res, utils.HTTPMessage{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("Project with id `%d` does not exist.", testProjId)})
 }
 
 // Try to fetch a valid project

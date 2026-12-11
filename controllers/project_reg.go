@@ -40,7 +40,7 @@ type RegisterProjectReqFields struct {
 // @Param			request	body		RegisterProjectReqFields	true	"Fields required for project registeration"
 // @Success		200		{object}	utils.HTTPMessage	"Success."
 // @Failure		401		{object}	utils.HTTPMessage	"Login username and mentor username do not match."
-// @Failure		400		{object}	utils.HTTPMessage	"Error: Project `project` already exists."
+// @Failure		409		{object}	utils.HTTPMessage	"Error: Project `project` already exists."
 // @Failure		400		{object}	utils.HTTPMessage	"Error decoding request JSON body."
 // @Failure		400		{object}	utils.HTTPMessage	"Error: Mentor `mentor` does not exist."
 // @Failure		400		{object}	utils.HTTPMessage	"Error: Secondary mentor `secondary_mentor` cannot be same as primary mentor."
@@ -72,39 +72,16 @@ func RegisterProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if the project already exists
-	project := models.Project{}
-	tx := db.
-		Table("projects").
-		Where("repo_link = ?", reqFields.RepoLink).
-		First(&project)
-
-	if tx.Error != nil && tx.Error != gorm.ErrRecordNotFound {
-		utils.LogErrAndRespond(r, w, err, "Database error.", http.StatusInternalServerError)
-		return
-	}
-
-	project_exists := project.RepoLink == reqFields.RepoLink
-	if project_exists {
-		utils.LogWarnAndRespond(
-			r,
-			w,
-			fmt.Sprintf("Error: Project `%s` already exists.", reqFields.RepoLink),
-			http.StatusBadRequest,
-		)
-		return
-	}
-
 	// Fetch primary mentor from the database
 	mentor := models.Mentor{}
-	tx = db.Table("mentors").Where("username = ?", reqFields.MentorUsername).First(&mentor)
+	tx := db.Table("mentors").Where("username = ?", reqFields.MentorUsername).First(&mentor)
 
 	if tx.Error != nil {
 		if tx.Error == gorm.ErrRecordNotFound {
 			utils.LogErrAndRespond(
 				r,
 				w,
-				err,
+				tx.Error,
 				fmt.Sprintf("Error: Mentor `%s` does not exist.", reqFields.MentorUsername),
 				http.StatusBadRequest,
 			)
@@ -112,7 +89,7 @@ func RegisterProject(w http.ResponseWriter, r *http.Request) {
 			utils.LogErrAndRespond(
 				r,
 				w,
-				err,
+				tx.Error,
 				fmt.Sprintf("Error fetching mentor `%s`.", reqFields.MentorUsername),
 				http.StatusInternalServerError,
 			)
@@ -127,7 +104,7 @@ func RegisterProject(w http.ResponseWriter, r *http.Request) {
 			utils.LogErrAndRespond(
 				r,
 				w,
-				err,
+				fmt.Errorf("secondary mentor cannot be same as primary mentor"),
 				fmt.Sprintf("Error: Secondary mentor `%s` cannot be same as primary mentor.", reqFields.SecondaryMentorUsername),
 				http.StatusBadRequest,
 			)
@@ -136,11 +113,11 @@ func RegisterProject(w http.ResponseWriter, r *http.Request) {
 
 		tx = db.Table("mentors").Where("username = ?", reqFields.SecondaryMentorUsername).First(&secondaryMentor)
 
-		if tx.Error != nil && err != gorm.ErrRecordNotFound {
+		if tx.Error != nil && tx.Error != gorm.ErrRecordNotFound {
 			utils.LogErrAndRespond(
 				r,
 				w,
-				err,
+				tx.Error,
 				fmt.Sprintf("Error fetching secondary mentor `%s`.", reqFields.SecondaryMentorUsername),
 				http.StatusInternalServerError,
 			)
@@ -148,19 +125,39 @@ func RegisterProject(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	tx = db.Create(&models.Project{
+	// Insert directly and rely on the partial unique index on repo_link to
+	// serialize concurrent registrations. A prior check-then-create would race
+	// under concurrency and could insert duplicate rows; the database constraint
+	// is the single source of truth and makes "at most one live row per
+	// repo_link" hold under any concurrency.
+	newProject := models.Project{
 		Name:            reqFields.Name,
 		Description:     reqFields.Description,
 		Tags:            strings.Join(reqFields.Tags, ","),
 		RepoLink:        reqFields.RepoLink,
 		CommChannel:     reqFields.CommChannel,
 		ReadmeLink:      reqFields.ReadmeLink,
+		ProjectStatus:   false,
+		State:           models.ProjectStatePending,
+		StatusRemark:    "",
 		Mentor:          mentor,
 		SecondaryMentor: secondaryMentor,
-	})
+	}
+
+	tx = db.Create(&newProject)
 
 	if tx.Error != nil {
-		utils.LogErrAndRespond(r, w, err, "Error adding the project in the database.", http.StatusInternalServerError)
+		if utils.IsUniqueViolation(tx.Error) {
+			utils.LogWarnAndRespond(
+				r,
+				w,
+				fmt.Sprintf("Error: Project `%s` already exists.", reqFields.RepoLink),
+				http.StatusConflict,
+			)
+			return
+		}
+
+		utils.LogErrAndRespond(r, w, tx.Error, "Error adding the project in the database.", http.StatusInternalServerError)
 		return
 	}
 

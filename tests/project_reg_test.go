@@ -22,9 +22,11 @@ func createTestProjectRegFields(mentorUsername string, secondaryMentorUsername s
 		Tags:                    strings.Split("next-gen,javascript,framework", ","),
 		MentorUsername:          mentorUsername,
 		SecondaryMentorUsername: secondaryMentorUsername,
-		RepoLink:                "https://xkcd.com/927/",
-		CommChannel:             "comm-channel",
-		ReadmeLink:              "readme",
+		// Unique per call so tests sharing a database do not collide on the
+		// repo_link unique index.
+		RepoLink:    fmt.Sprintf("https://xkcd.com/927/%d", rand.Int()),
+		CommChannel: "comm-channel",
+		ReadmeLink:  "readme",
 	}
 }
 
@@ -128,8 +130,10 @@ func tProjectRegExisting(db *gorm.DB, testUsername string, testJwt string, t *te
 
 	projectRes := executeRequest(projectReq, db)
 
-	expectStatusCodeToBe(t, projectRes, http.StatusBadRequest)
-	expectResponseJSONBodyToBe(t, projectRes, utils.HTTPMessage{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("Error: Project `%s` already exists.", projectReqFields.RepoLink)})
+	// A duplicate registration is an explicit conflict (HTTP 409), never a new
+	// database row.
+	expectStatusCodeToBe(t, projectRes, http.StatusConflict)
+	expectResponseJSONBodyToBe(t, projectRes, utils.HTTPMessage{StatusCode: http.StatusConflict, Message: fmt.Sprintf("Error: Project `%s` already exists.", projectReqFields.RepoLink)})
 }
 
 // Test requests to /project/ with proper authentication and input

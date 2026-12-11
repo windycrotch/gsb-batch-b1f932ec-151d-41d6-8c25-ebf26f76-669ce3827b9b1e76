@@ -296,10 +296,12 @@ The `models/` directory contains database models for the KWoC database tables. (
   - `name` (string): Name of the project.
   - `description` (string): Description for the project.
   - `tags` (string): A list of tags for the project.
+  - `repo_link` (string): Link to the project's repository. Enforced unique for every live (non soft-deleted) row by the partial unique index `idx_projects_repo_link_unique`, so concurrent registrations of the same link can never create duplicate records; the losing request receives HTTP `409 Conflict`.
   - `comm_channel` (string): A link to the project's official communication channel.
   - `readme_link` (string): A link to the project's README file.
-  - `project_status` (bool): Whether the project is approved.
-  - `status_remark` (string): Message that states the reason for rejection/suggested changes for project approval
+  - `project_status` (bool): Whether the project is approved. Kept in sync with `state` (`APPROVED` => `true`, otherwise `false`).
+  - `state` (string): The review state of the project, one of `PENDING`, `APPROVED`, `REJECTED`. See [Project review state chain](#project-review-state-chain).
+  - `status_remark` (string): Message that states the reason for rejection/suggested changes for project approval. Non-empty only while the project is `REJECTED`; it is cleared on resubmission and on approval.
   - `last_pull_time` (int64): The timestamp of merging the last tracked pull request (for statistics).
   - `commit_count` (uint): The number of commits contributed to this project during KWoC.
   - `pull_count` (uint): The number of pull requests contributed to this project during KWoC.
@@ -309,6 +311,43 @@ The `models/` directory contains database models for the KWoC database tables. (
   - `pulls` (string): A list of links to pull requests contributed to the project during KWoC, separated by a comma(,).
   - `mentor_id` (int32): The ID of the project's primary mentor.
   - `secondary_mentor_id` (int32): The ID of the project's secondary mentor.
+
+#### Project review state chain
+
+A project moves through a single convergent state chain so that submission,
+review and public visibility can never disagree:
+
+```
+PENDING  --(admin approves)--> APPROVED            (terminal, publicly visible, frozen)
+PENDING  --(admin rejects) ---> REJECTED
+REJECTED --(mentor resubmits)> PENDING             (status_remark cleared)
+```
+
+- **PENDING**: submitted and awaiting an admin decision. Not publicly visible;
+  readable through the detail endpoint only by its owner (or an admin).
+- **APPROVED**: approved by an admin. Visible in the public list and readable by
+  any logged-in user through the detail endpoint, which return the same fields.
+  Approval is terminal: the repository link and primary mentor are frozen and
+  any attempt to change them is rejected with HTTP `403 Forbidden`. Repeated or
+  concurrent approve/reject calls on an already-decided project return
+  `403 Forbidden` and leave the stored conclusion untouched.
+- **REJECTED**: rejected by an admin with a `status_remark`. When the mentor
+  corrects and resubmits the project (`PUT /project/`), the old remark is
+  cleared and the project returns to `PENDING`.
+
+Concurrency is handled at the database level: each approve/reject/update loads
+the target row with `SELECT ... FOR UPDATE` inside a transaction, and state
+transitions use conditional `UPDATE ... WHERE state = 'PENDING'`, so concurrent
+operations on the same project resolve to exactly one explainable outcome.
+
+#### Project review endpoints
+
+- `POST /project/{id}/approve/` (admin): approve a `PENDING` project.
+- `POST /project/{id}/reject/` (admin): reject a `PENDING` project. The JSON
+  body must contain a non-empty `status_remark`.
+- `PUT /project/` (owner): edit a project. On a `REJECTED` project this doubles
+  as resubmission and moves it back to `PENDING` with the remark cleared.
+
 
 #### Stats
 
@@ -358,6 +397,7 @@ Environment variables can be set using a `.env` (See [Command-Line Arguments](#c
 - `GITHUB_OAUTH_CLIENT_SECRET`: The client secret used for Github OAuth. (See [Github OAuth](#github-oauth))
 - `JWT_SECRET_KEY`: The secret key used to create a JWT token. (It can be a randomly generated string)
 - `JWT_VALIDITY_TIME`: The amount of time (in hours) for which the generated JWT tokens should be valid.
+- `ADMIN_USERNAMES` (optional): A comma-separated list of usernames treated as admins without calling the GitHub API. Intended for local development/tests and static-admin deployments. When unset, admin status is resolved from GitHub organization membership using `GITHUB_ORG_NAME`/`GITHUB_TOKEN`; when neither GitHub variable is set, users resolve to non-admin instead of failing the request.
 - `REGISTRATIONS_OPEN`: Set to `true` to enable the registration endpoints.
 - `REPORT_SUBMISSION_OPEN`: Set to `true` to enable the blog link / final report submission endpoint.
 

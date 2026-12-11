@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -131,15 +132,28 @@ func GetOauthUserInfo(accessToken string) (*GHUserInfo, error) {
 }
 
 func IsUserAdmin(username string) (bool, error) {
+	// An explicit, network-free admin list takes precedence. This is intended
+	// for local development and tests (no GitHub API dependency) and for
+	// deployments that prefer static admin configuration. Production
+	// deployments can leave ADMIN_USERNAMES unset to use the GitHub org check.
+	if adminList := os.Getenv("ADMIN_USERNAMES"); adminList != "" {
+		for _, admin := range strings.Split(adminList, ",") {
+			if strings.TrimSpace(admin) == username {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
 	orgname := os.Getenv("GITHUB_ORG_NAME")
 	token := os.Getenv("GITHUB_TOKEN")
 
-	if orgname == "" {
-		return false, errors.New("ERROR: GITHUB ORG NAME NOT FOUND")
-	}
-
-	if token == "" {
-		return false, errors.New("ERROR: GITHUB TOKEN NOT FOUND")
+	// When GitHub integration is not configured (e.g. local development or
+	// tests without org credentials), fall back to "not an admin" instead of
+	// failing every authenticated request. Deployments that rely on GitHub org
+	// membership set both variables, in which case the API check below runs.
+	if orgname == "" || token == "" {
+		return false, nil
 	}
 
 	httpClient := http.Client{

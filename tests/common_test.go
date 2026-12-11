@@ -3,6 +3,7 @@ package controllers_test
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -55,8 +56,15 @@ func expectResponseJSONBodyToBe[T comparable](t *testing.T, res *httptest.Respon
 
 func setTestDB() *gorm.DB {
 	_ = godotenv.Load("../.env")
-	db, _ := utils.GetDB()
-	_ = utils.MigrateModels(db)
+	db, err := utils.GetDB()
+	if err != nil || db == nil {
+		// Fail loudly with a clear message instead of dereferencing a nil
+		// database later (which would surface as an opaque nil-pointer panic).
+		log.Fatalf("could not connect to the test database: %v. Check DATABASE_* environment variables and that the server is running.", err)
+	}
+	if migErr := utils.MigrateModels(db); migErr != nil {
+		log.Fatalf("could not run test database migrations: %v", migErr)
+	}
 
 	return db
 }

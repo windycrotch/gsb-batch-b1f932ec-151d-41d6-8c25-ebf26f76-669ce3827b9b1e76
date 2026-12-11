@@ -76,9 +76,10 @@ func tProjectUpdateNonExistent(db *gorm.DB, testUsername string, testJwt string,
 	expectResponseJSONBodyToBe(t, projectRes, utils.HTTPMessage{StatusCode: http.StatusBadRequest, Message: fmt.Sprintf("Error: Project `%s` does not exist.", projectReqFields.RepoLink)})
 }
 
-// Test a request to /project/ to update an existent project
+// Test a request to /project/ to update an existent pending project. A
+// non-approved project remains fully editable, including its repo link.
 func tProjectUpdateExistent(db *gorm.DB, testUsername string, testJwt string, t *testing.T) {
-	// Register a test project
+	// Register a test project that is still pending review.
 	projRegFields := createTestProjectRegFields(testUsername, "")
 	proj := models.Project{
 		Name:          projRegFields.Name,
@@ -87,7 +88,8 @@ func tProjectUpdateExistent(db *gorm.DB, testUsername string, testJwt string, t 
 		RepoLink:      projRegFields.RepoLink,
 		CommChannel:   projRegFields.CommChannel,
 		ReadmeLink:    projRegFields.ReadmeLink,
-		ProjectStatus: true,
+		ProjectStatus: false,
+		State:         models.ProjectStatePending,
 
 		Mentor: models.Mentor{
 			Username: projRegFields.MentorUsername,
@@ -159,6 +161,50 @@ func tProjectUpdateExistent(db *gorm.DB, testUsername string, testJwt string, t 
 	}
 }
 
+// Test that an approved project is frozen: attempts to change its repo link
+// are rejected with HTTP 403 and the stored link is left untouched.
+func tProjectUpdateApprovedFrozen(db *gorm.DB, testUsername string, testJwt string, t *testing.T) {
+	projRegFields := createTestProjectRegFields(testUsername, "")
+	originalRepoLink := fmt.Sprintf("https://frozen-%d.example.com", rand.Int())
+	proj := models.Project{
+		Name:          projRegFields.Name,
+		Description:   projRegFields.Description,
+		Tags:          strings.Join(projRegFields.Tags, ","),
+		RepoLink:      originalRepoLink,
+		CommChannel:   projRegFields.CommChannel,
+		ReadmeLink:    projRegFields.ReadmeLink,
+		ProjectStatus: true,
+		State:         models.ProjectStateApproved,
+		Mentor:        models.Mentor{Username: testUsername},
+	}
+	db.Table("projects").Create(&proj)
+
+	projUpdateFields := &controllers.UpdateProjectReqFields{
+		Id:             proj.ID,
+		Name:           "Approved project new name",
+		Description:    "Should not matter.",
+		Tags:           strings.Split("New,Tags", ","),
+		MentorUsername: testUsername,
+		RepoLink:       "http://ThisLinkMustNotBeStored",
+		CommChannel:    "new-channel",
+		ReadmeLink:     "new-readme",
+	}
+
+	req := createProjectUpdateRequest(projUpdateFields)
+	req.Header.Add("Bearer", testJwt)
+
+	res := executeRequest(req, db)
+
+	expectStatusCodeToBe(t, res, http.StatusForbidden)
+
+	var storedProj models.Project
+	_ = db.Table("projects").Where("id = ?", proj.ID).First(&storedProj)
+
+	if storedProj.RepoLink != originalRepoLink {
+		t.Errorf("Approved project repo link was modified\n Expected: `%s`. Received: `%s`", originalRepoLink, storedProj.RepoLink)
+	}
+}
+
 // Test requests to /project/ with proper authentication and input
 func TestProjectUpdateOK(t *testing.T) {
 	// Set up a local test database path
@@ -213,6 +259,14 @@ func TestProjectUpdateOK(t *testing.T) {
 		"Test: Existent project update.",
 		func(t *testing.T) {
 			tProjectUpdateExistent(db, testUsername, testJwt, t)
+		},
+	)
+
+	// Approved projects are frozen against repo link / ownership changes
+	t.Run(
+		"Test: Approved project update is frozen.",
+		func(t *testing.T) {
+			tProjectUpdateApprovedFrozen(db, testUsername, testJwt, t)
 		},
 	)
 }
