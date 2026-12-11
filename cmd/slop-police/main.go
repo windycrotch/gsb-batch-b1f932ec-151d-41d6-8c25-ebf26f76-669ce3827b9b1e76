@@ -48,6 +48,11 @@ func main() {
 	stdout := bufio.NewWriter(os.Stdout)
 	code := lint.Run(root, stdout, os.Stderr, lint.NewTiming(timingOut))
 	stdout.Flush()
+	if timingOut != nil {
+		if peak := peakHeap.Load(); peak > 0 {
+			fmt.Fprintf(timingOut, "%-36s %8.1fMB\n", "peak heap", float64(peak)/(1<<20))
+		}
+	}
 	stopProfile()
 	os.Exit(code)
 }

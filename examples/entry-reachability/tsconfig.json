@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "target": "ES2020"
+  },
+  "include": ["src/**/*.ts", "components/**/*.astro", "types/**/*.d.ts"]
+}

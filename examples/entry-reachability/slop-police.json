@@ -1,0 +1,18 @@
+{
+  "projects": ["tsconfig.json"],
+  "testFiles": ["**/*.test.ts"],
+  "entry": ["src/main.ts"],
+  "rules": {
+    "no-duplicate-code": "off",
+    "no-duplicate-function": "off",
+    "no-identity-type-alias": "off",
+    "no-pass-through-getter": "off",
+    "no-pass-through-wrapper": "off",
+    "no-redundant-value-alias": "off",
+    "no-unresolved-import": "off",
+    "unused-enum-members": "off",
+    "unused-exports": "error",
+    "unused-ignore": "error",
+    "unused-object-keys": "off"
+  }
+}

@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"runtime/metrics"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/microsoft/typescript-go/x/slop-police/lint"
@@ -37,17 +38,28 @@ func tuneRuntime() error {
 	// sampling below notices.
 	debug.SetMemoryLimit(int64(2 * budget))
 	go func() {
+		gcOn := false
 		sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
 		for range time.Tick(5 * time.Millisecond) {
-			if metrics.Read(sample); sample[0].Value.Uint64() > budget {
+			metrics.Read(sample)
+			heap := sample[0].Value.Uint64()
+			if heap > peakHeap.Load() {
+				peakHeap.Store(heap)
+			}
+			if !gcOn && heap > budget {
 				debug.SetGCPercent(50)
 				debug.SetMemoryLimit(math.MaxInt64)
-				return
+				gcOn = true
 			}
 		}
 	}()
 	return nil
 }
+
+// peakHeap is the largest heap the run has had so far (see tuneRuntime).
+// SLOP_POLICE_TIMING=1 prints it at the end of the run, so that the memory
+// budget can be checked against it.
+var peakHeap atomic.Uint64
 
 // memoryBudget returns the memory budget in bytes, at most a quarter of what
 // an int64 holds.

@@ -43,7 +43,12 @@ func newGitignore(root string) *gitignore {
 // ignored reports whether the file at fileName is ignored.
 func (g *gitignore) ignored(fileName string) bool {
 	rel, err := filepath.Rel(g.base, fileName)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+	if err != nil {
+		return false
+	}
+	// The patterns are matched with slashes, as git does.
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") {
 		return false
 	}
 	if dir := path.Dir(rel); dir != "." && g.dirIgnored(dir) {

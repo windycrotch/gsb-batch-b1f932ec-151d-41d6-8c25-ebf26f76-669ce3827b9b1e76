@@ -225,7 +225,9 @@ func relativePath(root, fileName string) string {
 	if err != nil {
 		return fileName
 	}
-	return rel
+	// Relative paths are matched against the config's glob patterns and
+	// printed in the report, both of which use forward slashes.
+	return filepath.ToSlash(rel)
 }
 
 // MatchesAny reports whether path (relative to the config) matches one of
